@@ -48,6 +48,7 @@ import {
 import {
   downloadTmdbPoster,
   fetchTmdbDetails,
+  isTmdbRateLimitError,
   pickBestTmdbCandidate,
   searchTmdbMulti,
   searchTmdbSmart,
@@ -62,6 +63,7 @@ import {
   normalizeOpenListPath,
   OpenListClient,
   parseMediaFromFullPath,
+  stripLeadingReleaseNoise,
   validateOpenListBaseUrl,
   type OpenListBrowseEntry,
   type OpenListResolvedPlayback,
@@ -505,13 +507,19 @@ export class HubService {
   private readonly inFlightOpenListImports = new Map<
     string,
     Promise<
-      | { outcome: "imported"; summary: HubItemSummary }
-      | { outcome: "merged"; summary: HubItemSummary; replacedWatchSource: boolean }
+      | { outcome: "imported"; summary: HubItemSummary; rateLimitMessage?: string }
+      | {
+          outcome: "merged";
+          summary: HubItemSummary;
+          replacedWatchSource: boolean;
+          rateLimitMessage?: string;
+        }
       | {
           outcome: "skipped";
           summary: HubItemSummary;
           reason: "same_path" | "watch_source_conflict";
           existingWatchSource?: HubWatchSource | null;
+          rateLimitMessage?: string;
         }
     >
   >();
@@ -986,16 +994,23 @@ export class HubService {
       year?: number;
       replaceWatchSource?: boolean;
       skipEnrich?: boolean;
+      stopOnTmdbRateLimit?: boolean;
     },
     signal?: AbortSignal,
   ): Promise<
-    | { outcome: "imported"; summary: HubItemSummary }
-    | { outcome: "merged"; summary: HubItemSummary; replacedWatchSource: boolean }
+    | { outcome: "imported"; summary: HubItemSummary; rateLimitMessage?: string }
+    | {
+        outcome: "merged";
+        summary: HubItemSummary;
+        replacedWatchSource: boolean;
+        rateLimitMessage?: string;
+      }
     | {
         outcome: "skipped";
         summary: HubItemSummary;
         reason: "same_path" | "watch_source_conflict";
         existingWatchSource?: HubWatchSource | null;
+        rateLimitMessage?: string;
       }
   > {
     const cfg = this.getHubConfig().openlist;
@@ -1020,6 +1035,7 @@ export class HubService {
           first.outcome === "skipped" && first.existingWatchSource !== undefined
             ? first.existingWatchSource
             : (first.summary.item.meta.watchSource ?? null),
+        ...(first.rateLimitMessage ? { rateLimitMessage: first.rateLimitMessage } : {}),
       };
     }
     const job = this.runImportSingleOpenListEntry(safePath, opts, signal);
@@ -1045,16 +1061,23 @@ export class HubService {
       year?: number;
       replaceWatchSource?: boolean;
       skipEnrich?: boolean;
+      stopOnTmdbRateLimit?: boolean;
     },
     signal?: AbortSignal,
   ): Promise<
-    | { outcome: "imported"; summary: HubItemSummary }
-    | { outcome: "merged"; summary: HubItemSummary; replacedWatchSource: boolean }
+    | { outcome: "imported"; summary: HubItemSummary; rateLimitMessage?: string }
+    | {
+        outcome: "merged";
+        summary: HubItemSummary;
+        replacedWatchSource: boolean;
+        rateLimitMessage?: string;
+      }
     | {
         outcome: "skipped";
         summary: HubItemSummary;
         reason: "same_path" | "watch_source_conflict";
         existingWatchSource?: HubWatchSource | null;
+        rateLimitMessage?: string;
       }
   > {
     const linkIndex = this.buildOpenListLinkIndex();
@@ -1075,10 +1098,12 @@ export class HubService {
     const baseName = basenameOpenListPath(safePath);
     const parsed = parseMediaFromFullPath(safePath, opts.isDir, cfg.rootPath);
     const finalTitle = opts.title?.trim() || parsed.title || baseName;
-    const explicitMediaType = opts.mediaType ?? (opts.isDir ? "tv" : parsed.mediaType);
+    // 保留 openlist.ts 对蓝光原盘/剧场版等单部电影目录的推断，不再无脑用 isDir 强覆盖为 tv
+    const explicitMediaType = opts.mediaType ?? parsed.mediaType;
     const directTmdbId = opts.tmdbId ?? parsed.tmdbId ?? undefined;
     const yearHint = typeof opts.year === "number" ? opts.year : parsed.year;
     const altTitles = [...(parsed.altTitle ? [parsed.altTitle] : [])];
+    let rateLimitMessage: string | undefined;
 
     // 导入前先预解析 TMDB 候选，命中已有片单条目时直接挂片源，避免“先建卡再刮削”产生重复条目
     let resolvedTmdb: { tmdbId: number; mediaType: "movie" | "tv"; year?: number | null } | null =
@@ -1090,7 +1115,7 @@ export class HubService {
         const apiKey = await this.readTmdbApiKey();
         if (apiKey && !signal?.aborted) {
           const titleHint = extractTitleAndYearHint(finalTitle);
-          const searchQuery = titleHint.title || finalTitle;
+          const searchQuery = stripLeadingReleaseNoise(titleHint.title || finalTitle);
           const effectiveYear = titleHint.year ?? yearHint ?? null;
           const candidates = await searchTmdbSmart(
             searchQuery,
@@ -1115,7 +1140,13 @@ export class HubService {
             };
           }
         }
-      } catch {
+      } catch (err) {
+        if (signal?.aborted && opts.stopOnTmdbRateLimit) throw err;
+        if (isTmdbRateLimitError(err)) {
+          // 批量导入遇 TMDB 限流直接抛出，避免继续建出一批未刮削空壳卡片
+          if (opts.stopOnTmdbRateLimit) throw err;
+          rateLimitMessage = err.message;
+        }
         // TMDB 预检失败不阻断建档与片源挂载，仍继续走本地标题查重
       }
     }
@@ -1193,12 +1224,17 @@ export class HubService {
       this.deps.onUpdated?.(existingTarget.id);
 
       // 旧卡尚未刮削完成时补拉 TMDB 详情（尊重用户手改 lockedFields，不覆盖双人状态）
-      if (!opts.skipEnrich && existingTarget.enrichStatus !== "done" && resolvedTmdb) {
+      if (!opts.skipEnrich && !rateLimitMessage && existingTarget.enrichStatus !== "done" && resolvedTmdb) {
         try {
           await this.enrichItem(existingTarget.id, {
             tmdbId: resolvedTmdb.tmdbId,
             mediaType: resolvedTmdb.mediaType,
             signal,
+            onError: (err) => {
+              if (isTmdbRateLimitError(err)) {
+                rateLimitMessage = err.message;
+              }
+            },
           });
         } catch {
           // 补全失败不影响已挂载的片源
@@ -1210,6 +1246,7 @@ export class HubService {
           outcome: "merged",
           summary: refreshedExisting,
           replacedWatchSource: hasConflictWs && opts.replaceWatchSource === true,
+          ...(rateLimitMessage ? { rateLimitMessage } : {}),
         };
       }
     }
@@ -1244,21 +1281,33 @@ export class HubService {
       .run(JSON.stringify(nextMeta), nowMs, created.item.id);
     this.deps.onUpdated?.(created.item.id);
 
-    if (!opts.skipEnrich) {
+    if (!opts.skipEnrich && !rateLimitMessage) {
       try {
         await this.enrichItem(created.item.id, {
           ...(resolvedTmdb
             ? { tmdbId: resolvedTmdb.tmdbId, mediaType: resolvedTmdb.mediaType }
             : { searchMediaType: explicitMediaType, ...(yearHint ? { yearHint } : {}), ...(altTitles.length > 0 ? { altTitles } : {}) }),
           signal,
+          onError: (err) => {
+            if (isTmdbRateLimitError(err)) {
+              rateLimitMessage = err.message;
+            }
+          },
         });
       } catch {
         // TMDB 刮削失败不阻断已建档的片单与 IINA 播放源
       }
+    } else if (!opts.skipEnrich && rateLimitMessage) {
+      // 预检阶段即因 TMDB 429 跳过补全时，显式标为 failed 以便详情页展示准确状态与提示
+      this.setEnrichStatus(created.item.id, "failed");
     }
 
     const refreshed = this.getItemSummary(created.item.id) ?? created;
-    return { outcome: "imported", summary: refreshed };
+    return {
+      outcome: "imported",
+      summary: refreshed,
+      ...(rateLimitMessage ? { rateLimitMessage } : {}),
+    };
   }
 
   async importFromOpenList(
@@ -1280,6 +1329,7 @@ export class HubService {
           status?: HubParticipantStatus;
           throttleMs?: number;
           maxItems?: number;
+          skipPaths?: string[];
         },
     signal?: AbortSignal,
   ): Promise<{
@@ -1293,17 +1343,58 @@ export class HubService {
       existingWatchSource?: HubWatchSource | null;
     }>;
     errors: Array<{ path: string; error: string }>;
+    totalCandidates?: number;
+    alreadyImportedCount?: number;
+    remainingCount?: number;
+    stoppedReason?: "max_items" | "rate_limited" | "aborted" | null;
+    rateLimited?: boolean;
+    rateLimitMessage?: string | null;
   }> {
     const ctx = await this.requireEnabledOpenListContext(signal);
 
     if (input.mode === "directory") {
       const safeDir = ensurePathWithinRoot(input.dirPath, ctx.config.rootPath);
       const listed = await this.openlistClient.listDir(ctx, safeDir, { refresh: false });
-      const candidates = listed.entries.filter(
-        (e) => e.is_dir === true || isVideoFileName(e.name, e.type),
-      );
+      const candidates = listed.entries
+        .filter((e) => e.is_dir === true || isVideoFileName(e.name, e.type))
+        .sort((a, b) => {
+          const aDir = a.is_dir === true;
+          const bDir = b.is_dir === true;
+          if (aDir !== bDir) return aDir ? -1 : 1;
+          return a.name.localeCompare(b.name, "zh-Hans-CN", {
+            numeric: true,
+            sensitivity: "base",
+          });
+        });
+
+      // 在切片前先过滤已绑定 openlistPath 的条目与本轮续导跳过路径（如已报片源冲突的条目），确保连续点击「导入本目录」不会卡死
+      const linkIndex = this.buildOpenListLinkIndex();
+      const skipPathSet = new Set<string>();
+      for (const rawSkip of (input.skipPaths ?? []).slice(0, 500)) {
+        if (typeof rawSkip !== "string" || !rawSkip.trim()) continue;
+        try {
+          skipPathSet.add(ensurePathWithinRoot(rawSkip, ctx.config.rootPath));
+        } catch {
+          // 忽略越界或畸形的跳过路径
+        }
+      }
+      const pendingCandidates: typeof candidates = [];
+      let alreadyImportedCount = 0;
+      for (const entry of candidates) {
+        const fullPath = joinOpenListPath(listed.path, entry.name);
+        if (linkIndex.has(fullPath)) {
+          alreadyImportedCount += 1;
+          continue;
+        }
+        if (skipPathSet.has(fullPath)) {
+          continue;
+        }
+        pendingCandidates.push(entry);
+      }
+
       const maxItems = Math.max(1, Math.min(50, Math.floor(input.maxItems ?? 30)));
       const throttleMs = Math.max(0, Math.min(2000, Math.floor(input.throttleMs ?? 350)));
+      const batch = pendingCandidates.slice(0, maxItems);
       const imported: HubItemSummary[] = [];
       const merged: Array<{ path: string; item: HubItemSummary; replacedWatchSource: boolean }> = [];
       const skipped: Array<{
@@ -1314,9 +1405,16 @@ export class HubService {
         existingWatchSource?: HubWatchSource | null;
       }> = [];
       const errors: Array<{ path: string; error: string }> = [];
+      let processedCount = 0;
+      let stoppedReason: "max_items" | "rate_limited" | "aborted" | null = null;
+      let rateLimited = false;
+      let rateLimitMessage: string | null = null;
 
-      for (const [idx, entry] of candidates.slice(0, maxItems).entries()) {
-        if (signal?.aborted) break;
+      for (const [idx, entry] of batch.entries()) {
+        if (signal?.aborted) {
+          stoppedReason = "aborted";
+          break;
+        }
         const fullPath = joinOpenListPath(listed.path, entry.name);
         try {
           const res = await this.importSingleOpenListEntry(
@@ -1324,9 +1422,11 @@ export class HubService {
               path: fullPath,
               isDir: entry.is_dir === true,
               status: input.status,
+              stopOnTmdbRateLimit: true,
             },
             signal,
           );
+          processedCount += 1;
           if (res.outcome === "skipped") {
             skipped.push({
               path: fullPath,
@@ -1341,31 +1441,70 @@ export class HubService {
               item: res.summary,
               replacedWatchSource: res.replacedWatchSource,
             });
+            if (res.rateLimitMessage) {
+              rateLimited = true;
+              stoppedReason = "rate_limited";
+              rateLimitMessage = `${res.rateLimitMessage}；已提前暂停本批导入（已挂载片源但刮削失败的条目可在详情页重试补全）`;
+              break;
+            }
           } else {
             imported.push(res.summary);
+            if (res.rateLimitMessage) {
+              rateLimited = true;
+              stoppedReason = "rate_limited";
+              rateLimitMessage = `${res.rateLimitMessage}；已提前暂停本批导入（已入库但刮削失败的条目可在详情页重试补全）`;
+              break;
+            }
           }
         } catch (err) {
-          errors.push({
-            path: fullPath,
-            error: err instanceof Error ? err.message : String(err),
-          });
+          if (signal?.aborted) {
+            stoppedReason = "aborted";
+            break;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push({ path: fullPath, error: msg });
+          if (
+            (err instanceof HubError && err.code === "OPENLIST_RATE_LIMITED") ||
+            isTmdbRateLimitError(err)
+          ) {
+            rateLimited = true;
+            stoppedReason = "rate_limited";
+            rateLimitMessage = msg;
+            break;
+          }
+          processedCount += 1;
         }
         // 温和节流，避免短时间密集访问触发 TMDB / 网盘风控
-        if (throttleMs > 0 && idx + 1 < Math.min(candidates.length, maxItems) && !signal?.aborted) {
+        if (throttleMs > 0 && idx + 1 < batch.length && !signal?.aborted) {
           await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, throttleMs);
-            signal?.addEventListener(
-              "abort",
-              () => {
-                clearTimeout(t);
-                resolve();
-              },
-              { once: true },
-            );
+            const onAbort = () => {
+              clearTimeout(t);
+              resolve();
+            };
+            const t = setTimeout(() => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, throttleMs);
+            signal?.addEventListener("abort", onAbort, { once: true });
           });
         }
       }
-      return { imported, merged, skipped, errors };
+      const remainingCount = Math.max(0, pendingCandidates.length - processedCount);
+      if (!stoppedReason && remainingCount > 0) {
+        stoppedReason = "max_items";
+      }
+      return {
+        imported,
+        merged,
+        skipped,
+        errors,
+        totalCandidates: candidates.length,
+        alreadyImportedCount,
+        remainingCount,
+        stoppedReason,
+        rateLimited,
+        rateLimitMessage,
+      };
     }
 
     const safePath = ensurePathWithinRoot(input.path, ctx.config.rootPath);
@@ -1401,6 +1540,9 @@ export class HubService {
           },
         ],
         errors: [],
+        ...(res.rateLimitMessage
+          ? { rateLimited: true, rateLimitMessage: res.rateLimitMessage }
+          : {}),
       };
     }
     if (res.outcome === "merged") {
@@ -1415,9 +1557,20 @@ export class HubService {
         ],
         skipped: [],
         errors: [],
+        ...(res.rateLimitMessage
+          ? { rateLimited: true, rateLimitMessage: res.rateLimitMessage }
+          : {}),
       };
     }
-    return { imported: [res.summary], merged: [], skipped: [], errors: [] };
+    return {
+      imported: [res.summary],
+      merged: [],
+      skipped: [],
+      errors: [],
+      ...(res.rateLimitMessage
+        ? { rateLimited: true, rateLimitMessage: res.rateLimitMessage }
+        : {}),
+    };
   }
 
   async resolveOpenListPlayback(
@@ -2893,6 +3046,7 @@ export class HubService {
       yearHint?: number | null;
       altTitles?: string[];
       signal?: AbortSignal;
+      onError?: (err: unknown) => void;
     } = {},
   ): Promise<HubItemRecord | null> {
     if (
@@ -2947,7 +3101,7 @@ export class HubService {
       let tmdbId = opts.tmdbId;
       if (!mediaType || !tmdbId) {
         const titleHint = extractTitleAndYearHint(existing.title);
-        const searchQuery = titleHint.title || existing.title;
+        const searchQuery = stripLeadingReleaseNoise(titleHint.title || existing.title);
         const effectiveYear = titleHint.year ?? opts.yearHint ?? existing.year;
         const preferredType =
           opts.searchMediaType ??
@@ -3059,10 +3213,11 @@ export class HubService {
 
       this.deps.onUpdated?.(itemId);
       return this.getItemById(itemId);
-    } catch {
+    } catch (err) {
       // 被新补全取代、作品已删除或主动停机时绝不覆盖状态为 failed
       if (isStillCurrent() && this.getItemById(itemId)) {
         this.setEnrichStatus(itemId, "failed");
+        opts.onError?.(err);
       }
       return this.getItemById(itemId);
     } finally {

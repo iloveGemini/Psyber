@@ -4093,7 +4093,8 @@ class HttpPsyberApiClient implements PsyberApiClient {
       uri: uri,
       bearerToken: profile.token,
       body: payload,
-      timeout: const Duration(seconds: 90),
+      // 30 部影片含 TMDB 详情、主演中文名补查与海报下载时易超 90s，放宽到 180s
+      timeout: const Duration(seconds: 180),
     );
     return HubOpenListImportResult.fromJson(json);
   }

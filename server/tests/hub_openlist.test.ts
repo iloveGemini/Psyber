@@ -15,6 +15,7 @@ import {
   OpenListClient,
   parseMediaFromFullPath,
   parseMediaNameFromPath,
+  stripLeadingReleaseNoise,
   validateOpenListBaseUrl,
   type OpenListRawEntry,
 } from "../src/extensions/hub/openlist.ts";
@@ -1806,5 +1807,458 @@ describe("OpenList 导入查重挂载与手动合并重复条目", () => {
     );
     expect(getPaths).toContain("/影视/Demo.zh.srt");
     expect(resolved.subtitleUrl).toContain("sign=sub_fresh_sig");
+  });
+
+  test("Top N 前缀剥离、蓝光电影目录推断、目录续导预过滤与限流退避提示", async () => {
+    // 1. 前导排行榜序号剥离（含全角括号、不换行空格与数字开头片名，不误伤 Top Gun / Top 5 / Top10.）
+    const p1 = parseMediaNameFromPath(
+      "Top101.示例电影\u00a0(2012)【蓝光原盘REMUX】【国英双语】[33.7G]",
+      true,
+    );
+    expect(p1.title).toBe("示例电影");
+    expect(p1.year).toBe(2012);
+    expect(p1.mediaType).toBe("movie");
+
+    const p2 = parseMediaNameFromPath("Top105.7号街奇遇(2013)", true);
+    expect(p2.title).toBe("7号街奇遇");
+    expect(p2.year).toBe(2013);
+    expect(p2.mediaType).toBe("tv");
+
+    const p3 = parseMediaNameFromPath("[合集] Top 10 - [4K] 夜行记（1994）4K修复版", true);
+    expect(p3.title).toBe("夜行记");
+    expect(p3.year).toBe(1994);
+    expect(p3.mediaType).toBe("movie");
+
+    const p4 = parseMediaNameFromPath("TOP_05_Sample.Film.2020.1080p.mkv", false);
+    expect(p4.title).toBe("Sample Film");
+    expect(p4.year).toBe(2020);
+    expect(p4.mediaType).toBe("movie");
+
+    const pSeries = parseMediaNameFromPath("Top03.示例剧集 (2023) 蓝光原盘 全30集", true);
+    expect(pSeries.title).toBe("示例剧集");
+    expect(pSeries.mediaType).toBe("tv");
+
+    expect(parseMediaNameFromPath("Top Gun (1986).mkv", false).title).toBe("Top Gun");
+    expect(parseMediaNameFromPath("Top 5.mkv", false).title).toBe("Top 5");
+    expect(parseMediaNameFromPath("Top10.mkv", false).title).toBe("Top10");
+
+    // 2. searchTmdbSmart 遇 HTTP 429 时立即上抛，不降级打爆 /search/multi
+    const rlPaths: string[] = [];
+    await expect(
+      searchTmdbSmart(
+        "测试片",
+        {
+          apiKey: "fake-key",
+          config: {
+            baseUrl: "https://api.themoviedb.org/3",
+            imageBaseUrl: "https://image.tmdb.org/t/p/w500",
+            language: "zh-CN",
+            timeoutMs: 5000,
+          },
+          fetchImpl: (async (input) => {
+            rlPaths.push(new URL(String(input)).pathname);
+            return new Response("too many", {
+              status: 429,
+              headers: { "Retry-After": "12" },
+            });
+          }) as typeof fetch,
+        },
+        { mediaType: "movie", year: 2020, altTitles: ["Test Film"] },
+      ),
+    ).rejects.toThrow(/429/);
+    expect(rlPaths).toEqual(["/3/search/movie"]);
+
+    // 3. 端到端：自然序分批导入、二次点击过滤已导入、TMDB 429 暂停且不留空壳卡、OpenList 429 返回 429、旧卡重刮剥离 Top N
+    const dataDir = await makeTempDir("psyber-openlist-batch-");
+    const clock = new VirtualClock(Date.parse("2026-12-28T12:00:00Z"), "Asia/Shanghai");
+    let tmdb429OnQuery: string | null = null;
+    let openlist429OnList = false;
+    const searchedQueries: string[] = [];
+    const dirEntries: OpenListRawEntry[] = [
+      { name: "Top10.第十部 (2020)【蓝光原盘REMUX】", size: 0, is_dir: true },
+      { name: "Top2.第二部 (2019)【蓝光原盘REMUX】", size: 0, is_dir: true },
+      { name: "Top1.第一部 (2018)【蓝光原盘REMUX】", size: 0, is_dir: true },
+      { name: "Top3.第三部 (2021)【蓝光原盘REMUX】", size: 0, is_dir: true },
+      { name: "Top4.第四部 (2022)【蓝光原盘REMUX】", size: 0, is_dir: true },
+    ];
+    const movieMap = new Map<string, { id: number; year: number }>([
+      ["第一部", { id: 101, year: 2018 }],
+      ["第二部", { id: 102, year: 2019 }],
+      ["第三部", { id: 103, year: 2021 }],
+      ["第四部", { id: 104, year: 2022 }],
+      ["第十部", { id: 110, year: 2020 }],
+    ]);
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const u = new URL(String(input));
+      if (u.hostname === "127.0.0.1" && u.port === "5244") {
+        if (u.pathname === "/api/me") {
+          return new Response(JSON.stringify({ code: 200, data: { base_path: "/" } }), { status: 200 });
+        }
+        if (u.pathname === "/api/fs/list") {
+          if (openlist429OnList) {
+            return new Response(
+              JSON.stringify({ code: 429, message: "upstream rate limit backoff" }),
+              { status: 429, headers: { "Retry-After": "8" } },
+            );
+          }
+          const body = JSON.parse(String(init?.body ?? "{}")) as { path?: string };
+          if (body.path === "/Top榜") {
+            return new Response(
+              JSON.stringify({ code: 200, data: { content: dirEntries, total: dirEntries.length } }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ code: 200, data: { content: [], total: 0 } }), { status: 200 });
+        }
+      }
+      if (u.hostname === "api.themoviedb.org") {
+        if (u.pathname.endsWith("/search/movie") || u.pathname.endsWith("/search/multi")) {
+          const q = u.searchParams.get("query") ?? "";
+          searchedQueries.push(q);
+          if (tmdb429OnQuery && q === tmdb429OnQuery) {
+            return new Response("rate limited", {
+              status: 429,
+              headers: { "Retry-After": "10" },
+            });
+          }
+          const hit = movieMap.get(q);
+          if (hit) {
+            return new Response(
+              JSON.stringify({
+                results: [
+                  {
+                    id: hit.id,
+                    ...(u.pathname.endsWith("/search/multi") ? { media_type: "movie" } : {}),
+                    title: q,
+                    original_title: q,
+                    release_date: `${hit.year}-05-01`,
+                    vote_count: 500,
+                    popularity: 20,
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ results: [] }), { status: 200 });
+        }
+        const detailMatch = /\/movie\/(\d+)$/.exec(u.pathname);
+        if (detailMatch) {
+          const id = Number.parseInt(detailMatch[1]!, 10);
+          const found = Array.from(movieMap.entries()).find(([, v]) => v.id === id);
+          if (found) {
+            return new Response(
+              JSON.stringify({
+                id,
+                title: found[0],
+                original_title: found[0],
+                release_date: `${found[1].year}-05-01`,
+                genres: [],
+              }),
+              { status: 200 },
+            );
+          }
+        }
+      }
+      return new Response("not mocked", { status: 404 });
+    }) as typeof fetch;
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      fetchImpl: mockFetch,
+      chatModel: makeMockChatModel(),
+    });
+    const token = "dev-token-batch";
+    runtime.config.auth.devices.push({
+      deviceId: "dev-batch-1",
+      tokenHash: hashBearerToken(token),
+      deviceName: "Mac",
+      platform: "macos",
+      createdAt: clock.now(),
+      lastSeenAt: clock.now(),
+    });
+
+    try {
+      await runtime.hub.setTmdbApiKey("fake-tmdb-key");
+      await runtime.hub.updateOpenListConfig({
+        enabled: true,
+        baseUrl: "http://127.0.0.1:5244",
+        rootPath: "/",
+        authMode: "guest",
+      });
+
+      // 第一批（maxItems=2）：按自然序导入 Top1、Top2，并明确走 /search/movie
+      const b1 = await runtime.hub.importFromOpenList({
+        mode: "directory",
+        dirPath: "/Top榜",
+        throttleMs: 0,
+        maxItems: 2,
+      });
+      expect(b1.imported.map((i) => i.item.title)).toEqual(["第一部", "第二部"]);
+      expect(b1.imported.every((i) => i.item.enrichStatus === "done")).toBe(true);
+      expect(b1.totalCandidates).toBe(5);
+      expect(b1.alreadyImportedCount).toBe(0);
+      expect(b1.remainingCount).toBe(3);
+      expect(b1.stoppedReason).toBe("max_items");
+      expect(b1.rateLimited).toBe(false);
+      expect(searchedQueries).toEqual(["第一部", "第二部"]);
+
+      // 第二批：自动过滤掉已导入的 Top1/Top2，在 Top4 模拟 TMDB 429，暂停且不给 Top4 建空壳卡
+      tmdb429OnQuery = "第四部";
+      const b2 = await runtime.hub.importFromOpenList({
+        mode: "directory",
+        dirPath: "/Top榜",
+        throttleMs: 0,
+        maxItems: 2,
+      });
+      expect(b2.imported.map((i) => i.item.title)).toEqual(["第三部"]);
+      expect(b2.alreadyImportedCount).toBe(2);
+      expect(b2.remainingCount).toBe(2); // 第四部 + 第十部
+      expect(b2.stoppedReason).toBe("rate_limited");
+      expect(b2.rateLimited).toBe(true);
+      expect(b2.rateLimitMessage).toContain("429");
+      expect(b2.errors).toHaveLength(1);
+      expect(runtime.hub.listItems({ kind: "screen" }).map((i) => i.item.title)).not.toContain("第四部");
+
+      // 第三批：恢复后续导剩余的 Top4 与 Top10（跳过已导入的 3 部）
+      tmdb429OnQuery = null;
+      const b3 = await runtime.hub.importFromOpenList({
+        mode: "directory",
+        dirPath: "/Top榜",
+        throttleMs: 0,
+        maxItems: 5,
+      });
+      expect(b3.imported.map((i) => i.item.title)).toEqual(["第四部", "第十部"]);
+      expect(b3.alreadyImportedCount).toBe(3);
+      expect(b3.remainingCount).toBe(0);
+      expect(b3.stoppedReason).toBeNull();
+
+      // 第四批：全部已入库，零新增
+      const b4 = await runtime.hub.importFromOpenList({
+        mode: "directory",
+        dirPath: "/Top榜",
+        throttleMs: 0,
+        maxItems: 5,
+      });
+      expect(b4.imported).toHaveLength(0);
+      expect(b4.alreadyImportedCount).toBe(5);
+      expect(b4.remainingCount).toBe(0);
+
+      // 历史旧卡带 "Top10 示例" 重跑 enrichItem 也能剥离前缀刮削成功
+      const oldCard = runtime.hub.createItem({
+        kind: "screen",
+        title: "Top10 第十部",
+        autoEnrich: false,
+      });
+      const fixedCard = await runtime.hub.enrichItem(oldCard.item.id);
+      expect(fixedCard?.enrichStatus).toBe("done");
+      expect(fixedCard?.title).toBe("第十部");
+
+      // OpenList 触发 429 退避时接口透传 HTTP 429 与可读中文提示
+      openlist429OnList = true;
+      const rlResp = await runtime.app.request("/api/v1/hub/openlist/import", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "directory", dirPath: "/Top榜" }),
+      });
+      expect(rlResp.status).toBe(429);
+      const rlJson = (await rlResp.json()) as { error: { code: string; message: string } };
+      expect(rlJson.error.code).toBe("OPENLIST_RATE_LIMITED");
+      expect(rlJson.error.message).toContain("限流/退避");
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Review 修复回归：前缀标签不吞电影标记、分隔符/REMUX/全集、整名方括号、预检 429 标 failed、skipPaths 与 abort 计数", async () => {
+    // 1. 前缀版式标签保留电影类型推断（避免剥离后丢失标记）
+    const pBracketLead = parseMediaNameFromPath("Top10.【蓝光原盘】示例电影 (2012)", true);
+    expect(pBracketLead.title).toBe("示例电影");
+    expect(pBracketLead.year).toBe(2012);
+    expect(pBracketLead.mediaType).toBe("movie");
+
+    const pPureBracketLead = parseMediaNameFromPath("【蓝光原盘】示例电影 (2012)", true);
+    expect(pPureBracketLead.title).toBe("示例电影");
+    expect(pPureBracketLead.mediaType).toBe("movie");
+
+    // 2. 分隔符兼容（点/空格）、独立 REMUX 识别与“全集/全季”排除
+    expect(parseMediaNameFromPath("Movie.2020.2160p.UHD.BluRay.REMUX.HEVC-GROUP", true).mediaType).toBe("movie");
+    expect(parseMediaNameFromPath("Movie.2020.REMUX.1080p", true).mediaType).toBe("movie");
+    expect(parseMediaNameFromPath("某电影 (2019) CC 典藏版", true).mediaType).toBe("movie");
+    expect(parseMediaNameFromPath("某电影 (2019) 蓝光 原盘", true).mediaType).toBe("movie");
+    expect(parseMediaNameFromPath("某老剧 (1998) 修复版 全集", true).mediaType).toBe("tv");
+    expect(parseMediaNameFromPath("某老剧 (1998) REMUX 全季", true).mediaType).toBe("tv");
+
+    // 3. 整名被方括号包住的文件不清空片名且不带回 .mkv 后缀；stripLeadingReleaseNoise 清理 TopN + 标签
+    expect(parseMediaNameFromPath("[你的名字].mkv", false).title).toBe("[你的名字]");
+    expect(stripLeadingReleaseNoise("Top10.【蓝光原盘】示例电影")).toBe("示例电影");
+    expect(stripLeadingReleaseNoise("[你的名字]")).toBe("[你的名字]");
+
+    // 4. 端到端：旧卡 Top10.【蓝光原盘】重刮、单片预检 429 标 failed、skipPaths 跳过冲突项与越界过滤、abort 不计入 errors/processedCount
+    const dataDir = await makeTempDir("psyber-openlist-review-");
+    const clock = new VirtualClock(Date.parse("2026-12-28T13:00:00Z"), "Asia/Shanghai");
+    let tmdb429Query: string | null = null;
+    let abortOnQuery: string | null = null;
+    const batchAc = new AbortController();
+    const searchedQueries: string[] = [];
+    const dirEntries: OpenListRawEntry[] = [
+      { name: "Top1.冲突片 (2018)【蓝光原盘】", size: 0, is_dir: true },
+      { name: "Top2.第二部 (2019)【蓝光原盘】", size: 0, is_dir: true },
+      { name: "Top3.第三部 (2020)【蓝光原盘】", size: 0, is_dir: true },
+    ];
+    const movieMap = new Map<string, { id: number; year: number }>([
+      ["冲突片", { id: 201, year: 2018 }],
+      ["第二部", { id: 202, year: 2019 }],
+      ["第三部", { id: 203, year: 2020 }],
+      ["第十部", { id: 210, year: 2021 }],
+    ]);
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const u = new URL(String(input));
+      if (u.hostname === "127.0.0.1" && u.port === "5244") {
+        if (u.pathname === "/api/me") {
+          return new Response(JSON.stringify({ code: 200, data: { base_path: "/" } }), { status: 200 });
+        }
+        if (u.pathname === "/api/fs/list") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { path?: string };
+          if (body.path === "/Top榜") {
+            return new Response(
+              JSON.stringify({ code: 200, data: { content: dirEntries, total: dirEntries.length } }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ code: 200, data: { content: [], total: 0 } }), { status: 200 });
+        }
+      }
+      if (u.hostname === "api.themoviedb.org") {
+        if (u.pathname.endsWith("/search/movie") || u.pathname.endsWith("/search/multi")) {
+          const q = u.searchParams.get("query") ?? "";
+          searchedQueries.push(q);
+          if (abortOnQuery && q === abortOnQuery) {
+            batchAc.abort(new Error("CLIENT_CANCEL"));
+            throw new DOMException("Aborted", "AbortError");
+          }
+          if (tmdb429Query && q === tmdb429Query) {
+            return new Response("too many", { status: 429, headers: { "Retry-After": "9" } });
+          }
+          const hit = movieMap.get(q);
+          if (hit) {
+            return new Response(
+              JSON.stringify({
+                results: [
+                  {
+                    id: hit.id,
+                    ...(u.pathname.endsWith("/search/multi") ? { media_type: "movie" } : {}),
+                    title: q,
+                    original_title: q,
+                    release_date: `${hit.year}-05-01`,
+                    vote_count: 500,
+                    popularity: 20,
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ results: [] }), { status: 200 });
+        }
+        const detailMatch = /\/movie\/(\d+)$/.exec(u.pathname);
+        if (detailMatch) {
+          const id = Number.parseInt(detailMatch[1]!, 10);
+          const found = Array.from(movieMap.entries()).find(([, v]) => v.id === id);
+          if (found) {
+            return new Response(
+              JSON.stringify({
+                id,
+                title: found[0],
+                original_title: found[0],
+                release_date: `${found[1].year}-05-01`,
+                genres: [],
+              }),
+              { status: 200 },
+            );
+          }
+        }
+      }
+      return new Response("not mocked", { status: 404 });
+    }) as typeof fetch;
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      fetchImpl: mockFetch,
+      chatModel: makeMockChatModel(),
+    });
+    try {
+      await runtime.hub.setTmdbApiKey("fake-tmdb-key");
+      await runtime.hub.updateOpenListConfig({
+        enabled: true,
+        baseUrl: "http://127.0.0.1:5244",
+        rootPath: "/",
+        authMode: "guest",
+      });
+
+      // 旧卡标题带 Top10.【蓝光原盘】重刮成功
+      const legacy = runtime.hub.createItem({
+        kind: "screen",
+        title: "Top10.【蓝光原盘】第十部",
+        autoEnrich: false,
+      });
+      const enrichedLegacy = await runtime.hub.enrichItem(legacy.item.id);
+      expect(enrichedLegacy?.enrichStatus).toBe("done");
+      expect(enrichedLegacy?.title).toBe("第十部");
+
+      // 单片导入在预检阶段即遇 TMDB 429：enrichStatus 标 failed 且透出 rateLimited
+      tmdb429Query = "第二部";
+      const singleRl = await runtime.hub.importFromOpenList({
+        mode: "single",
+        path: "/Top榜/Top2.第二部 (2019)【蓝光原盘】",
+        isDir: true,
+      });
+      expect(singleRl.imported).toHaveLength(1);
+      expect(singleRl.imported[0]?.item.enrichStatus).toBe("failed");
+      expect(singleRl.rateLimited).toBe(true);
+      expect(singleRl.rateLimitMessage).toContain("429");
+      tmdb429Query = null;
+
+      // 传 skipPaths 跳过冲突片（且忽略越界 ../ 路径）直达剩余新片，零多余 TMDB 查询
+      searchedQueries.length = 0;
+      abortOnQuery = "第三部";
+      const abortedBatch = await runtime.hub.importFromOpenList(
+        {
+          mode: "directory",
+          dirPath: "/Top榜",
+          throttleMs: 0,
+          maxItems: 5,
+          skipPaths: ["/Top榜/Top1.冲突片 (2018)【蓝光原盘】", "/../outside"],
+        },
+        batchAc.signal,
+      );
+      expect(searchedQueries).toEqual(["第三部"]);
+      expect(abortedBatch.stoppedReason).toBe("aborted");
+      expect(abortedBatch.errors).toHaveLength(0);
+      expect(abortedBatch.remainingCount).toBe(1);
+      expect(abortedBatch.alreadyImportedCount).toBe(1);
+
+      // 恢复后再次续导跳过冲突项，第三部顺利入库
+      abortOnQuery = null;
+      searchedQueries.length = 0;
+      const resumed = await runtime.hub.importFromOpenList({
+        mode: "directory",
+        dirPath: "/Top榜",
+        throttleMs: 0,
+        maxItems: 5,
+        skipPaths: ["/Top榜/Top1.冲突片 (2018)【蓝光原盘】"],
+      });
+      expect(searchedQueries).toEqual(["第三部"]);
+      expect(resumed.imported.map((i) => i.item.title)).toEqual(["第三部"]);
+      expect(resumed.remainingCount).toBe(0);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
   });
 });

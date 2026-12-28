@@ -684,6 +684,11 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         if (!dirPath) {
           return c.json({ error: { code: "MISSING_DIR_PATH", message: "请提供 dirPath" } }, 400);
         }
+        const skipPaths = Array.isArray(body.skipPaths)
+          ? body.skipPaths
+              .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+              .slice(0, 500)
+          : undefined;
         const res = await hub.importFromOpenList(
           {
             mode: "directory",
@@ -691,6 +696,7 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
             ...(status ? { status } : {}),
             ...(typeof body.throttleMs === "number" ? { throttleMs: body.throttleMs } : {}),
             ...(typeof body.maxItems === "number" ? { maxItems: body.maxItems } : {}),
+            ...(skipPaths && skipPaths.length > 0 ? { skipPaths } : {}),
           },
           c.req.raw.signal,
         );

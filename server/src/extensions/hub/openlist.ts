@@ -266,6 +266,41 @@ const SEASON_ONLY_DIR_RE =
 const WEAK_FILE_TITLE_RE =
   /^(?:\d{1,4}|ep?\d{1,4}|s\d{1,2}e\d{1,4}|1080p|2160p|720p|4k|uhd|hdr|remux|bd|bluray|web-?dl|movie|video|film|feature|disc[\s._-]*\d+|cd[\s._-]*\d+|part[\s._-]*\d+|正片|全集|花絮)$/i;
 
+const LEADING_BRACKET_TAGS_RE = /^(?:\s*(?:\[[^\]]{1,36}\]|【[^】]{1,36}】))+\s*/;
+// 匹配片单排名号前缀（如 Top101. / Top.10. / Top 10 - / TOP_05_ / Top101 ）；不误伤《Top Gun》《Top 5》
+const LEADING_TOP_RANK_RE =
+  /^(?:top[\s._-]*\d{1,4}(?:[._\-–—、:：]|\s+[-–—]\s*)|top[._-]?\d{1,4}\s+)/i;
+// 单部电影版发布目录特征（如蓝光原盘/REMUX/剧场版/导演剪辑版/修复版/cc典藏版）；含季集或“全N集/全集/全季”时不生效
+const MOVIE_DIR_EDITION_RE =
+  /(?:蓝光[\s._-]*原盘|原盘[\s._-]*remux|blu[\s._-]*ray[\s._-]*remux|(?:^|[\s._\-\[\(（])remux(?=$|[\s._\-\]\)）版])|剧场版|导演剪辑版|加长版|修复版|cc[\s._-]*典藏版|criterion)/i;
+const FULL_SERIES_TAG_RE = /全\s*(?:\d+\s*)?[集话話期季]/;
+
+/** 剥离片名前导的 Top 排行榜序号（例如 `Top101.狩猎`、`Top 10 - 教父`、`Top101 狩猎`）。 */
+export function stripLeadingTopRankPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  const m = LEADING_TOP_RANK_RE.exec(trimmed);
+  if (!m) return trimmed;
+  const rest = trimmed.slice(m[0].length).trim();
+  return rest.length > 0 ? rest : trimmed;
+}
+
+/** 安全剥离开头方括号标签与片单排名号；若整串都是方括号则保留原文，避免把片名清空。 */
+export function stripLeadingReleaseNoise(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  let s = trimmed;
+  const afterLeadingBrackets = s.replace(LEADING_BRACKET_TAGS_RE, "").trim();
+  if (afterLeadingBrackets.length > 0) {
+    s = afterLeadingBrackets;
+  }
+  const withoutRank = stripLeadingTopRankPrefix(s);
+  if (withoutRank !== s) {
+    const afterRank = withoutRank.replace(LEADING_BRACKET_TAGS_RE, "").trim();
+    s = afterRank.length > 0 ? afterRank : withoutRank;
+  }
+  return s;
+}
+
 export function isWeakParsedTitle(title: string): boolean {
   const trimmed = title.trim();
   if (SEASON_ONLY_DIR_RE.test(trimmed)) return true;
@@ -290,6 +325,11 @@ export function parseMediaNameFromPath(nameOrPath: string, isDir = false): OpenL
       rawStem = `${rawStem.slice(0, tmdbMatch.index)} ${rawStem.slice(tmdbMatch.index + tmdbMatch[0].length)}`.trim();
     }
   }
+
+  // 保留剥离前缀标签前的原始 stem，供电影版标记检测与最终片名兜底（避免 `Top10.【蓝光原盘】...` 丢失标记或 `[你的名字].mkv` 带回扩展名）
+  const stemBeforeNoise = rawStem;
+  // 0.5 剥离开头字幕组方括号标签与片单排名号（如 [DBD-Raws] / Top101.），避免污染年份定位与 TMDB 搜索词
+  rawStem = stripLeadingReleaseNoise(rawStem);
 
   let season: number | null = null;
   let episode: number | null = null;
@@ -324,6 +364,17 @@ export function parseMediaNameFromPath(nameOrPath: string, isDir = false): OpenL
         mediaType = "tv";
       }
     }
+  }
+
+  // 目录本身带明显单部电影版特征且无季集/全N集/全集标记时，按 movie 检索避免撞上同名电视剧
+  if (
+    isDir &&
+    season === null &&
+    episode === null &&
+    !FULL_SERIES_TAG_RE.test(stemBeforeNoise) &&
+    MOVIE_DIR_EDITION_RE.test(stemBeforeNoise)
+  ) {
+    mediaType = "movie";
   }
 
   // 2. 提取年份（1900..2099，避开 1080/2160 分辨率；取最后一个匹配以免误伤《Blade Runner 2049》类片名）
@@ -390,7 +441,7 @@ export function parseMediaNameFromPath(nameOrPath: string, isDir = false): OpenL
     }
   }
 
-  const finalTitle = cleaned || rawStem.replace(/[._]+/g, " ").trim() || base;
+  const finalTitle = cleaned || rawStem.replace(/[._]+/g, " ").trim() || stemBeforeNoise.trim() || base;
   return {
     title: finalTitle,
     year,
@@ -706,6 +757,21 @@ export class OpenListClient {
       }
       if (!resp.ok || !parsed || parsed.code !== 200) {
         const msg = parsed?.message?.trim() || `HTTP ${resp.status}`;
+        const isRateLimited =
+          resp.status === 429 ||
+          parsed?.code === 429 ||
+          /rate[\s_-]*limit|too\s+many\s+requests|频繁|限流|退避|backoff/i.test(msg);
+        if (isRateLimited) {
+          const retryRaw = resp.headers.get("retry-after")?.trim() ?? "";
+          const retrySec = /^\d+$/.test(retryRaw) ? Number.parseInt(retryRaw, 10) : null;
+          const hint =
+            retrySec && retrySec > 0 ? `，建议 ${retrySec}s 后重试` : "，请稍后再试";
+          throw new HubError(
+            "OPENLIST_RATE_LIMITED",
+            `OpenList 或上游网盘触发限流/退避（${msg}）${hint}`,
+            429,
+          );
+        }
         const status: 400 | 403 | 404 | 502 =
           parsed?.code === 403 || resp.status === 403
             ? 403

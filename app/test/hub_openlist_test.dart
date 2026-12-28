@@ -491,4 +491,179 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('TMDB 请求超时'), findsOneWidget);
   });
+
+  test('HubOpenListImportResult 解析分批续导计数与限流字段', () {
+    final res = HubOpenListImportResult.fromJson(<String, dynamic>{
+      'imported': <Map<String, dynamic>>[],
+      'merged': <Map<String, dynamic>>[],
+      'skipped': <Map<String, dynamic>>[],
+      'errors': <Map<String, dynamic>>[
+        <String, dynamic>{'path': '/Top榜/Top4.示例', 'error': 'TMDB HTTP 429（请求过于频繁/限流）'},
+      ],
+      'totalCandidates': 50,
+      'alreadyImportedCount': 30,
+      'remainingCount': 18,
+      'stoppedReason': 'rate_limited',
+      'rateLimited': true,
+      'rateLimitMessage': 'TMDB HTTP 429（请求过于频繁/限流）',
+    });
+    expect(res.totalCandidates, 50);
+    expect(res.alreadyImportedCount, 30);
+    expect(res.remainingCount, 18);
+    expect(res.stoppedReason, 'rate_limited');
+    expect(res.rateLimited, isTrue);
+    expect(res.rateLimitMessage, contains('429'));
+  });
+
+  testWidgets('OpenList 批量导入横幅展示已过滤数、剩余待导数与限流警示', (tester) async {
+    final api = FakePsyberApiClient();
+    api.fakeOpenListConfig = const HubOpenListConfig(
+      enabled: true,
+      baseUrl: 'http://127.0.0.1:5244',
+      rootPath: '/Top榜',
+    );
+    api.fakeOpenListBrowse = const HubOpenListBrowseResult(
+      path: '/Top榜',
+      rootPath: '/Top榜',
+      entries: <HubOpenListEntry>[
+        HubOpenListEntry(
+          name: 'Top1.示例电影 (2018)',
+          path: '/Top榜/Top1.示例电影 (2018)',
+          isDir: true,
+          isVideo: false,
+          parsed: HubOpenListParsedMedia(title: '示例电影', year: 2018, mediaType: 'movie'),
+        ),
+      ],
+    );
+    api.fakeOpenListImportResult = const HubOpenListImportResult(
+      imported: <HubItemSummary>[
+        HubItemSummary(item: HubItemRecord(id: 'm1', kind: 'screen', title: '示例电影')),
+      ],
+      alreadyImportedCount: 30,
+      remainingCount: 19,
+      stoppedReason: 'rate_limited',
+      rateLimited: true,
+      rateLimitMessage: 'TMDB HTTP 429（请求过于频繁/限流）',
+    );
+    final controller = await _createController(api);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => TextButton(
+              onPressed: () => showOpenListLibraryDialog(ctx, controller),
+              child: const Text('open_batch'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open_batch'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('openlist_batch_import_button')));
+    await tester.pumpAndSettle();
+
+    final noticeFinder = find.byKey(const Key('openlist_banner_notice'));
+    expect(noticeFinder, findsOneWidget);
+    final noticeText = tester.widget<Text>(noticeFinder);
+    expect(noticeText.data, contains('新收入 1 部'));
+    expect(noticeText.data, contains('已过滤已有 30 部'));
+    expect(noticeText.data, contains('剩余 19 部未导入'));
+    expect(noticeText.data, contains('429'));
+    final colors = PsyberTheme.light().extension<PsyberColors>()!;
+    expect(noticeText.style?.color, colors.thresholdAmber);
+    final noticeContainer = tester.widget<Container>(
+      find.ancestor(of: noticeFinder, matching: find.byType(Container)).first,
+    );
+    expect((noticeContainer.decoration as BoxDecoration?)?.color, colors.thresholdAmberSoft);
+  });
+
+  testWidgets('OpenList 批量导入记录片源冲突路径并在续导时传 skipPaths，刷新后清空', (tester) async {
+    final api = FakePsyberApiClient();
+    api.fakeOpenListConfig = const HubOpenListConfig(
+      enabled: true,
+      baseUrl: 'http://127.0.0.1:5244',
+      rootPath: '/Top榜',
+    );
+    api.fakeOpenListBrowse = const HubOpenListBrowseResult(
+      path: '/Top榜',
+      rootPath: '/Top榜',
+      entries: <HubOpenListEntry>[
+        HubOpenListEntry(
+          name: 'Top1.冲突片 (2018)',
+          path: '/Top榜/Top1.冲突片 (2018)',
+          isDir: true,
+          isVideo: false,
+          parsed: HubOpenListParsedMedia(title: '冲突片', year: 2018, mediaType: 'movie'),
+        ),
+        HubOpenListEntry(
+          name: 'Top2.新片 (2020)',
+          path: '/Top榜/Top2.新片 (2020)',
+          isDir: true,
+          isVideo: false,
+          parsed: HubOpenListParsedMedia(title: '新片', year: 2020, mediaType: 'movie'),
+        ),
+      ],
+    );
+    var callIdx = 0;
+    api.onOpenListImport = (payload) {
+      callIdx += 1;
+      if (callIdx == 1) {
+        return const HubOpenListImportResult(
+          skipped: <HubOpenListSkippedEntry>[
+            HubOpenListSkippedEntry(
+              path: '/Top榜/Top1.冲突片 (2018)',
+              itemId: 'existing-1',
+              title: '冲突片',
+              reason: 'watch_source_conflict',
+            ),
+          ],
+          remainingCount: 1,
+          stoppedReason: 'max_items',
+        );
+      }
+      return const HubOpenListImportResult(
+        imported: <HubItemSummary>[
+          HubItemSummary(item: HubItemRecord(id: 'm2', kind: 'screen', title: '新片')),
+        ],
+        remainingCount: 0,
+      );
+    };
+    final controller = await _createController(api);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => TextButton(
+              onPressed: () => showOpenListLibraryDialog(ctx, controller),
+              child: const Text('open_skip'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open_skip'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('openlist_batch_import_button')));
+    await tester.pumpAndSettle();
+    expect(api.openListImportPayloads[0]['skipPaths'], isNull);
+
+    await tester.tap(find.byKey(const Key('openlist_batch_import_button')));
+    await tester.pumpAndSettle();
+    expect(api.openListImportPayloads[1]['skipPaths'], <String>['/Top榜/Top1.冲突片 (2018)']);
+
+    await tester.tap(find.byTooltip('刷新目录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('openlist_batch_import_button')));
+    await tester.pumpAndSettle();
+    expect(api.openListImportPayloads[2]['skipPaths'], isNull);
+  });
 }

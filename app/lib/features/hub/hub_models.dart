@@ -708,6 +708,12 @@ class HubOpenListImportResult {
     this.skipped = const <HubOpenListSkippedEntry>[],
     int? skippedCount,
     this.errors = const <String>[],
+    this.totalCandidates,
+    this.alreadyImportedCount = 0,
+    this.remainingCount = 0,
+    this.stoppedReason,
+    this.rateLimited = false,
+    this.rateLimitMessage,
   }) : _skippedCount = skippedCount;
 
   final List<HubItemSummary> imported;
@@ -716,6 +722,12 @@ class HubOpenListImportResult {
   final int? _skippedCount;
   int get skippedCount => _skippedCount ?? skipped.length;
   final List<String> errors;
+  final int? totalCandidates;
+  final int alreadyImportedCount;
+  final int remainingCount;
+  final String? stoppedReason; // 'max_items' | 'rate_limited' | 'aborted'
+  final bool rateLimited;
+  final String? rateLimitMessage;
 
   factory HubOpenListImportResult.fromJson(Map<String, dynamic> json) {
     final rawImp = json['imported'];
@@ -749,6 +761,12 @@ class HubOpenListImportResult {
               .map((e) => _optStr(e['error']) ?? _optStr(e['path']) ?? '导入失败')
               .toList(growable: false)
           : const <String>[],
+      totalCandidates: _optInt(json['totalCandidates']),
+      alreadyImportedCount: _optInt(json['alreadyImportedCount']) ?? 0,
+      remainingCount: _optInt(json['remainingCount']) ?? 0,
+      stoppedReason: _optStr(json['stoppedReason']),
+      rateLimited: json['rateLimited'] == true,
+      rateLimitMessage: _optStr(json['rateLimitMessage']),
     );
   }
 }

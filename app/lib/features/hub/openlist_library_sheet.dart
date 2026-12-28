@@ -98,6 +98,9 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
   String? _busyPath;
   bool _batchImporting = false;
   String? _bannerNotice;
+  bool _bannerIsWarning = false;
+  String? _conflictPathsDir;
+  final Set<String> _sessionConflictPaths = <String>{};
   String _launchMode = 'play_only'; // 'play_only' | 'together' | 'solo'
 
   @override
@@ -246,7 +249,10 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
     setState(() {
       _loadingDir = true;
       _browseError = null;
-      if (clearBanner) _bannerNotice = null;
+      if (clearBanner) {
+        _bannerNotice = null;
+        _bannerIsWarning = false;
+      }
     });
     try {
       final res = await widget.controller.browseHubOpenList(
@@ -256,6 +262,10 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
       if (!mounted) return;
       if (res != null) {
         setState(() {
+          if (refresh || _conflictPathsDir != res.path) {
+            _conflictPathsDir = res.path;
+            _sessionConflictPaths.clear();
+          }
           _currentPath = res.path;
           _rootPath = res.rootPath;
           _entries = res.entries;
@@ -274,6 +284,7 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
     setState(() {
       _busyPath = entry.path;
       _bannerNotice = null;
+      _bannerIsWarning = false;
     });
     try {
       final mode = _launchMode == 'play_only' ? null : _launchMode;
@@ -285,9 +296,15 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
       );
       if (!mounted) return;
       if (res.ok) {
-        setState(() => _bannerNotice = '已唤起 ${res.launchedTarget ?? "IINA"}');
+        setState(() {
+          _bannerIsWarning = false;
+          _bannerNotice = '已唤起 ${res.launchedTarget ?? "IINA"}';
+        });
       } else {
-        setState(() => _bannerNotice = res.message ?? '未能唤起 IINA');
+        setState(() {
+          _bannerIsWarning = true;
+          _bannerNotice = res.message ?? '未能唤起 IINA';
+        });
       }
     } finally {
       if (mounted) setState(() => _busyPath = null);
@@ -302,6 +319,7 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
     setState(() {
       _busyPath = entry.path;
       _bannerNotice = null;
+      _bannerIsWarning = false;
     });
     HubOpenListSkippedEntry? pendingConflict;
     try {
@@ -313,33 +331,56 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
         if (replaceWatchSource) 'replaceWatchSource': true,
       });
       if (!mounted) return;
+      final rlHint = (res != null && res.rateLimited && (res.rateLimitMessage?.trim().isNotEmpty ?? false))
+          ? '（${res.rateLimitMessage!.trim()}，稍后可在详情页重试刮削）'
+          : '';
       if (res != null && res.imported.isNotEmpty) {
+        _sessionConflictPaths.remove(entry.path);
         final item = res.imported.first.item;
-        setState(() => _bannerNotice = '《${item.title}》已收入影院片单');
+        setState(() {
+          _bannerIsWarning = rlHint.isNotEmpty;
+          _bannerNotice = '《${item.title}》已收入影院片单$rlHint';
+        });
       } else if (res != null && res.merged.isNotEmpty) {
+        _sessionConflictPaths.remove(entry.path);
         final m = res.merged.first;
-        setState(
-          () => _bannerNotice = m.replacedWatchSource
-              ? '《${m.item.item.title}》已替换为新片源'
-              : '《${m.item.item.title}》已合并到现有片单并挂上片源',
-        );
+        setState(() {
+          _bannerIsWarning = rlHint.isNotEmpty;
+          _bannerNotice = m.replacedWatchSource
+              ? '《${m.item.item.title}》已替换为新片源$rlHint'
+              : '《${m.item.item.title}》已合并到现有片单并挂上片源$rlHint';
+        });
       } else if (res != null && res.skipped.isNotEmpty) {
         final skipped = res.skipped.first;
         if (skipped.isWatchSourceConflict && !replaceWatchSource) {
           pendingConflict = skipped;
           setState(() => _bannerNotice = '片库中已存在《${skipped.title}》且已有其他片源');
         } else {
-          setState(() => _bannerNotice = '该片源已在影院片单中');
+          _sessionConflictPaths.remove(entry.path);
+          setState(() {
+            _bannerIsWarning = rlHint.isNotEmpty;
+            _bannerNotice = '该片源已在影院片单中$rlHint';
+          });
         }
       } else if (res != null && res.skippedCount > 0) {
-        setState(() => _bannerNotice = '该片源已在影院片单中');
+        _sessionConflictPaths.remove(entry.path);
+        setState(() {
+          _bannerIsWarning = rlHint.isNotEmpty;
+          _bannerNotice = '该片源已在影院片单中$rlHint';
+        });
       } else if (res != null && res.errors.isNotEmpty) {
-        setState(() => _bannerNotice = res.errors.first);
+        setState(() {
+          _bannerIsWarning = true;
+          _bannerNotice = res.errors.first;
+        });
       }
       await _loadDir(_currentPath, clearBanner: false);
     } catch (e) {
       if (!mounted) return;
-      setState(() => _bannerNotice = _formatError(e));
+      setState(() {
+        _bannerIsWarning = true;
+        _bannerNotice = _formatError(e);
+      });
     } finally {
       if (mounted) setState(() => _busyPath = null);
     }
@@ -387,30 +428,62 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
     if (_batchImporting || _loadingDir) return;
     setState(() {
       _batchImporting = true;
-      _bannerNotice = '正在温和刮削本目录片源，请稍候…';
+      _bannerIsWarning = false;
+      _bannerNotice = '正在温和刮削本目录片源（单批最多 30 部），请稍候…';
     });
     try {
+      final skipPaths = (_conflictPathsDir == _currentPath && _sessionConflictPaths.isNotEmpty)
+          ? _sessionConflictPaths.toList(growable: false)
+          : const <String>[];
       final res = await widget.controller.importFromHubOpenList(<String, Object?>{
         'mode': 'directory',
         'dirPath': _currentPath,
         'status': 'want',
+        if (skipPaths.isNotEmpty) 'skipPaths': skipPaths,
       });
       if (!mounted) return;
       if (res != null) {
-        final conflicts = res.skipped.where((s) => s.isWatchSourceConflict).length;
+        final conflictEntries =
+            res.skipped.where((s) => s.isWatchSourceConflict).toList(growable: false);
+        if (conflictEntries.isNotEmpty) {
+          _conflictPathsDir = _currentPath;
+          for (final s in conflictEntries) {
+            if (s.path.trim().isNotEmpty) {
+              _sessionConflictPaths.add(s.path.trim());
+            }
+          }
+        }
+        final conflicts = conflictEntries.length;
+        final alreadySkipped = res.alreadyImportedCount + (res.skippedCount - conflicts);
         final parts = <String>[
           '新收入 ${res.imported.length} 部',
           if (res.merged.isNotEmpty) '合并 ${res.merged.length} 部',
           if (conflicts > 0) '片源冲突跳过 $conflicts 部',
-          if (res.skippedCount - conflicts > 0) '跳过已有 ${res.skippedCount - conflicts} 部',
-          if (res.errors.isNotEmpty) '失败 ${res.errors.length} 部',
+          if (alreadySkipped > 0) '已过滤已有 $alreadySkipped 部',
+          if (res.errors.isNotEmpty)
+            (!res.rateLimited && res.remainingCount == 0
+                ? '失败 ${res.errors.length} 部（未入库，再点「导入本目录」可重试）'
+                : '失败 ${res.errors.length} 部'),
+          if (res.remainingCount > 0)
+            '剩余 ${res.remainingCount} 部未导入（再点「导入本目录」继续）',
         ];
-        setState(() => _bannerNotice = parts.join(' · '));
+        if (res.rateLimited && (res.rateLimitMessage?.trim().isNotEmpty ?? false)) {
+          parts.add(res.rateLimitMessage!.trim());
+        } else if (res.errors.isNotEmpty) {
+          parts.add('首条错误：${res.errors.first}');
+        }
+        setState(() {
+          _bannerIsWarning = res.rateLimited || res.errors.isNotEmpty;
+          _bannerNotice = parts.join(' · ');
+        });
       }
       await _loadDir(_currentPath, clearBanner: false);
     } catch (e) {
       if (!mounted) return;
-      setState(() => _bannerNotice = _formatError(e));
+      setState(() {
+        _bannerIsWarning = true;
+        _bannerNotice = _formatError(e);
+      });
     } finally {
       if (mounted) setState(() => _batchImporting = false);
     }
@@ -765,10 +838,17 @@ class _OpenListLibraryDialogState extends State<_OpenListLibraryDialog> {
             margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
-              color: colors.celadonWash,
+              color: _bannerIsWarning ? colors.thresholdAmberSoft : colors.celadonWash,
               borderRadius: BorderRadius.circular(8),
             ),
-            child: Text(_bannerNotice!, style: TextStyle(fontSize: 12, color: colors.inkDeep)),
+            child: Text(
+              _bannerNotice!,
+              key: const Key('openlist_banner_notice'),
+              style: TextStyle(
+                fontSize: 12,
+                color: _bannerIsWarning ? colors.thresholdAmber : colors.inkDeep,
+              ),
+            ),
           ),
         Divider(height: 1, color: colors.hairline),
         Flexible(

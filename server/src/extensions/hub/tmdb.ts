@@ -82,6 +82,21 @@ function extractYear(dateStr: unknown): number | null {
   return Number.isFinite(yr) && yr >= 1880 && yr <= 2100 ? yr : null;
 }
 
+export class TmdbHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly retryAfterSec?: number | null,
+  ) {
+    super(message);
+    this.name = "TmdbHttpError";
+  }
+}
+
+export function isTmdbRateLimitError(err: unknown): err is TmdbHttpError {
+  return err instanceof TmdbHttpError && err.status === 429;
+}
+
 async function fetchTmdbJson(
   endpointPath: string,
   params: Record<string, string>,
@@ -93,7 +108,16 @@ async function fetchTmdbJson(
   try {
     const resp = await doFetch(url, { method: "GET", headers, signal });
     if (!resp.ok) {
-      throw new Error(`TMDB HTTP ${resp.status}`);
+      if (resp.status === 429) {
+        const retryRaw = resp.headers.get("retry-after")?.trim() ?? "";
+        const retryAfterSec = /^\d+$/.test(retryRaw) ? Number.parseInt(retryRaw, 10) : null;
+        const msg =
+          retryAfterSec && retryAfterSec > 0
+            ? `TMDB HTTP 429（请求过于频繁/限流，建议 ${retryAfterSec}s 后重试）`
+            : "TMDB HTTP 429（请求过于频繁/限流）";
+        throw new TmdbHttpError(429, msg, retryAfterSec);
+      }
+      throw new TmdbHttpError(resp.status, `TMDB HTTP ${resp.status}`);
     }
     const parsed = (await resp.json()) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -265,7 +289,8 @@ export async function searchTmdbSmart(
       try {
         const typed = await searchTmdbTyped(q, opts.mediaType, ctx, { year: opts.year });
         if (typed.length > 0) return typed;
-      } catch {
+      } catch (err) {
+        if (isTmdbRateLimitError(err) || ctx.signal?.aborted) throw err;
         // 兼容仅支持 /search/multi 的环境或上游临时异常，降级回 multi
       }
     }
@@ -304,7 +329,8 @@ export async function searchTmdbSmart(
       if (extra.length > 0) {
         merged = mergeCandidates(merged, extra);
       }
-    } catch {
+    } catch (err) {
+      if (isTmdbRateLimitError(err) || ctx.signal?.aborted) throw err;
       // 备选标题补查失败不阻断已有结果
     }
   }

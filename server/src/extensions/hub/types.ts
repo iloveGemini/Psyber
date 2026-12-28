@@ -428,7 +428,7 @@ export class HubError extends Error {
   constructor(
     public readonly code: string,
     message: string,
-    public readonly status: 400 | 403 | 404 | 409 | 502 = 400,
+    public readonly status: 400 | 403 | 404 | 409 | 429 | 502 = 400,
   ) {
     super(message);
     this.name = "HubError";
