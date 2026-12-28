@@ -1500,6 +1500,12 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     proposal: cinemaProposal,
                     controller: widget.controller,
                   ),
+                for (final watchInvite in item.watchInvites)
+                  ChatWatchInviteCard(
+                    key: ValueKey('watch_invite_${watchInvite.id}'),
+                    invite: watchInvite,
+                    controller: widget.controller,
+                  ),
                 if (item.aborted)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),

@@ -167,6 +167,31 @@ export interface CinemaProposalCardRecord {
   createdAt: number;
 }
 
+export interface WatchInviteSourceRecord {
+  kind: "app" | "url" | "openlist";
+  appName?: string | null;
+  bundleId?: string | null;
+  url?: string | null;
+  openlistPath?: string | null;
+  openlistIsDir?: boolean;
+  openlistLastFile?: string | null;
+}
+
+export interface WatchInviteCardRecord {
+  id: string;
+  itemId?: string;
+  title: string;
+  year?: number;
+  mediaType?: "movie" | "tv";
+  creator?: string;
+  coverUrl?: string;
+  note: string;
+  episodePath?: string;
+  episodeLabel?: string;
+  watchSource?: WatchInviteSourceRecord | null;
+  createdAt: number;
+}
+
 export interface PendingDoorUpdate {
   from: DoorState;
   to: DoorState;
@@ -197,6 +222,7 @@ export interface ToolExecutionContext {
   drawerRequests?: DrawerRequestCardRecord[];
   scheduleCards?: ScheduleCardRecord[];
   cinemaProposals?: CinemaProposalCardRecord[];
+  watchInvites?: WatchInviteCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
   /** 延迟到本轮审计与回复事件落库后再写入 events，确保 wake_trigger / tool_step / tool_result -> wake/chat -> door_note 单调 seq 时序 */
@@ -208,6 +234,7 @@ export interface ToolExecutionContext {
   onDrawerRequestCard?: (card: DrawerRequestCardRecord) => void;
   onScheduleCard?: (card: ScheduleCardRecord) => void;
   onCinemaProposalCard?: (card: CinemaProposalCardRecord) => void;
+  onWatchInviteCard?: (card: WatchInviteCardRecord) => void;
   onDeskUpdated?: (info: { action: string; path?: string }) => void;
   onDrawerUpdated?: (info: { scope: "mine" | "resident" | "collections"; id?: string }) => void;
   onDrawerRequestUpdated?: (request: Record<string, unknown>) => void;

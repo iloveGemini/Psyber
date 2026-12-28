@@ -42,6 +42,7 @@ const PROTECTED_RESULT_TOOLS = new Set<string>([
   "hub.update_progress",
   "hub.upsert",
   "hub.open_note",
+  "hub.invite_watch",
   "leave_door_note",
   "share",
   "express",

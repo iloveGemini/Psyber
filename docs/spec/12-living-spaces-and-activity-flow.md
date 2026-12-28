@@ -140,6 +140,10 @@
   - **温和刮削、查重挂载与片单绑定**：用户在影院页通过「OpenList 片库」浏览配置根目录下的视频与剧集文件夹，支持单片入架或单目录温和串行批量导入；导入时**先解析/检索 TMDB 再查重**（优先级：`openlistPath` 完全相同跳过 → `external_ref` 相同合并 → 标题/别名归一化且年份不冲突/TMDB 不冲突时兜底合并），命中旧卡时保留旧卡 `id` 与双人进度/批注/剧情/伴看关联、状态不倒退、仅补全缺失 `watchSource`（已有不同片源时不静默覆盖，并返回 `reason: "watch_source_conflict"` 供用户确认 `replaceWatchSource`）；同时在详情页提供手动合并接口 `POST /api/v1/hub/items/:id/merge`（`{ sourceItemId }`，支持 `screen`/`music` 同品类事务合并进度、批注、分集剧情、伴看关联、私藏匣引用与 `sourceAliases`）。已有片单条目亦可在详情页一键绑定 OpenList 文件/目录。
   - **实时签发与唤起 IINA**：用户点播时由服务端实时向 OpenList 请求最新签名入口（`<baseUrl>/d/<encodedPath>?sign=<sign>`，天然沿用 OpenList 后台配置的 302 直链或本机代理策略），若同目录存在同名 `.srt`/`.ass`/`.ssa`/`.vtt` 字幕则一并签发并拼装 `iina://weblink?url=...[&mpv_sub-file=...]`；由 macOS 客户端经 `NSWorkspace` 唤起 IINA 开播，并支持一键联动开启「一起看 / 独看记录」。
   - **Psyber 只读片库边界**：不向 Psyber 暴露原始 OpenList 目录浏览或写操作工具；Psyber 仍仅通过既有 `hub.list`（新增可选 `playable_only: true` 筛选）与 `hub.get` 翻阅**已完成刮削入架的影院片单**，并在结果中明确标注 `[影视·片库可播]` 方便约看挑片。
+  - **聊天观影邀请卡（`hub.invite_watch` / `turn.watch_invite`）**：Psyber 可调用 `hub.invite_watch` 向对方发出带海报与片源的观影邀请卡（优先传 `item_id`，无架上作品也可传自由 `title`）：
+    - 传入 `episode_path` 时必须校验目标作品绑定的是 OpenList 剧集目录且路径归属该目录，越界或不适用时当场返回 `ok: false`；
+    - 关联了 `item_id` 的邀请卡不固化瞬时 `openlistLastFile` 快照，用户点击「IINA 一起看」时由服务端按最新观看进度或实播记录续播（避免跳回旧集或换绑目录后失效）；
+    - 唤醒轮发出邀请卡后即使模型以 `[SILENT]` 收尾，也不判为静默行（同时抑制纯 `[SILENT]` 文本），确保卡片可见落库；该工具回执列入跨轮防折叠清单。
 - **拉起归属客户端原生层（不归 Bun 服务端）**：
   - **macOS（沙盒合规）**：由 Flutter macOS 客户端通过原生 `MethodChannel` 调用 **`NSWorkspace.shared.urlForApplication(withBundleIdentifier:)` + `NSWorkspace.shared.openApplication(at:configuration:)`** 拉起目标视频 App，或经 `NSWorkspace.shared.open(url)` 唤起 `iina://weblink?...`（先检测 `com.colliderli.iina` 是否安装）；若缺失则轻提示。
   - **iOS / Android**：若用户为该剧手动填写了 `url`，经 `url_launcher`（`LaunchMode.externalApplication`）通过系统 Universal Link 唤起对应 App 或网页；若仅记录了桌面端 `bundleId` 或 `openlist` 片源且无 `url`，轻提示桌面端可用。

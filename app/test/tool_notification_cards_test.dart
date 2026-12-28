@@ -1,14 +1,67 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:psyber_app/core/media/desktop_media.dart';
 import 'package:psyber_app/core/models/models.dart';
+import 'package:psyber_app/core/network/api_client.dart';
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/features/activities/cinema_character_proposals.dart';
 import 'package:psyber_app/features/chat/widgets/tool_notification_cards.dart';
+import 'package:psyber_app/features/hub/hub_models.dart';
 import 'package:psyber_app/features/space/space_models.dart';
 import 'package:psyber_app/shared/theme.dart';
 
 import 'psyber_app_test.dart';
+
+class _RecordingWatchInviteApiClient extends FakePsyberApiClient {
+  String? lastResolveItemId;
+  String? lastResolvePath;
+  String? lastResolveEpisodePath;
+  bool failStartCinema = false;
+
+  @override
+  Future<HubOpenListPlayback> resolveHubOpenListPlayback(
+    ConnectionProfile profile, {
+    String? itemId,
+    String? path,
+    bool? isDir,
+    String? episodePath,
+    int? season,
+    int? episode,
+    bool? recordLastFile,
+  }) async {
+    lastResolveItemId = itemId;
+    lastResolvePath = path;
+    lastResolveEpisodePath = episodePath;
+    return super.resolveHubOpenListPlayback(
+      profile,
+      itemId: itemId,
+      path: path,
+      isDir: isDir,
+      episodePath: episodePath,
+      season: season,
+      episode: episode,
+      recordLastFile: recordLastFile,
+    );
+  }
+
+  @override
+  Future<CinemaStartResult> startCinemaActivity(
+    ConnectionProfile profile, {
+    String? title,
+    String mode = 'together',
+  }) async {
+    if (failStartCinema) {
+      throw const ApiException(
+        statusCode: 500,
+        code: 'CINEMA_FAILED',
+        message: '伴看服务暂不可用',
+      );
+    }
+    return super.startCinemaActivity(profile, title: title, mode: mode);
+  }
+}
 
 void main() {
   group('TimelineItem 通知卡片字段解析', () {
@@ -57,6 +110,23 @@ void main() {
             'createdAt': 1766800000000,
           },
         ],
+        'watchInvites': [
+          {
+            'id': 'winv_1',
+            'itemId': 'hub_1',
+            'title': '花样年华',
+            'year': 2000,
+            'mediaType': 'movie',
+            'creator': '王家卫',
+            'note': '今晚一起看？',
+            'watchSource': {
+              'kind': 'openlist',
+              'openlistPath': '/电影/花样年华.mkv',
+              'openlistIsDir': false,
+            },
+            'createdAt': 1766800000000,
+          },
+        ],
       };
 
       final parsed = TimelineItem.fromJson(raw);
@@ -71,6 +141,11 @@ void main() {
       expect(parsed.cinemaProposals, hasLength(1));
       expect(parsed.cinemaProposals.first.name, '玲子');
 
+      expect(parsed.watchInvites, hasLength(1));
+      expect(parsed.watchInvites.first.title, '花样年华');
+      expect(parsed.watchInvites.first.isOpenList, isTrue);
+      expect(parsed.watchInvites.first.watchSource?.badgeLabel, 'IINA · OpenList');
+
       final retracted = TimelineItem.fromJson(<String, dynamic>{
         ...raw,
         'retracted': true,
@@ -78,6 +153,7 @@ void main() {
       expect(retracted.drawerRequests, isEmpty);
       expect(retracted.scheduleCards, isEmpty);
       expect(retracted.cinemaProposals, isEmpty);
+      expect(retracted.watchInvites, isEmpty);
     });
   });
 
@@ -366,6 +442,168 @@ void main() {
       await tester.pump();
       expect(find.byKey(const Key('chat_cinema_proposal_resolved_prop_cold_1')), findsOneWidget);
       expect(find.text('已处理'), findsOneWidget);
+    });
+
+    testWidgets('ChatWatchInviteCard 根据是否附带 OpenList 片源展示对应徽标与按钮', (tester) async {
+      final controller = await createController(tester);
+
+      const openlistInvite = WatchInviteCardItem(
+        id: 'winv_ol_1',
+        itemId: 'hub_1',
+        title: '花样年华',
+        year: 2000,
+        mediaType: 'movie',
+        creator: '王家卫',
+        note: '今晚一起重温？',
+        watchSource: WatchInviteSource(
+          kind: 'openlist',
+          openlistPath: '/电影/花样年华.mkv',
+        ),
+        createdAt: 1766800000000,
+      );
+
+      const plainInvite = WatchInviteCardItem(
+        id: 'winv_plain_1',
+        title: '重庆森林',
+        note: '先开一起看模式聊两句',
+        createdAt: 1766800001000,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: Column(
+              children: [
+                ChatWatchInviteCard(
+                  invite: openlistInvite,
+                  controller: controller,
+                ),
+                ChatWatchInviteCard(
+                  invite: plainInvite,
+                  controller: controller,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byKey(const Key('chat_watch_invite_card_winv_ol_1')), findsOneWidget);
+      expect(find.text('《花样年华》'), findsOneWidget);
+      expect(find.text('IINA · OpenList'), findsOneWidget);
+      expect(find.text('IINA 一起看'), findsOneWidget);
+      expect(find.byKey(const Key('watch_invite_play_only_winv_ol_1')), findsOneWidget);
+
+      expect(find.byKey(const Key('chat_watch_invite_card_winv_plain_1')), findsOneWidget);
+      expect(find.text('《重庆森林》'), findsOneWidget);
+      expect(find.text('一起看'), findsOneWidget);
+      expect(find.byKey(const Key('watch_invite_play_only_winv_plain_1')), findsNothing);
+    });
+
+    testWidgets('ChatWatchInviteCard 不传旧 openlistLastFile、如实反馈伴看失败并在切卡时清空反馈', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      DesktopMediaBridge.openIinaUrlOverride = (_) async =>
+          const OpenAppResult(ok: true, appName: 'IINA');
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        DesktopMediaBridge.openIinaUrlOverride = null;
+        DesktopMediaBridge.openExternalUrlOverride = null;
+      });
+
+      final api = _RecordingWatchInviteApiClient();
+      api.failStartCinema = true;
+      final storage = MemorySessionStorage();
+      await storage.save(
+        const ConnectionProfile(
+          baseUrl: 'http://127.0.0.1:3721',
+          token: 'tok-test',
+          instanceId: 'inst-test',
+          deviceId: 'dev-test',
+          deviceName: 'Test Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      await controller.initialize();
+      addTearDown(controller.dispose);
+
+      const invite1 = WatchInviteCardItem(
+        id: 'winv_stale_1',
+        itemId: 'hub_tv_1',
+        title: '繁花',
+        watchSource: WatchInviteSource(
+          kind: 'openlist',
+          openlistPath: '/剧集/繁花',
+          openlistIsDir: true,
+          openlistLastFile: '/剧集/繁花/S01E01.mkv',
+        ),
+        createdAt: 1766800000000,
+      );
+      const invite2 = WatchInviteCardItem(
+        id: 'winv_stale_2',
+        itemId: 'hub_tv_2',
+        title: '漫长的季节',
+        watchSource: WatchInviteSource(
+          kind: 'openlist',
+          openlistPath: '/剧集/漫长的季节',
+          openlistIsDir: true,
+        ),
+        createdAt: 1766800001000,
+      );
+
+      final inviteNotifier = ValueNotifier<WatchInviteCardItem>(invite1);
+      addTearDown(inviteNotifier.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: ValueListenableBuilder<WatchInviteCardItem>(
+              valueListenable: inviteNotifier,
+              builder: (_, inv, __) => ChatWatchInviteCard(
+                invite: inv,
+                controller: controller,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('watch_invite_together_winv_stale_1')));
+      await tester.pumpAndSettle();
+
+      // 已关联 itemId 时不能把卡片上的陈旧 openlistLastFile 快照传给服务端
+      expect(api.lastResolveItemId, 'hub_tv_1');
+      expect(api.lastResolveEpisodePath, isNull);
+      // 伴看启动失败时不得误报「已在 IINA 打开并开启一起看」
+      expect(find.textContaining('但未能开启一起看'), findsOneWidget);
+      expect(find.text('已在 IINA 打开并开启一起看'), findsNothing);
+
+      // 切到另一张卡片时（模拟消息版本切换 / 复用 State），旧反馈必须清空
+      inviteNotifier.value = invite2;
+      await tester.pumpAndSettle();
+      expect(find.textContaining('但未能开启一起看'), findsNothing);
+
+      // 非 macOS 且带备用 url 回退时，不应误报「已在 IINA 打开」
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      DesktopMediaBridge.openExternalUrlOverride = (_) async => true;
+      api.failStartCinema = false;
+      const fallbackInvite = WatchInviteCardItem(
+        id: 'winv_fb_1',
+        itemId: 'hub_1',
+        title: '花样年华',
+        watchSource: WatchInviteSource(
+          kind: 'openlist',
+          openlistPath: '/电影/花样年华.mkv',
+          url: 'https://example.com/watch',
+        ),
+      );
+      inviteNotifier.value = fallbackInvite;
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('watch_invite_together_winv_fb_1')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('已在 IINA 打开'), findsNothing);
+      expect(find.textContaining('https://example.com/watch'), findsOneWidget);
     });
   });
 }

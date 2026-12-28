@@ -1927,6 +1927,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         onDrawerRequestCard: (card) => sse.emit("turn.drawer_request", { turnId: wakeTurnId, card }),
         onScheduleCard: (card) => sse.emit("turn.schedule_card", { turnId: wakeTurnId, card }),
         onCinemaProposalCard: (card) => sse.emit("turn.cinema_proposal", { turnId: wakeTurnId, card }),
+        onWatchInviteCard: (card) => sse.emit("turn.watch_invite", { turnId: wakeTurnId, card }),
         onDeskUpdated: (info) => sse.emit("desk.updated", { ...info }),
         onDrawerUpdated: (info) => sse.emit("drawer.updated", { ...info }),
         onDrawerRequestUpdated: (request) => sse.emit("drawer.request.updated", { request }),

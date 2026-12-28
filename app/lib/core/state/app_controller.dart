@@ -2280,6 +2280,94 @@ class AppController {
     }
   }
 
+  Future<WatchSourceLaunchResult> _finishLaunchWithCinemaMode(
+    WatchSourceLaunchResult launched, {
+    required String title,
+    required String? startCinemaMode,
+  }) async {
+    if (!launched.ok || startCinemaMode == null) return launched;
+    String? warning;
+    try {
+      await _ensureCinemaModeAfterLaunch(startCinemaMode, title: title);
+    } on ApiException catch (e) {
+      final modeLabel = startCinemaMode == 'solo' ? '独看记录' : '一起看';
+      warning = '已打开播放，但未能开启$modeLabel：${e.message}';
+    } catch (e) {
+      final modeLabel = startCinemaMode == 'solo' ? '独看记录' : '一起看';
+      warning = '已打开播放，但未能开启$modeLabel：$e';
+    }
+    if (warning == null) return launched;
+    return WatchSourceLaunchResult(
+      ok: true,
+      launchedTarget: launched.launchedTarget,
+      warning: warning,
+    );
+  }
+
+  Future<WatchSourceLaunchResult> _launchPlaybackSource({
+    required String title,
+    required bool isOpenList,
+    String? itemId,
+    String? openlistPath,
+    bool? openlistIsDir,
+    String? episodePath,
+    String? appName,
+    String? bundleId,
+    String? url,
+    String? startCinemaMode,
+  }) async {
+    final cleanUrl = (url ?? '').trim();
+    if (isOpenList) {
+      // 移动端 / Web 若已补充网页或分享链接，优先回退外链唤起（Spec 12 §4.2）
+      if ((kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) &&
+          cleanUrl.isNotEmpty) {
+        final fallback = await DesktopMediaBridge.launchWatchSource(
+          url: cleanUrl,
+        );
+        return _finishLaunchWithCinemaMode(
+          fallback,
+          title: title,
+          startCinemaMode: startCinemaMode,
+        );
+      }
+      try {
+        final playback = await resolveHubOpenListPlayback(
+          itemId: itemId,
+          path: itemId == null ? openlistPath : null,
+          isDir: itemId == null ? openlistIsDir : null,
+          episodePath: episodePath,
+        );
+        if (playback == null || playback.iinaUrl.isEmpty) {
+          return const WatchSourceLaunchResult(ok: false, message: '未能解析 OpenList 播放链接');
+        }
+        final launched = await DesktopMediaBridge.launchIinaStream(
+          playback.iinaUrl,
+          title: title,
+        );
+        return await _finishLaunchWithCinemaMode(
+          launched,
+          title: title,
+          startCinemaMode: startCinemaMode,
+        );
+      } on ApiException catch (e) {
+        return WatchSourceLaunchResult(ok: false, message: e.message);
+      } catch (e) {
+        return WatchSourceLaunchResult(ok: false, message: '解析 OpenList 播放链接失败：$e');
+      }
+    }
+
+    final launched = await DesktopMediaBridge.launchWatchSource(
+      appName: appName,
+      bundleId: bundleId,
+      url: url,
+    );
+    return _finishLaunchWithCinemaMode(
+      launched,
+      title: title,
+      startCinemaMode: startCinemaMode,
+    );
+  }
+
   /// 统一拉起影视作品的观看来源：
   /// - OpenList 片源：实时向服务端换取新鲜签名直链并唤起 macOS IINA；
   /// - 原生 App / 网页链接：沿用原生 NSWorkspace / 外链唤起；
@@ -2293,61 +2381,18 @@ class AppController {
     if (ws == null || !ws.canLaunch) {
       return const WatchSourceLaunchResult(ok: false, message: '暂未记录可拉起的观看来源');
     }
-    if (ws.isOpenList) {
-      // 移动端若已补充网页/分享链接，优先回退外链唤起（Spec 12 §4.2）
-      if ((kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) && ws.hasUrl) {
-        final fallback = await DesktopMediaBridge.launchWatchSource(
-          url: ws.url,
-        );
-        if (fallback.ok && startCinemaMode != null) {
-          try {
-            await _ensureCinemaModeAfterLaunch(startCinemaMode, title: item.title);
-          } catch (_) {
-            // 忽略伴看自动启动非致命错误
-          }
-        }
-        return fallback;
-      }
-      try {
-        final playback = await resolveHubOpenListPlayback(
-          itemId: item.id,
-          episodePath: episodePath,
-        );
-        if (playback == null || playback.iinaUrl.isEmpty) {
-          return const WatchSourceLaunchResult(ok: false, message: '未能解析 OpenList 播放链接');
-        }
-        final launched = await DesktopMediaBridge.launchIinaStream(
-          playback.iinaUrl,
-          title: item.title,
-        );
-        if (launched.ok && startCinemaMode != null) {
-          try {
-            await _ensureCinemaModeAfterLaunch(startCinemaMode, title: item.title);
-          } catch (_) {
-            // IINA 已成功唤起，观影模式联动失败不覆盖成功态
-          }
-        }
-        return launched;
-      } on ApiException catch (e) {
-        return WatchSourceLaunchResult(ok: false, message: e.message);
-      } catch (e) {
-        return WatchSourceLaunchResult(ok: false, message: '解析 OpenList 播放链接失败：$e');
-      }
-    }
-
-    final launched = await DesktopMediaBridge.launchWatchSource(
+    return _launchPlaybackSource(
+      title: item.title,
+      isOpenList: ws.isOpenList,
+      itemId: item.id,
+      openlistPath: ws.openlistPath,
+      openlistIsDir: ws.openlistIsDir,
+      episodePath: episodePath,
       appName: ws.appName,
       bundleId: ws.bundleId,
       url: ws.url,
+      startCinemaMode: startCinemaMode,
     );
-    if (launched.ok && startCinemaMode != null) {
-      try {
-        await _ensureCinemaModeAfterLaunch(startCinemaMode, title: item.title);
-      } catch (_) {
-        // 忽略伴看自动启动非致命错误
-      }
-    }
-    return launched;
   }
 
   /// 直接从 OpenList 片库浏览器用 IINA 播放指定文件或目录（可选同时开启一起看/独看）。
@@ -2371,18 +2416,55 @@ class AppController {
         playback.iinaUrl,
         title: title ?? playback.fileName,
       );
-      if (launched.ok && startCinemaMode != null) {
-        try {
-          await _ensureCinemaModeAfterLaunch(startCinemaMode, title: title ?? playback.fileName);
-        } catch (_) {
-          // 忽略联动错误
-        }
-      }
-      return launched;
+      return await _finishLaunchWithCinemaMode(
+        launched,
+        title: title ?? playback.fileName,
+        startCinemaMode: startCinemaMode,
+      );
     } on ApiException catch (e) {
       return WatchSourceLaunchResult(ok: false, message: e.message);
     } catch (e) {
       return WatchSourceLaunchResult(ok: false, message: '解析 OpenList 播放链接失败：$e');
+    }
+  }
+
+  /// 响应聊天流里的「一起看电影」邀请卡：
+  /// - 附带 OpenList 片源：实时换取新鲜签名直链并用 IINA 播放，再按需联动开启伴看；
+  /// - 附带网页或原生播放器来源：直接唤起并联动伴看；
+  /// - 无直连片源：直接开启「一起看」伴看模式。
+  Future<WatchSourceLaunchResult> acceptWatchInvite(
+    WatchInviteCardItem invite, {
+    String? startCinemaMode = 'together',
+  }) async {
+    final ws = invite.watchSource;
+    if (ws != null && ((ws.isOpenList && ws.hasOpenListPath) || ws.canLaunch)) {
+      return _launchPlaybackSource(
+        title: invite.title,
+        isOpenList: ws.isOpenList && ws.hasOpenListPath,
+        itemId: invite.itemId,
+        openlistPath: ws.openlistPath,
+        openlistIsDir: ws.openlistIsDir,
+        // 已关联 itemId 时不传卡片里的旧 openlistLastFile 快照，交由服务端按最新进度续播
+        episodePath: invite.itemId != null
+            ? invite.episodePath
+            : (invite.episodePath ?? ws.openlistLastFile),
+        appName: ws.appName,
+        bundleId: ws.bundleId,
+        url: ws.url,
+        startCinemaMode: startCinemaMode,
+      );
+    }
+
+    try {
+      await _ensureCinemaModeAfterLaunch(
+        startCinemaMode ?? 'together',
+        title: invite.title,
+      );
+      return const WatchSourceLaunchResult(ok: true, message: '已开启一起看模式');
+    } on ApiException catch (e) {
+      return WatchSourceLaunchResult(ok: false, message: e.message);
+    } catch (e) {
+      return WatchSourceLaunchResult(ok: false, message: '开启一起看模式失败：$e');
     }
   }
 
@@ -4037,6 +4119,9 @@ class AppController {
                 List<CinemaCharacterProposal>.unmodifiable(next);
           }
         }
+        return;
+      case 'turn.watch_invite':
+        // 卡片随 message.created 落库呈现；此处预留流式事件消费，避免触发未处理日志
         return;
       case 'drawer.updated':
         drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;

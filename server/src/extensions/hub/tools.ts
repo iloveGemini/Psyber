@@ -1,4 +1,5 @@
-import type { ToolRegistry } from "../../tools/registry.ts";
+import type { ToolRegistry, WatchInviteCardRecord, WatchInviteSourceRecord } from "../../tools/registry.ts";
+import { ensurePathWithinRoot, normalizeOpenListPath } from "./openlist.ts";
 import type { HubService } from "./service.ts";
 import {
   getHubStatusLabel,
@@ -880,6 +881,180 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
       } catch (err) {
         return { ok: false, output: err instanceof Error ? err.message : "读取章节失败" };
       }
+    },
+  });
+
+  registry.register({
+    name: "hub.invite_watch",
+    tier: 3,
+    security: "auto",
+    searchPriority: 2,
+    guard: ensureHubEnabled,
+    description:
+      "向对方发出一张「一起看电影/追剧」的聊天邀请卡。优先传入影院架子的 item_id（可用 hub.list(kind='screen', playable_only=true) 先查片库里可直接播的片子），会自动带上海报与 OpenList/IINA 直连片源，对方点「一起看」即可直接唤起播放器并开启伴看；若片子不在架子上也可直接传 title 发出邀请。",
+    tags: [
+      "hub",
+      "cinema",
+      "movie",
+      "tv",
+      "watch",
+      "invite",
+      "together",
+      "openlist",
+      "iina",
+      "看电影",
+      "一起看",
+      "邀请",
+      "邀约",
+      "观影",
+      "追剧",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        item_id: {
+          type: "string",
+          description: "影院架子里的影视作品 ID（来自 hub.list，可选；传入后自动附带海报与片源）",
+        },
+        title: {
+          type: "string",
+          description: "电影或剧集名称（未传 item_id 时必填；若架子上已有同名影视会自动关联）",
+        },
+        note: {
+          type: "string",
+          description: "附在邀请卡上的一句话邀约（可选，如「今晚一起把这部看完？」）",
+        },
+        episode_path: {
+          type: "string",
+          description: "若为 OpenList 剧集目录，可选指定要播放的某一集路径",
+        },
+        episode_label: {
+          type: "string",
+          description: "可选的集数或场次标注（如「第 3 集」「重温前半段」）",
+        },
+      },
+    },
+    execute: async (args, ctx) => {
+      const rawItemId = typeof args.item_id === "string" ? args.item_id.trim() : "";
+      const rawTitle = typeof args.title === "string" ? args.title.trim() : "";
+      const note = typeof args.note === "string" ? args.note.trim() : "";
+      const rawEpisodePath =
+        typeof args.episode_path === "string" ? args.episode_path.trim() : "";
+      const episodeLabel =
+        typeof args.episode_label === "string" && args.episode_label.trim()
+          ? args.episode_label.trim()
+          : undefined;
+
+      let shelfItem = rawItemId ? hub.getItemById(rawItemId) : null;
+      if (rawItemId && !shelfItem) {
+        return {
+          ok: false,
+          output: `架子上找不到 ID 为 "${rawItemId}" 的作品，请先用 hub.list(kind="screen") 确认 item_id，或直接传 title 发起邀请。`,
+        };
+      }
+      if (shelfItem && shelfItem.kind !== "screen") {
+        return {
+          ok: false,
+          output: `《${shelfItem.title}》不是影视作品（当前品类为 ${shelfItem.kind}），一起看电影邀请卡仅支持影视作品。`,
+        };
+      }
+      if (!shelfItem) {
+        if (!rawTitle) {
+          return { ok: false, output: "请提供 item_id 或 title（电影/剧集名称）。" };
+        }
+        shelfItem = hub.findItemByTitle("screen", rawTitle);
+      }
+
+      const title = shelfItem?.title ?? rawTitle;
+      const rawWs = shelfItem?.meta.watchSource;
+
+      let episodePath: string | undefined;
+      if (rawEpisodePath) {
+        if (!rawWs || rawWs.kind !== "openlist" || rawWs.openlistIsDir !== true || !rawWs.openlistPath) {
+          return {
+            ok: false,
+            output: `《${title}》未绑定 OpenList 剧集目录，不能指定 episode_path。如需标注集数或场次，请改用 episode_label。`,
+          };
+        }
+        try {
+          const validated = ensurePathWithinRoot(rawEpisodePath, rawWs.openlistPath);
+          if (validated === normalizeOpenListPath(rawWs.openlistPath, "/")) {
+            return {
+              ok: false,
+              output: `episode_path 不能是剧集目录本身（${rawWs.openlistPath}），请传入具体分集文件路径或省略该参数。`,
+            };
+          }
+          episodePath = validated;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "分集路径不合法";
+          return {
+            ok: false,
+            output: `指定的 episode_path 不在《${title}》绑定的 OpenList 剧集目录（${rawWs.openlistPath}）内：${msg}`,
+          };
+        }
+      }
+
+      const watchSource: WatchInviteSourceRecord | null = rawWs
+        ? {
+            kind: rawWs.kind,
+            ...(rawWs.appName !== undefined ? { appName: rawWs.appName } : {}),
+            ...(rawWs.bundleId !== undefined ? { bundleId: rawWs.bundleId } : {}),
+            ...(rawWs.url !== undefined ? { url: rawWs.url } : {}),
+            ...(rawWs.openlistPath !== undefined ? { openlistPath: rawWs.openlistPath } : {}),
+            ...(rawWs.openlistIsDir !== undefined ? { openlistIsDir: rawWs.openlistIsDir } : {}),
+            // 不固化瞬时 openlistLastFile 快照，确保点击时按服务端最新进度/实播记录续播
+          }
+        : null;
+      const coverUrl =
+        shelfItem?.coverUrl ??
+        (shelfItem?.coverMediaHash ? `/api/v1/media/${shelfItem.coverMediaHash}` : undefined);
+
+      const card: WatchInviteCardRecord = {
+        id: crypto.randomUUID(),
+        ...(shelfItem ? { itemId: shelfItem.id } : {}),
+        title,
+        ...(typeof shelfItem?.year === "number" ? { year: shelfItem.year } : {}),
+        ...(shelfItem?.meta.mediaType === "movie" || shelfItem?.meta.mediaType === "tv"
+          ? { mediaType: shelfItem.meta.mediaType }
+          : {}),
+        ...(shelfItem?.creator ? { creator: shelfItem.creator } : {}),
+        ...(coverUrl ? { coverUrl } : {}),
+        note,
+        ...(episodePath ? { episodePath } : {}),
+        ...(episodeLabel ? { episodeLabel } : {}),
+        ...(watchSource ? { watchSource } : {}),
+        createdAt: Date.now(),
+      };
+
+      if (!ctx.watchInvites) ctx.watchInvites = [];
+      const matchKey = shelfItem ? `id:${shelfItem.id}` : `title:${title.toLowerCase()}`;
+      const existingIdx = ctx.watchInvites.findIndex((c) => {
+        const key = c.itemId ? `id:${c.itemId}` : `title:${c.title.toLowerCase()}`;
+        return key === matchKey && (c.episodePath ?? "") === (episodePath ?? "");
+      });
+      if (existingIdx >= 0) {
+        card.id = ctx.watchInvites[existingIdx]!.id;
+        ctx.watchInvites[existingIdx] = card;
+      } else {
+        ctx.watchInvites.push(card);
+      }
+      ctx.onWatchInviteCard?.({
+        ...card,
+        ...(card.watchSource ? { watchSource: { ...card.watchSource } } : {}),
+      });
+
+      const sourceDesc =
+        watchSource?.kind === "openlist" && watchSource.openlistPath
+          ? "已附带 OpenList 片源（对方点「一起看」可直接唤起 IINA 并开启伴看）"
+          : watchSource?.url
+            ? "已附带网页播放链接（对方点「一起看」可打开链接并开启伴看）"
+            : watchSource?.appName || watchSource?.bundleId
+              ? `已附带播放器 ${watchSource.appName ?? watchSource.bundleId}`
+              : "未绑定直连片源（对方点「一起看」会直接开启伴看模式）";
+      return {
+        ok: true,
+        output: `已发出《${title}》${episodeLabel ? `（${episodeLabel}）` : ""}的观影邀请卡：${sourceDesc}。`,
+      };
     },
   });
 }

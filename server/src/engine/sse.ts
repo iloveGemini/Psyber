@@ -28,6 +28,7 @@ export type Ring1SseEventName =
   | "turn.drawer_request"
   | "turn.schedule_card"
   | "turn.cinema_proposal"
+  | "turn.watch_invite"
   | "turn.tidy"
   | "turn.rollover"
   | "turn.expression"

@@ -1101,6 +1101,127 @@ class CinemaTurnSnapshot {
 }
 
 @immutable
+class WatchInviteSource {
+  const WatchInviteSource({
+    required this.kind,
+    this.appName,
+    this.bundleId,
+    this.url,
+    this.openlistPath,
+    this.openlistIsDir = false,
+    this.openlistLastFile,
+  });
+
+  final String kind; // 'openlist' | 'app' | 'url'
+  final String? appName;
+  final String? bundleId;
+  final String? url;
+  final String? openlistPath;
+  final bool openlistIsDir;
+  final String? openlistLastFile;
+
+  bool get isOpenList => kind == 'openlist';
+  bool get hasOpenListPath => (openlistPath ?? '').trim().isNotEmpty;
+  bool get hasUrl => (url ?? '').trim().isNotEmpty;
+  bool get hasApp =>
+      (appName ?? '').trim().isNotEmpty || (bundleId ?? '').trim().isNotEmpty;
+  bool get canLaunch => (isOpenList && hasOpenListPath) || hasUrl || hasApp;
+
+  String get badgeLabel {
+    if (isOpenList && hasOpenListPath) return 'IINA · OpenList';
+    if ((appName ?? '').trim().isNotEmpty) return appName!.trim();
+    if (hasUrl) return '网页播放';
+    if ((bundleId ?? '').trim().isNotEmpty) return bundleId!.trim();
+    return '片源';
+  }
+
+  factory WatchInviteSource.fromJson(Map<String, dynamic> json) {
+    String? clean(Object? v) {
+      if (v is! String) return null;
+      final t = v.trim();
+      return t.isEmpty ? null : t;
+    }
+
+    final rawKind = (json['kind'] as String? ?? '').trim();
+    final kind = (rawKind == 'openlist' || rawKind == 'app' || rawKind == 'url')
+        ? rawKind
+        : ((clean(json['openlistPath']) != null)
+            ? 'openlist'
+            : (clean(json['url']) != null ? 'url' : 'app'));
+    return WatchInviteSource(
+      kind: kind,
+      appName: clean(json['appName']),
+      bundleId: clean(json['bundleId']),
+      url: clean(json['url']),
+      openlistPath: clean(json['openlistPath']),
+      openlistIsDir: json['openlistIsDir'] == true,
+      openlistLastFile: clean(json['openlistLastFile']),
+    );
+  }
+}
+
+@immutable
+class WatchInviteCardItem {
+  const WatchInviteCardItem({
+    required this.id,
+    this.itemId,
+    required this.title,
+    this.year,
+    this.mediaType,
+    this.creator,
+    this.coverUrl,
+    this.note = '',
+    this.episodePath,
+    this.episodeLabel,
+    this.watchSource,
+    this.createdAt = 0,
+  });
+
+  final String id;
+  final String? itemId;
+  final String title;
+  final int? year;
+  final String? mediaType; // 'movie' | 'tv'
+  final String? creator;
+  final String? coverUrl;
+  final String note;
+  final String? episodePath;
+  final String? episodeLabel;
+  final WatchInviteSource? watchSource;
+  final int createdAt;
+
+  bool get canLaunchSource => watchSource?.canLaunch == true;
+  bool get isOpenList =>
+      watchSource?.isOpenList == true && watchSource?.hasOpenListPath == true;
+
+  factory WatchInviteCardItem.fromJson(Map<String, dynamic> json) {
+    String? clean(Object? v) {
+      if (v is! String) return null;
+      final t = v.trim();
+      return t.isEmpty ? null : t;
+    }
+
+    final rawWs = json['watchSource'];
+    return WatchInviteCardItem(
+      id: (json['id'] as String? ?? '').trim(),
+      itemId: clean(json['itemId']),
+      title: (json['title'] as String? ?? '').trim(),
+      year: (json['year'] as num?)?.toInt(),
+      mediaType: clean(json['mediaType']),
+      creator: clean(json['creator']),
+      coverUrl: clean(json['coverUrl']),
+      note: (json['note'] as String? ?? '').trim(),
+      episodePath: clean(json['episodePath']),
+      episodeLabel: clean(json['episodeLabel']),
+      watchSource: rawWs is Map<String, dynamic>
+          ? WatchInviteSource.fromJson(rawWs)
+          : null,
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
 class MessageBlock {
   const MessageBlock.text(this.text)
       : type = 'text',
@@ -1181,6 +1302,7 @@ class TimelineItem {
     this.drawerRequests = const <DrawerAccessRequestItem>[],
     this.scheduleCards = const <ScheduleCardItem>[],
     this.cinemaProposals = const <CinemaCharacterProposal>[],
+    this.watchInvites = const <WatchInviteCardItem>[],
     this.userShare,
     this.toolSummary = const <ToolSummaryItem>[],
     this.journalSteps = const <TurnJournalStep>[],
@@ -1228,6 +1350,7 @@ class TimelineItem {
   final List<DrawerAccessRequestItem> drawerRequests;
   final List<ScheduleCardItem> scheduleCards;
   final List<CinemaCharacterProposal> cinemaProposals;
+  final List<WatchInviteCardItem> watchInvites;
   final UserShareCardItem? userShare;
   final List<ToolSummaryItem> toolSummary;
   final List<TurnJournalStep> journalSteps;
@@ -1398,6 +1521,18 @@ class TimelineItem {
         }
       }
     }
+    final rawWatchInvites = json['watchInvites'] ?? metaMap['watchInvites'];
+    final watchInvites = <WatchInviteCardItem>[];
+    if (rawWatchInvites is List<dynamic>) {
+      for (final item in rawWatchInvites) {
+        if (item is Map<String, dynamic>) {
+          final parsed = WatchInviteCardItem.fromJson(item);
+          if (parsed.title.isNotEmpty) {
+            watchInvites.add(parsed);
+          }
+        }
+      }
+    }
     final rawUserShare = json['userShare'] ?? metaMap['userShare'];
     final userShare = rawUserShare is Map<String, dynamic>
         ? UserShareCardItem.fromJson(rawUserShare)
@@ -1493,6 +1628,7 @@ class TimelineItem {
       scheduleCards: retracted ? const <ScheduleCardItem>[] : scheduleCards,
       cinemaProposals:
           retracted ? const <CinemaCharacterProposal>[] : cinemaProposals,
+      watchInvites: retracted ? const <WatchInviteCardItem>[] : watchInvites,
       userShare: retracted ? null : userShare,
       toolSummary: retracted ? const <ToolSummaryItem>[] : toolSummary,
       journalSteps: retracted ? const <TurnJournalStep>[] : journalSteps,
@@ -1564,6 +1700,7 @@ class TimelineItem {
       drawerRequests: drawerRequests ?? this.drawerRequests,
       scheduleCards: scheduleCards,
       cinemaProposals: cinemaProposals,
+      watchInvites: watchInvites,
       userShare: userShare,
       toolSummary: toolSummary,
       journalSteps: journalSteps,

@@ -566,6 +566,309 @@ class ChatCinemaProposalCard extends StatelessWidget {
   }
 }
 
+/// 聊天时间线内嵌的「一起看电影/追剧」邀请卡：
+/// - 若关联了 OpenList 片源，点「IINA 一起看」会实时换取签名直链唤起 IINA 并顺手开启伴看模式；
+/// - 也可点「仅打开播放」只拉起播放器不自动开伴看；
+/// - 未绑定片源时，点「一起看」直接开启伴看模式。
+class ChatWatchInviteCard extends StatefulWidget {
+  const ChatWatchInviteCard({
+    super.key,
+    required this.invite,
+    required this.controller,
+  });
+
+  final WatchInviteCardItem invite;
+  final AppController controller;
+
+  @override
+  State<ChatWatchInviteCard> createState() => _ChatWatchInviteCardState();
+}
+
+class _ChatWatchInviteCardState extends State<ChatWatchInviteCard> {
+  bool _busy = false;
+  int _launchSeq = 0;
+  String? _feedback;
+  bool _feedbackIsError = false;
+  bool _feedbackIsWarning = false;
+
+  @override
+  void didUpdateWidget(covariant ChatWatchInviteCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.invite.id != widget.invite.id ||
+        oldWidget.invite.itemId != widget.invite.itemId ||
+        oldWidget.invite.episodePath != widget.invite.episodePath ||
+        oldWidget.invite.watchSource?.openlistPath !=
+            widget.invite.watchSource?.openlistPath ||
+        oldWidget.invite.watchSource?.url != widget.invite.watchSource?.url) {
+      _launchSeq++;
+      _busy = false;
+      _feedback = null;
+      _feedbackIsError = false;
+      _feedbackIsWarning = false;
+    }
+  }
+
+  Future<void> _launch({required String? startCinemaMode}) async {
+    if (_busy) return;
+    final reqSeq = ++_launchSeq;
+    setState(() {
+      _busy = true;
+      _feedback = null;
+      _feedbackIsError = false;
+      _feedbackIsWarning = false;
+    });
+    try {
+      final result = await widget.controller.acceptWatchInvite(
+        widget.invite,
+        startCinemaMode: startCinemaMode,
+      );
+      if (!mounted || reqSeq != _launchSeq) return;
+      final warningMsg = (result.warning ?? '').trim();
+      final errMsg = (result.message ?? '').trim();
+      final target = (result.launchedTarget ?? '').trim();
+      setState(() {
+        if (!result.ok) {
+          _feedbackIsError = true;
+          _feedbackIsWarning = false;
+          _feedback = errMsg.isNotEmpty ? errMsg : '拉起播放失败';
+        } else if (warningMsg.isNotEmpty) {
+          _feedbackIsError = false;
+          _feedbackIsWarning = true;
+          _feedback = warningMsg;
+        } else {
+          _feedbackIsError = false;
+          _feedbackIsWarning = false;
+          if (startCinemaMode == 'together') {
+            _feedback = target.startsWith('IINA')
+                ? '已在 IINA 打开并开启一起看'
+                : (target.isNotEmpty ? '已打开 $target 并开启一起看' : '已开启一起看');
+          } else {
+            _feedback = target.startsWith('IINA')
+                ? '已在 IINA 打开播放'
+                : (target.isNotEmpty ? '已打开 $target' : '已打开播放');
+          }
+        }
+      });
+    } catch (e) {
+      if (!mounted || reqSeq != _launchSeq) return;
+      setState(() {
+        _feedbackIsError = true;
+        _feedbackIsWarning = false;
+        _feedback = '操作失败：$e';
+      });
+    } finally {
+      if (mounted && reqSeq == _launchSeq) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: Listenable.merge([
+        widget.controller.identityNotifier,
+        widget.controller.profileNotifier,
+      ]),
+      builder: (context, _) {
+        final identity = widget.controller.identityNotifier.value;
+        final colors = context.colors;
+        final residentName = identity.displayResidentName;
+        final invite = widget.invite;
+        final profile = widget.controller.profileNotifier.value;
+        final rawCover = invite.coverUrl?.trim() ?? '';
+        final isHttpCover =
+            rawCover.startsWith('http://') || rawCover.startsWith('https://');
+        final isServerRelativeCover =
+            rawCover.startsWith('/') && !rawCover.startsWith('//');
+        final resolvedCover = isHttpCover
+            ? rawCover
+            : (isServerRelativeCover && profile != null
+                ? profile.resolveMediaUrl(rawCover)
+                : '');
+        final authHeaders = (isServerRelativeCover &&
+                profile != null &&
+                profile.token.isNotEmpty &&
+                resolvedCover.isNotEmpty)
+            ? <String, String>{'Authorization': 'Bearer ${profile.token}'}
+            : null;
+
+        final metaParts = <String>[
+          if (invite.year != null) '${invite.year}',
+          if (invite.mediaType == 'movie') '电影',
+          if (invite.mediaType == 'tv') '剧集',
+          if ((invite.episodeLabel ?? '').isNotEmpty) invite.episodeLabel!,
+          if ((invite.creator ?? '').isNotEmpty) invite.creator!,
+        ];
+        final sourceBadge = invite.watchSource?.badgeLabel;
+
+        return Container(
+          key: Key('chat_watch_invite_card_${invite.id}'),
+          margin: const EdgeInsets.only(top: 8),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: colors.slipPaper,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: colors.hairlineWarm),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    PhosphorIconsLight.filmSlate,
+                    size: 14,
+                    color: colors.accent,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '$residentName 邀你一起看',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                  ),
+                  if (sourceBadge != null && invite.canLaunchSource) ...[
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colors.accentSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        sourceBadge,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          color: colors.accent,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (resolvedCover.isNotEmpty) ...[
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(7),
+                      child: Container(
+                        width: 52,
+                        height: 74,
+                        color: colors.mineralCanvas,
+                        child: Image.network(
+                          resolvedCover,
+                          headers: authHeaders,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => Center(
+                            child: Icon(
+                              PhosphorIconsLight.filmStrip,
+                              size: 20,
+                              color: colors.inkFaint,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                  ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '《${invite.title}》',
+                          style: PsyberTheme.editorialSerif.copyWith(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w600,
+                            color: colors.inkDeep,
+                          ),
+                        ),
+                        if (metaParts.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            metaParts.join(' · '),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: colors.inkQuiet,
+                            ),
+                          ),
+                        ],
+                        if (invite.note.isNotEmpty) ...[
+                          const SizedBox(height: 5),
+                          Text(
+                            invite.note,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              height: 1.45,
+                              color: colors.inkDeep,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (_feedback != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  _feedback!,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: _feedbackIsError
+                        ? colors.dangerInk
+                        : (_feedbackIsWarning
+                            ? colors.thresholdAmber
+                            : colors.statusSuccess),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  _CardActionChip(
+                    key: Key('watch_invite_together_${invite.id}'),
+                    icon: PhosphorIconsLight.play,
+                    label: invite.isOpenList ? 'IINA 一起看' : '一起看',
+                    primary: true,
+                    busy: _busy,
+                    onTap: () => unawaited(_launch(startCinemaMode: 'together')),
+                  ),
+                  if (invite.canLaunchSource)
+                    _CardActionChip(
+                      key: Key('watch_invite_play_only_${invite.id}'),
+                      icon: PhosphorIconsLight.arrowSquareOut,
+                      label: '仅打开播放',
+                      busy: _busy,
+                      onTap: () => unawaited(_launch(startCinemaMode: null)),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
 class _CardActionChip extends StatelessWidget {
   const _CardActionChip({
     super.key,

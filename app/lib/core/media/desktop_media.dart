@@ -543,11 +543,13 @@ class WatchSourceLaunchResult {
     required this.ok,
     this.launchedTarget,
     this.message,
+    this.warning,
   });
 
   final bool ok;
   final String? launchedTarget;
   final String? message;
+  final String? warning;
 }
 
 @immutable

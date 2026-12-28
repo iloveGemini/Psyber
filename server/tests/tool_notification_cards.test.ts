@@ -7,7 +7,11 @@ import { VirtualClock } from "../src/core/clock.ts";
 import { DEFAULT_CINEMA_CONFIG, loadOrCreateConfig, saveConfig } from "../src/core/config.ts";
 import { MediaStore } from "../src/core/media.ts";
 import { DirectEngine } from "../src/engine/direct.ts";
+import { foldHistoricalToolResult } from "../src/engine/tool_result_folding.ts";
 import { CinemaActivityPlugin } from "../src/extensions/cinema.ts";
+import type { HubService } from "../src/extensions/hub/service.ts";
+import { registerHubTools } from "../src/extensions/hub/tools.ts";
+import type { HubItemRecord } from "../src/extensions/hub/types.ts";
 import { registerScheduleTool } from "../src/extensions/schedule.ts";
 import type { SpaceService } from "../src/extensions/space/service.ts";
 import { registerSpaceTools } from "../src/extensions/space/tools.ts";
@@ -22,6 +26,7 @@ import {
   type DrawerRequestCardRecord,
   type ScheduleCardRecord,
   type ToolExecutionContext,
+  type WatchInviteCardRecord,
 } from "../src/tools/registry.ts";
 import { createTestContext } from "./helpers.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
@@ -55,6 +60,7 @@ function makeToolCtx(
     drawerRequests: [],
     scheduleCards: [],
     cinemaProposals: [],
+    watchInvites: [],
     ...overrides,
   };
 }
@@ -548,6 +554,295 @@ describe("前端工具通知卡片（抽屉查阅请求 / schedule / 伴看角�
       expect(storedCards?.[0]?.kind).toBe("add_alarm");
       expect(storedCards?.[0]?.mode).toBe("solitude");
       expect(storedCards?.[0]?.note).toBe("安静自约");
+    } finally {
+      tc.db.close();
+      await fs.rm(tc.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("hub.invite_watch 关联 OpenList 影院片源、不固化 lastFile、校验 episode_path 并支持去重", async () => {
+    const registry = new ToolRegistry();
+    const screenItem: HubItemRecord = {
+      id: "hub_screen_1",
+      kind: "screen",
+      title: "花样年华",
+      subtitle: "In the Mood for Love",
+      matchKey: "花样年华",
+      creator: "王家卫",
+      year: 2000,
+      overview: "1962年的香港",
+      coverMediaHash: "hash_cover_1",
+      coverUrl: "/api/v1/media/hash_cover_1",
+      tags: ["剧情", "爱情"],
+      localPath: null,
+      externalRef: null,
+      memoryThreadPath: null,
+      meta: {
+        mediaType: "movie",
+        watchSource: {
+          kind: "openlist",
+          openlistPath: "/电影/花样年华.2000.mkv",
+          openlistIsDir: false,
+          openlistLastFile: "/电影/花样年华.2000.mkv",
+          updatedAt: 1766800000000,
+        },
+      },
+      createdBy: "user",
+      lockedFields: [],
+      enrichStatus: "done",
+      enrichedAt: null,
+      createdAt: 1766800000000,
+      updatedAt: 1766800000000,
+    };
+    const tvItem: HubItemRecord = {
+      ...screenItem,
+      id: "hub_tv_1",
+      title: "繁花",
+      meta: {
+        mediaType: "tv",
+        watchSource: {
+          kind: "openlist",
+          openlistPath: "/剧集/繁花",
+          openlistIsDir: true,
+          openlistLastFile: "/剧集/繁花/S01E01.mkv",
+          updatedAt: 1766800000000,
+        },
+      },
+    };
+    const bookItem: HubItemRecord = {
+      ...screenItem,
+      id: "hub_book_1",
+      kind: "book",
+      title: "百年孤独",
+      meta: {},
+    };
+    const fakeHub = {
+      isEnabled: () => true,
+      getItemById: (id: string) =>
+        id === "hub_screen_1"
+          ? screenItem
+          : id === "hub_tv_1"
+            ? tvItem
+            : id === "hub_book_1"
+              ? bookItem
+              : null,
+      findItemByTitle: (kind: string, title: string) =>
+        kind === "screen" && title === "花样年华" ? screenItem : null,
+    } as unknown as HubService;
+
+    registerHubTools(registry, fakeHub);
+
+    const emitted: WatchInviteCardRecord[] = [];
+    const ctx = makeToolCtx({
+      onWatchInviteCard: (card) => emitted.push(card),
+    });
+
+    // 1. 通过 item_id 发起，自动带上海报与 OpenList 片源，但不固化 openlistLastFile 快照
+    const res1 = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_screen_1", note: "今晚一起重温？" },
+      ctx,
+    );
+    expect(res1.ok).toBe(true);
+    expect(res1.output).toContain("OpenList");
+    expect(ctx.watchInvites?.length).toBe(1);
+    expect(emitted.length).toBe(1);
+    expect(emitted[0]?.itemId).toBe("hub_screen_1");
+    expect(emitted[0]?.title).toBe("花样年华");
+    expect(emitted[0]?.year).toBe(2000);
+    expect(emitted[0]?.mediaType).toBe("movie");
+    expect(emitted[0]?.coverUrl).toBe("/api/v1/media/hash_cover_1");
+    expect(emitted[0]?.watchSource?.kind).toBe("openlist");
+    expect(emitted[0]?.watchSource?.openlistPath).toBe("/电影/花样年华.2000.mkv");
+    expect(emitted[0]?.watchSource?.openlistLastFile).toBeUndefined();
+
+    // 2. 同片重复发起时保留原卡片 id 并覆盖内容
+    const firstId = emitted[0]!.id;
+    const res1Dup = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_screen_1", note: "改今晚九点看？" },
+      ctx,
+    );
+    expect(res1Dup.ok).toBe(true);
+    expect(ctx.watchInvites?.length).toBe(1);
+    expect(ctx.watchInvites?.[0]?.id).toBe(firstId);
+    expect(ctx.watchInvites?.[0]?.note).toBe("改今晚九点看？");
+
+    // 3. 剧集目录校验 episode_path（拦截越界 / 目录本身 / 穿越，放行目录内分集且不固化 lastFile）
+    const resBadTraversal = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_tv_1", episode_path: "/剧集/繁花/../其他剧/E01.mkv" },
+      ctx,
+    );
+    expect(resBadTraversal.ok).toBe(false);
+    const resBadOutside = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_tv_1", episode_path: "/剧集/其他剧/E01.mkv" },
+      ctx,
+    );
+    expect(resBadOutside.ok).toBe(false);
+    const resBadSelfDir = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_tv_1", episode_path: "/剧集/繁花" },
+      ctx,
+    );
+    expect(resBadSelfDir.ok).toBe(false);
+    const resValidEp = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_tv_1", episode_path: "/剧集/繁花/S01E03.mkv", episode_label: "第 3 集" },
+      ctx,
+    );
+    expect(resValidEp.ok).toBe(true);
+    expect(ctx.watchInvites?.length).toBe(2);
+    expect(ctx.watchInvites?.[1]?.episodePath).toBe("/剧集/繁花/S01E03.mkv");
+    expect(ctx.watchInvites?.[1]?.watchSource?.openlistLastFile).toBeUndefined();
+
+    // 4. 单文件片源和自由片名禁止传 episode_path
+    const resSingleEp = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_screen_1", episode_path: "/电影/花样年华.2000.mkv" },
+      ctx,
+    );
+    expect(resSingleEp.ok).toBe(false);
+    const resFreeEp = await registry.invoke(
+      "hub.invite_watch",
+      { title: "重庆森林", episode_path: "/电影/重庆森林.mkv" },
+      ctx,
+    );
+    expect(resFreeEp.ok).toBe(false);
+
+    // 5. 不存在的 item_id 被拒绝
+    const resMissingId = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_not_exists" },
+      ctx,
+    );
+    expect(resMissingId.ok).toBe(false);
+
+    // 6. 自由片名（不在架子上）-> 仍可发邀请卡，无 watchSource
+    const res2 = await registry.invoke(
+      "hub.invite_watch",
+      { title: "重庆森林", note: "要不要看这部", episode_label: "重温场" },
+      ctx,
+    );
+    expect(res2.ok).toBe(true);
+    expect(ctx.watchInvites?.length).toBe(3);
+    expect(emitted[emitted.length - 1]?.itemId).toBeUndefined();
+    expect(emitted[emitted.length - 1]?.title).toBe("重庆森林");
+    expect(emitted[emitted.length - 1]?.episodeLabel).toBe("重温场");
+    expect(emitted[emitted.length - 1]?.watchSource).toBeUndefined();
+
+    // 7. 非影视作品（book）被拒绝
+    const res3 = await registry.invoke(
+      "hub.invite_watch",
+      { item_id: "hub_book_1" },
+      ctx,
+    );
+    expect(res3.ok).toBe(false);
+    expect(ctx.watchInvites?.length).toBe(3);
+
+    // 8. 历史工具结果折叠保护：保留 hub.invite_watch 完整回执
+    const receipt = res1.output;
+    const folded = foldHistoricalToolResult({
+      rawToolName: "tool_call",
+      rawArgs: { name: "hub.invite_watch", arguments: { item_id: "hub_screen_1" } },
+      content: receipt,
+      isError: false,
+    });
+    expect(folded).toBe(receipt);
+  });
+
+  test("toTimelineItem 透出 watchInvites 且 DirectEngine 持久化观影邀请卡（含 wake [SILENT] 不吞卡）", async () => {
+    const tc = await createTestContext();
+    try {
+      const registry = new ToolRegistry();
+      registerCoreTier1Tools(registry, {
+        memoryTools: tc.tools,
+        events: tc.events,
+        clock: tc.clock,
+        getConfig: () => tc.config,
+        saveConfig: (cfg) => saveConfig(tc.dataDir, cfg),
+      });
+      const fakeHub = {
+        isEnabled: () => true,
+        getItemById: () => null,
+        findItemByTitle: () => null,
+      } as unknown as HubService;
+      registerHubTools(registry, fakeHub);
+
+      const mockChat = new MockChatModel();
+      const media = new MediaStore(tc.db, tc.dataDir);
+      const engine = new DirectEngine({
+        dataDir: tc.dataDir,
+        promptsDir: PROMPTS_DIR,
+        clock: tc.clock,
+        getConfig: () => tc.config,
+        events: tc.events,
+        memoryIndex: tc.index,
+        registry,
+        chatModel: mockChat,
+        db: tc.db,
+        media,
+        retryDelaysMs: [0, 0],
+      });
+
+      mockChat.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-watch-invite",
+          name: "tool_call",
+          args: {
+            name: "hub.invite_watch",
+            arguments: { title: "星际穿越", note: "晚上一起看吗？" },
+          },
+        },
+      ]);
+      mockChat.queueStream(() => [{ type: "text_delta", delta: "我把片子挑好了～" }]);
+
+      const emitted: WatchInviteCardRecord[] = [];
+      const res = await engine.runTurn({
+        mode: "chat",
+        userText: "今晚看什么电影",
+        callbacks: {
+          onWatchInviteCard: (card) => emitted.push(card),
+        },
+      });
+      expect(emitted.length).toBe(1);
+      expect(emitted[0]?.title).toBe("星际穿越");
+      expect(res.message).toBeTruthy();
+
+      const timelineItem = toTimelineItem(res.message!, tc.events) as Record<string, unknown>;
+      const watchInvites = timelineItem.watchInvites as WatchInviteCardRecord[] | undefined;
+      expect(watchInvites?.length).toBe(1);
+      expect(watchInvites?.[0]?.title).toBe("星际穿越");
+      expect(watchInvites?.[0]?.note).toBe("晚上一起看吗？");
+
+      // 唤醒轮调用 hub.invite_watch 后即使输出 [SILENT]，也必须落成可见消息且不输出字面 [SILENT]
+      mockChat.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-wake-watch-invite",
+          name: "tool_call",
+          args: {
+            name: "hub.invite_watch",
+            arguments: { title: "爱乐之城", note: "今晚留了一张邀请卡" },
+          },
+        },
+      ]);
+      mockChat.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+
+      const wakeRes = await engine.runTurn({
+        mode: "wake",
+        wakeReason: "晚间空闲",
+      });
+      expect(wakeRes.silent).toBe(false);
+      expect(wakeRes.message).toBeTruthy();
+      expect(wakeRes.message?.content).toBe("");
+      const wakeTimeline = toTimelineItem(wakeRes.message!, tc.events) as Record<string, unknown>;
+      expect(wakeTimeline.silent).toBeUndefined();
+      const wakeInvites = wakeTimeline.watchInvites as WatchInviteCardRecord[] | undefined;
+      expect(wakeInvites?.length).toBe(1);
+      expect(wakeInvites?.[0]?.title).toBe("爱乐之城");
     } finally {
       tc.db.close();
       await fs.rm(tc.dataDir, { recursive: true, force: true });

@@ -85,6 +85,7 @@ import type {
   ExpressionPayload,
   MusicHandoverCardRecord,
   ScheduleCardRecord,
+  WatchInviteCardRecord,
   PendingDoorNote,
   PendingDoorUpdate,
   PendingSystemNotice,
@@ -283,6 +284,7 @@ export interface TurnStreamCallbacks {
   onDrawerRequestCard?: (card: DrawerRequestCardRecord) => void;
   onScheduleCard?: (card: ScheduleCardRecord) => void;
   onCinemaProposalCard?: (card: CinemaProposalCardRecord) => void;
+  onWatchInviteCard?: (card: WatchInviteCardRecord) => void;
   onDeskUpdated?: (info: { action: string; path?: string }) => void;
   onDrawerUpdated?: (info: { scope: "mine" | "resident" | "collections"; id?: string }) => void;
   onDrawerRequestUpdated?: (request: Record<string, unknown>) => void;
@@ -385,6 +387,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   "hub.book_toc": "翻了翻电子书目录",
   "hub.book_read_chapter": "在书房里读了一段书",
   "hub.upsert_music": "往音乐架子里收歌或添歌单",
+  "hub.invite_watch": "发来了一张一起看电影的邀请卡",
 };
 
 const WAKE_TOOL_LABELS: Record<string, string> = {
@@ -459,6 +462,7 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   "hub.book_toc": "趁你不在，翻了翻书房目录",
   "hub.book_read_chapter": "趁你不在，自己往下翻了会儿书",
   "hub.upsert_music": "趁你不在，往音乐架子里挑了首歌",
+  "hub.invite_watch": "趁你不在，留了一张一起看电影的邀请卡",
 };
 
 export function formatToolActionLabel(toolName: string, mode: "chat" | "wake"): string {
@@ -868,6 +872,7 @@ export interface TurnCheckpoint {
   drawerRequests?: DrawerRequestCardRecord[];
   scheduleCards?: ScheduleCardRecord[];
   cinemaProposals?: CinemaProposalCardRecord[];
+  watchInvites?: WatchInviteCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
   pendingDoorNotes?: PendingDoorNote[];
@@ -4327,6 +4332,12 @@ export class DirectEngine {
           }))
         : [],
       cinemaProposals: cp?.cinemaProposals ? cp.cinemaProposals.map((c) => ({ ...c })) : [],
+      watchInvites: cp?.watchInvites
+        ? cp.watchInvites.map((c) => ({
+            ...c,
+            ...(c.watchSource ? { watchSource: { ...c.watchSource } } : {}),
+          }))
+        : [],
       pendingDoorUpdates: cp?.pendingDoorUpdates ? cp.pendingDoorUpdates.map((u) => ({ ...u })) : [],
       pendingSystemNotices: cp?.pendingSystemNotices
         ? cp.pendingSystemNotices.map((n) => ({
@@ -4342,6 +4353,7 @@ export class DirectEngine {
       onDrawerRequestCard: (card) => opts.callbacks?.onDrawerRequestCard?.(card),
       onScheduleCard: (card) => opts.callbacks?.onScheduleCard?.(card),
       onCinemaProposalCard: (card) => opts.callbacks?.onCinemaProposalCard?.(card),
+      onWatchInviteCard: (card) => opts.callbacks?.onWatchInviteCard?.(card),
       onDeskUpdated: (info) => opts.callbacks?.onDeskUpdated?.(info),
       onDrawerUpdated: (info) => opts.callbacks?.onDrawerUpdated?.(info),
       onDrawerRequestUpdated: (req) => opts.callbacks?.onDrawerRequestUpdated?.(req),
@@ -4745,6 +4757,14 @@ export class DirectEngine {
           : {}),
         ...(toolCtx.cinemaProposals && toolCtx.cinemaProposals.length > 0
           ? { cinemaProposals: toolCtx.cinemaProposals.map((c) => ({ ...c })) }
+          : {}),
+        ...(toolCtx.watchInvites && toolCtx.watchInvites.length > 0
+          ? {
+              watchInvites: toolCtx.watchInvites.map((c) => ({
+                ...c,
+                ...(c.watchSource ? { watchSource: { ...c.watchSource } } : {}),
+              })),
+            }
           : {}),
         ...(toolCtx.pendingDoorUpdates && toolCtx.pendingDoorUpdates.length > 0
           ? { pendingDoorUpdates: toolCtx.pendingDoorUpdates.map((u) => ({ ...u })) }
@@ -5538,12 +5558,14 @@ export class DirectEngine {
       const drawerRequestCount = toolCtx.drawerRequests?.length ?? 0;
       const scheduleCardCount = toolCtx.scheduleCards?.length ?? 0;
       const cinemaProposalCount = toolCtx.cinemaProposals?.length ?? 0;
+      const watchInviteCount = toolCtx.watchInvites?.length ?? 0;
 
-      // wake [SILENT] 判定
+      // wake [SILENT] 判定（已发出观影邀请卡时必须落为可见消息，避免卡片被静默行吞掉）
       const isSilent =
         opts.mode === "wake" &&
         !lastError &&
         !aborted &&
+        watchInviteCount === 0 &&
         (isSilentWakeModelOutput(rawFullText, toolCtx.pendingDoorNotes) ||
           (rawFullText.trim() === "" &&
             toolCtx.expressions.length === 0 &&
@@ -5721,7 +5743,8 @@ export class DirectEngine {
           musicHandoverCount > 0 ||
           drawerRequestCount > 0 ||
           scheduleCardCount > 0 ||
-          cinemaProposalCount > 0)
+          cinemaProposalCount > 0 ||
+          watchInviteCount > 0)
       ) {
         flushWakeStart();
         emitParsedPieces(stickerParser.flush(), true);
@@ -5747,6 +5770,7 @@ export class DirectEngine {
           drawerRequestCount > 0 ||
           scheduleCardCount > 0 ||
           cinemaProposalCount > 0 ||
+          watchInviteCount > 0 ||
           recordedToolCalls.length > 0);
       if (producedNonSilentTurn && injectedNoticeMaxId) {
         this.deps.events.setCursor("events_notice", injectedNoticeMaxId);
@@ -5816,6 +5840,7 @@ export class DirectEngine {
           drawerRequestCount > 0 ||
           scheduleCardCount > 0 ||
           cinemaProposalCount > 0 ||
+          watchInviteCount > 0 ||
           recordedToolCalls.length > 0 ||
           fullThinking.length > 0 ||
           aborted)
@@ -5852,6 +5877,9 @@ export class DirectEngine {
         }
         if (cinemaProposalCount > 0 && toolCtx.cinemaProposals) {
           metadata.cinemaProposals = toolCtx.cinemaProposals.slice(0, 10);
+        }
+        if (watchInviteCount > 0 && toolCtx.watchInvites) {
+          metadata.watchInvites = toolCtx.watchInvites.slice(0, 10);
         }
         if (recordedToolCalls.length > 0) metadata.toolCalls = recordedToolCalls;
         if (toolSummary.length > 0) metadata.toolSummary = toolSummary;

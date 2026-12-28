@@ -300,6 +300,7 @@ export function toTimelineItem(
   }
   const scheduleCards = Array.isArray(meta.scheduleCards) ? meta.scheduleCards : undefined;
   const cinemaProposals = Array.isArray(meta.cinemaProposals) ? meta.cinemaProposals : undefined;
+  const watchInvites = Array.isArray(meta.watchInvites) ? meta.watchInvites : undefined;
   const userShare =
     meta.userShare && typeof meta.userShare === "object" && !Array.isArray(meta.userShare)
       ? meta.userShare
@@ -356,6 +357,7 @@ export function toTimelineItem(
     ...(drawerRequests !== undefined ? { drawerRequests } : {}),
     ...(scheduleCards !== undefined ? { scheduleCards } : {}),
     ...(cinemaProposals !== undefined ? { cinemaProposals } : {}),
+    ...(watchInvites !== undefined ? { watchInvites } : {}),
     ...(userShare !== undefined ? { userShare } : {}),
     ...(blocks !== undefined ? { blocks } : {}),
     ...(openedAt !== undefined ? { openedAt } : {}),
@@ -598,6 +600,8 @@ export function createApp(deps: AppDeps): Hono {
             deps.sse?.emit("turn.schedule_card", { turnId: activeTurnId, card }),
           onCinemaProposalCard: (card) =>
             deps.sse?.emit("turn.cinema_proposal", { turnId: activeTurnId, card }),
+          onWatchInviteCard: (card) =>
+            deps.sse?.emit("turn.watch_invite", { turnId: activeTurnId, card }),
           onDeskUpdated: (info) =>
             deps.sse?.emit("desk.updated", { ...info }),
           onDrawerUpdated: (info) =>
