@@ -103,6 +103,10 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           description: "筛选谁的记录（可选）",
         },
         query: { type: "string", description: "标题、作者、歌手、主创或标签关键词（可选）" },
+        playable_only: {
+          type: "boolean",
+          description: "仅筛选影院中已刮削入库且绑定了 OpenList 片源、可直接用 IINA 播放的影视作品（可选，配合 kind='screen' 使用）",
+        },
         limit: { type: "integer", description: "返回条数（1..50，默认 20）" },
       },
     },
@@ -116,25 +120,44 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
       const actor: HubActor | undefined =
         args.actor === "user" || args.actor === "resident" ? args.actor : undefined;
       const query = typeof args.query === "string" ? args.query.trim() : undefined;
+      const playableOnly = args.playable_only === true;
       const limit =
         typeof args.limit === "number" && Number.isFinite(args.limit)
           ? Math.max(1, Math.min(50, Math.floor(args.limit)))
           : 20;
 
-      const items = hub.listItems({ kind, status, actor, query, limit });
+      const items = hub.listItems({
+        kind: playableOnly ? "screen" : kind,
+        status,
+        actor,
+        query,
+        playableOnly,
+        limit,
+      });
       if (items.length === 0) {
-        return { ok: true, output: "架子上目前没有符合条件的作品。" };
+        return {
+          ok: true,
+          output: playableOnly
+            ? "影院里目前没有已绑定 OpenList 片源的可直连影视作品。"
+            : "架子上目前没有符合条件的作品。",
+        };
       }
 
       const lines = items.map((s, idx) => {
         const it = s.item;
         const yr = it.year ? `（${it.year}）` : "";
+        const hasOpenListSource =
+          it.kind === "screen" &&
+          it.meta.watchSource?.kind === "openlist" &&
+          Boolean(it.meta.watchSource.openlistPath);
         const kindTag =
           it.kind === "music"
             ? `[音乐·${it.meta.isCustomPlaylist ? "主题歌单" : MUSIC_TYPE_LABEL[(it.meta.musicType as HubMusicType) ?? "track"] ?? "单曲"}]`
             : it.kind === "book"
               ? `[书${it.meta.hasContent && it.meta.format ? `·${String(it.meta.format).toUpperCase()}` : ""}]`
-              : "[影视]";
+              : hasOpenListSource
+                ? "[影视·片库可播]"
+                : "[影视]";
         const creatorPart = (it.kind === "music" || it.kind === "book") && it.creator ? ` - ${it.creator}` : "";
         const u = s.participants.user
           ? `对方:${getHubStatusLabel(it.kind, s.participants.user.status)}${s.participants.user.progressLabel ? ` ${s.participants.user.progressLabel}` : ""}`
@@ -214,6 +237,11 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
             lines.push(`主演：${item.meta.cast.join("、")}`);
           }
           if (item.overview) lines.push(`简介：${item.overview}`);
+          if (item.meta.watchSource?.kind === "openlist" && item.meta.watchSource.openlistPath) {
+            lines.push(
+              `片源状态：已绑定 OpenList 影院片库（${item.meta.watchSource.openlistIsDir ? "剧集目录" : "影片文件"}，对方在影院点卡片即可一键唤起 IINA 播放）`,
+            );
+          }
         }
         const threadHint = hub.formatMemoryThreadHint(item.memoryThreadPath);
         if (threadHint) {

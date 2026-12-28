@@ -225,6 +225,26 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
         return
       }
       result(NSWorkspace.shared.open(url))
+    case "openIinaUrl":
+      guard let args = call.arguments as? [String: Any],
+            let raw = args["url"] as? String else {
+        result(["ok": false, "reason": "missing_url"])
+        return
+      }
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let url = URL(string: trimmed),
+            let scheme = url.scheme?.lowercased(),
+            scheme == "iina",
+            url.host?.lowercased() == "weblink" else {
+        result(["ok": false, "reason": "invalid_scheme"])
+        return
+      }
+      guard NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.colliderli.iina") != nil else {
+        result(["ok": false, "reason": "not_installed"])
+        return
+      }
+      let opened = NSWorkspace.shared.open(url)
+      result(opened ? ["ok": true, "appName": "IINA"] : ["ok": false, "reason": "launch_failed"])
     case "openAppByBundleId":
       guard let args = call.arguments as? [String: Any],
             let rawBundleId = args["bundleId"] as? String else {

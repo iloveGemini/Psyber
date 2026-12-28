@@ -105,6 +105,54 @@ async function fetchTmdbJson(
   }
 }
 
+function parseSearchCandidates(
+  rawResults: unknown,
+  ctx: TmdbRequestContext,
+  forcedMediaType?: "tv" | "movie",
+): TmdbSearchCandidate[] {
+  const list = Array.isArray(rawResults) ? rawResults : [];
+  const candidates: TmdbSearchCandidate[] = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const r = raw as Record<string, unknown>;
+    const mediaType =
+      forcedMediaType ?? (r.media_type === "tv" || r.media_type === "movie" ? r.media_type : null);
+    if (!mediaType) continue;
+    const tmdbId = typeof r.id === "number" && Number.isFinite(r.id) ? Math.floor(r.id) : null;
+    if (!tmdbId || tmdbId <= 0) continue;
+    const title = String(mediaType === "tv" ? r.name ?? r.title ?? "" : r.title ?? r.name ?? "").trim();
+    if (!title) continue;
+    const origRaw = String(
+      mediaType === "tv" ? r.original_name ?? r.original_title ?? "" : r.original_title ?? r.original_name ?? "",
+    ).trim();
+    const originalTitle = origRaw && origRaw !== title ? origRaw : null;
+    const year = extractYear(mediaType === "tv" ? r.first_air_date : r.release_date);
+    const overview = typeof r.overview === "string" && r.overview.trim() ? r.overview.trim() : null;
+    const posterPath = typeof r.poster_path === "string" && r.poster_path.startsWith("/") ? r.poster_path : null;
+    const popularity =
+      typeof r.popularity === "number" && Number.isFinite(r.popularity) && r.popularity >= 0
+        ? r.popularity
+        : undefined;
+    const voteCount =
+      typeof r.vote_count === "number" && Number.isFinite(r.vote_count) && r.vote_count >= 0
+        ? Math.floor(r.vote_count)
+        : undefined;
+    candidates.push({
+      tmdbId,
+      mediaType,
+      title,
+      originalTitle,
+      year,
+      overview,
+      posterUrl: posterPath ? `${ctx.config.imageBaseUrl}${posterPath}` : null,
+      ...(popularity !== undefined ? { popularity } : {}),
+      ...(voteCount !== undefined ? { voteCount } : {}),
+    });
+    if (candidates.length >= 10) break;
+  }
+  return candidates;
+}
+
 export async function searchTmdbMulti(
   query: string,
   ctx: TmdbRequestContext,
@@ -120,73 +168,364 @@ export async function searchTmdbMulti(
     },
     ctx,
   );
-  const rawResults = Array.isArray(data.results) ? data.results : [];
-  const candidates: TmdbSearchCandidate[] = [];
-  for (const raw of rawResults) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const r = raw as Record<string, unknown>;
-    const mediaType = r.media_type === "tv" || r.media_type === "movie" ? r.media_type : null;
-    if (!mediaType) continue;
-    const tmdbId = typeof r.id === "number" && Number.isFinite(r.id) ? Math.floor(r.id) : null;
-    if (!tmdbId || tmdbId <= 0) continue;
-    const title = String(mediaType === "tv" ? r.name ?? r.title ?? "" : r.title ?? r.name ?? "").trim();
-    if (!title) continue;
-    const origRaw = String(
-      mediaType === "tv" ? r.original_name ?? r.original_title ?? "" : r.original_title ?? r.original_name ?? "",
-    ).trim();
-    const originalTitle = origRaw && origRaw !== title ? origRaw : null;
-    const year = extractYear(mediaType === "tv" ? r.first_air_date : r.release_date);
-    const overview = typeof r.overview === "string" && r.overview.trim() ? r.overview.trim() : null;
-    const posterPath = typeof r.poster_path === "string" && r.poster_path.startsWith("/") ? r.poster_path : null;
-    candidates.push({
-      tmdbId,
-      mediaType,
-      title,
-      originalTitle,
-      year,
-      overview,
-      posterUrl: posterPath ? `${ctx.config.imageBaseUrl}${posterPath}` : null,
-    });
-    if (candidates.length >= 10) break;
-  }
-  return candidates;
+  return parseSearchCandidates(data.results, ctx);
 }
 
-/** 优先按归一化片名完全相同与年份消歧，否则回退首条候选 */
+/**
+ * 分流调 `/search/movie`（支持 primary_release_year）或 `/search/tv`（支持 first_air_date_year），
+ * 减少多类型混搜噪声；带年份无结果时自动退回无年份重试一次。
+ */
+export async function searchTmdbTyped(
+  query: string,
+  mediaType: "movie" | "tv",
+  ctx: TmdbRequestContext,
+  opts?: { year?: number | null },
+): Promise<TmdbSearchCandidate[]> {
+  const q = query.trim();
+  if (!q) return [];
+  const endpoint = mediaType === "movie" ? "/search/movie" : "/search/tv";
+  const yearParamKey = mediaType === "movie" ? "primary_release_year" : "first_air_date_year";
+  const validYear =
+    typeof opts?.year === "number" &&
+    Number.isInteger(opts.year) &&
+    opts.year >= 1880 &&
+    opts.year <= 2100
+      ? opts.year
+      : null;
+
+  if (validYear !== null) {
+    const withYear = await fetchTmdbJson(
+      endpoint,
+      {
+        query: q,
+        language: ctx.config.language,
+        include_adult: "false",
+        [yearParamKey]: String(validYear),
+      },
+      ctx,
+    );
+    const matched = parseSearchCandidates(withYear.results, ctx, mediaType);
+    if (matched.length > 0) return matched;
+  }
+
+  const data = await fetchTmdbJson(
+    endpoint,
+    {
+      query: q,
+      language: ctx.config.language,
+      include_adult: "false",
+    },
+    ctx,
+  );
+  return parseSearchCandidates(data.results, ctx, mediaType);
+}
+
+function mergeCandidates(
+  primary: TmdbSearchCandidate[],
+  extra: TmdbSearchCandidate[],
+): TmdbSearchCandidate[] {
+  const seen = new Set<string>();
+  const out: TmdbSearchCandidate[] = [];
+  for (const c of [...primary, ...extra]) {
+    const key = `${c.mediaType}:${c.tmdbId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
+}
+
+/**
+ * 智能检索（借鉴 MoviePilot 策略）：
+ * - 明确指定 movie/tv 时优先走分流端点并携带年份，端点不可用或为空时无缝降级 `/search/multi`；
+ * - 主标题无候选或置信度偏低时，自动用备选标题（如双语英文名 / 父目录中文名）补充检索并去重合并。
+ */
+export async function searchTmdbSmart(
+  query: string,
+  ctx: TmdbRequestContext,
+  opts?: {
+    mediaType?: "movie" | "tv";
+    year?: number | null;
+    altTitles?: string[];
+  },
+): Promise<TmdbSearchCandidate[]> {
+  const primaryQuery = query.trim();
+  const alts = Array.from(
+    new Set(
+      (opts?.altTitles ?? [])
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0 && t.toLowerCase() !== primaryQuery.toLowerCase()),
+    ),
+  );
+  if (!primaryQuery && alts.length === 0) return [];
+
+  const runOne = async (q: string): Promise<TmdbSearchCandidate[]> => {
+    if (!q) return [];
+    if (opts?.mediaType === "movie" || opts?.mediaType === "tv") {
+      try {
+        const typed = await searchTmdbTyped(q, opts.mediaType, ctx, { year: opts.year });
+        if (typed.length > 0) return typed;
+      } catch {
+        // 兼容仅支持 /search/multi 的环境或上游临时异常，降级回 multi
+      }
+    }
+    return searchTmdbMulti(q, ctx);
+  };
+
+  let merged = await runOne(primaryQuery || alts[0]!);
+  const usedFirstAlt = !primaryQuery && alts.length > 0;
+  const remainingAlts = usedFirstAlt ? alts.slice(1) : alts;
+
+  // 主标题无结果或最高分偏低（如外文名未匹配上中文标题、无年份撞上无海报冷门同名片）时用备选标题复查
+  for (const alt of remainingAlts.slice(0, 2)) {
+    let topScore = -Infinity;
+    let topCandidate: TmdbSearchCandidate | null = null;
+    for (let idx = 0; idx < merged.length; idx += 1) {
+      const c = merged[idx]!;
+      const s = scoreTmdbCandidate(primaryQuery || alt, c, opts?.year, {
+        allCandidates: merged,
+        index: idx,
+        altQueries: remainingAlts,
+      });
+      if (s > topScore) {
+        topScore = s;
+        topCandidate = c;
+      }
+    }
+    const topConfident =
+      topCandidate !== null &&
+      ((typeof opts?.year === "number" &&
+        Number.isInteger(opts.year) &&
+        topCandidate.year === opts.year) ||
+        (Boolean(topCandidate.posterUrl) && (topCandidate.voteCount ?? 0) >= 10));
+    if (merged.length > 0 && topScore >= 52 && topConfident) break;
+    try {
+      const extra = await runOne(alt);
+      if (extra.length > 0) {
+        merged = mergeCandidates(merged, extra);
+      }
+    } catch {
+      // 备选标题补查失败不阻断已有结果
+    }
+  }
+  return merged;
+}
+
+function stripLeadingArticle(s: string): string {
+  return s.replace(/^(?:the|a|an)\s+/i, "").trim();
+}
+
+function diceSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const bigramsA = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i += 1) {
+    const g = a.slice(i, i + 2);
+    bigramsA.set(g, (bigramsA.get(g) ?? 0) + 1);
+  }
+  let overlap = 0;
+  for (let i = 0; i < b.length - 1; i += 1) {
+    const g = b.slice(i, i + 2);
+    const cnt = bigramsA.get(g) ?? 0;
+    if (cnt > 0) {
+      overlap += 1;
+      bigramsA.set(g, cnt - 1);
+    }
+  }
+  return (2 * overlap) / (a.length - 1 + (b.length - 1));
+}
+
+function computeTitleSimilarityScore(queryRaw: string, candidate: TmdbSearchCandidate): number {
+  const qKey = normalizeMatchKey(queryRaw);
+  const qNoArt = normalizeMatchKey(stripLeadingArticle(queryRaw));
+  if (!qKey) return 0;
+  const targets = [candidate.title, candidate.originalTitle].filter(
+    (s): s is string => typeof s === "string" && s.trim().length > 0,
+  );
+  let best = -10;
+  for (const raw of targets) {
+    const tKey = normalizeMatchKey(raw);
+    const tNoArt = normalizeMatchKey(stripLeadingArticle(raw));
+    if (!tKey) continue;
+    if (tKey === qKey) return 55;
+    if (qNoArt && tNoArt && tNoArt === qNoArt) {
+      best = Math.max(best, 48);
+      continue;
+    }
+    if (tKey.includes(qKey) || qKey.includes(tKey)) {
+      const ratio = Math.min(tKey.length, qKey.length) / Math.max(tKey.length, qKey.length);
+      best = Math.max(best, 15 + ratio * 22);
+      continue;
+    }
+    const sim = diceSimilarity(qKey, tKey);
+    if (sim > 0) {
+      best = Math.max(best, sim * 34);
+    }
+  }
+  return best;
+}
+
+function pickMostPopularCandidate(list: TmdbSearchCandidate[]): TmdbSearchCandidate {
+  let best = list[0]!;
+  for (let i = 1; i < list.length; i += 1) {
+    const cur = list[i]!;
+    const curVotes = cur.voteCount ?? 0;
+    const bestVotes = best.voteCount ?? 0;
+    if (curVotes !== bestVotes) {
+      if (curVotes > bestVotes) best = cur;
+      continue;
+    }
+    const curPop = cur.popularity ?? 0;
+    const bestPop = best.popularity ?? 0;
+    if (curPop > bestPop) best = cur;
+  }
+  return best;
+}
+
+/**
+ * 统一综合打分（借鉴 Radarr / Sonarr 消歧权重）：
+ * - 标题/原名/备选标题相似度 + 年份差值 + 评价人数/热度对数分 + 海报完整度 + 原序微弱平局打破；
+ * - 若候选本身极冷门且与年份不符（或无年份），而池内存在压倒性高评价热门片，施加冷门同名降权。
+ */
+export function scoreTmdbCandidate(
+  queryTitle: string,
+  candidate: TmdbSearchCandidate,
+  preferredYear?: number | null,
+  opts?: {
+    allCandidates?: TmdbSearchCandidate[];
+    index?: number;
+    altQueries?: string[];
+  },
+): number {
+  const yearHint =
+    typeof preferredYear === "number" &&
+    Number.isFinite(preferredYear) &&
+    preferredYear >= 1880 &&
+    preferredYear <= 2100
+      ? Math.floor(preferredYear)
+      : null;
+
+  const queries = [queryTitle, ...(opts?.altQueries ?? [])].filter((q) => q.trim().length > 0);
+  let titleScore = queries.length > 0 ? -10 : 0;
+  for (const q of queries) {
+    titleScore = Math.max(titleScore, computeTitleSimilarityScore(q, candidate));
+  }
+
+  let yearScore = 0;
+  if (yearHint !== null) {
+    if (candidate.year === null) {
+      yearScore = -4;
+    } else {
+      const diff = Math.abs(candidate.year - yearHint);
+      if (diff === 0) yearScore = 40;
+      else if (diff === 1) yearScore = 28;
+      else if (diff === 2) yearScore = 8;
+      else if (diff <= 5) yearScore = -10;
+      else yearScore = -22;
+    }
+  }
+
+  const votes = Math.max(0, candidate.voteCount ?? 0);
+  const pop = Math.max(0, candidate.popularity ?? 0);
+  const popularityScore =
+    Math.min(20, Math.log10(1 + votes) * 4.6) + Math.min(8, Math.log10(1 + pop) * 3.8);
+  const posterScore = candidate.posterUrl ? 6 : 0;
+
+  let obscurePenalty = 0;
+  if (opts?.allCandidates && opts.allCandidates.length > 1) {
+    const topAll = pickMostPopularCandidate(opts.allCandidates);
+    const isSame = topAll.tmdbId === candidate.tmdbId && topAll.mediaType === candidate.mediaType;
+    const isExactYear = yearHint !== null && candidate.year === yearHint;
+    if (!isSame && !isExactYear) {
+      const topVotes = Math.max(0, topAll.voteCount ?? 0);
+      if (
+        (votes < 15 && topVotes >= Math.max(150, votes * 15)) ||
+        (!candidate.posterUrl && votes <= 5 && topVotes >= 50 && Boolean(topAll.posterUrl))
+      ) {
+        obscurePenalty = -34;
+      }
+    }
+  }
+
+  const total = Math.max(10, opts?.allCandidates?.length ?? 10);
+  const orderTieBreak = opts?.index !== undefined ? (1 - opts.index / total) * 1.5 : 0;
+
+  return titleScore + yearScore + popularityScore + posterScore + obscurePenalty + orderTieBreak;
+}
+
+/** 按综合打分挑选最佳 TMDB 候选 */
 export function pickBestTmdbCandidate(
   queryTitle: string,
   candidates: TmdbSearchCandidate[],
   preferredYear?: number | null,
+  altTitles?: string[],
 ): TmdbSearchCandidate | null {
   if (candidates.length === 0) return null;
-  const targetKey = normalizeMatchKey(queryTitle);
-  const yearHint =
-    typeof preferredYear === "number" && Number.isFinite(preferredYear) && preferredYear >= 1880 && preferredYear <= 2100
-      ? Math.floor(preferredYear)
-      : null;
-  const isTitleExact = (c: TmdbSearchCandidate) =>
-    Boolean(
-      targetKey &&
-        (normalizeMatchKey(c.title) === targetKey ||
-          (c.originalTitle ? normalizeMatchKey(c.originalTitle) === targetKey : false)),
-    );
-  if (targetKey) {
-    if (yearHint !== null) {
-      const exactAndYear = candidates.find((c) => isTitleExact(c) && c.year === yearHint);
-      if (exactAndYear) return exactAndYear;
-      const exactAndNearYear = candidates.find(
-        (c) => isTitleExact(c) && c.year !== null && Math.abs(c.year - yearHint) <= 1,
-      );
-      if (exactAndNearYear) return exactAndNearYear;
+  let best = candidates[0]!;
+  let bestScore = -Infinity;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cur = candidates[i]!;
+    const score = scoreTmdbCandidate(queryTitle, cur, preferredYear, {
+      allCandidates: candidates,
+      index: i,
+      altQueries: altTitles,
+    });
+    if (score > bestScore) {
+      bestScore = score;
+      best = cur;
     }
-    const exact = candidates.find(isTitleExact);
-    if (exact) return exact;
   }
-  if (yearHint !== null) {
-    const yearMatch = candidates.find((c) => c.year === yearHint);
-    if (yearMatch) return yearMatch;
+  return best;
+}
+
+const POSTER_LANG_PRIORITY = new Map<string, number>([
+  ["zh", 5],
+  ["zh-cn", 5],
+  ["zh-sg", 4],
+  ["zh-tw", 4],
+  ["zh-hk", 4],
+  ["en", 3],
+  ["", 2], // 无字原版海报（TMDB 中 iso_639_1 为 null）
+]);
+
+/** 当 `zh-CN` 详情未返回海报时，请求 `/images` 按语言优先级（中文 > 英文 > 无字）兜底挑选海报 */
+export async function fetchFallbackTmdbPosterPath(
+  mediaType: "tv" | "movie",
+  tmdbId: number,
+  ctx: TmdbRequestContext,
+): Promise<string | null> {
+  try {
+    const data = await fetchTmdbJson(
+      `/${mediaType}/${Math.floor(tmdbId)}/images`,
+      { include_image_language: "zh,zh-CN,zh-TW,zh-HK,en,null" },
+      ctx,
+    );
+    const posters = Array.isArray(data.posters) ? data.posters : [];
+    let bestPath: string | null = null;
+    let bestScore = -Infinity;
+    for (const raw of posters) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const p = raw as Record<string, unknown>;
+      const filePath = typeof p.file_path === "string" ? p.file_path.trim() : "";
+      if (!filePath.startsWith("/")) continue;
+      const lang =
+        typeof p.iso_639_1 === "string" ? p.iso_639_1.trim().toLowerCase() : "";
+      const langRank = POSTER_LANG_PRIORITY.get(lang) ?? 1;
+      const voteAvg =
+        typeof p.vote_average === "number" && Number.isFinite(p.vote_average) ? p.vote_average : 0;
+      const voteCnt =
+        typeof p.vote_count === "number" && Number.isFinite(p.vote_count) ? p.vote_count : 0;
+      const score = langRank * 100 + Math.min(20, voteAvg * Math.log10(2 + Math.max(0, voteCnt)));
+      if (score > bestScore) {
+        bestScore = score;
+        bestPath = filePath;
+      }
+    }
+    return bestPath;
+  } catch {
+    return null;
   }
-  return candidates[0] ?? null;
 }
 
 export async function fetchTmdbDetails(
@@ -303,10 +642,13 @@ export async function fetchTmdbDetails(
     runtimeMin = Math.floor(data.episode_run_time[0]);
   }
 
-  const posterPath =
+  let posterPath =
     typeof data.poster_path === "string" && data.poster_path.startsWith("/")
       ? data.poster_path
       : null;
+  if (!posterPath) {
+    posterPath = await fetchFallbackTmdbPosterPath(mediaType, tmdbId, ctx);
+  }
 
   const meta: HubScreenMeta = {
     mediaType,

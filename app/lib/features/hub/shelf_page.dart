@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
-import '../../core/media/desktop_media.dart';
 import '../../core/media/image_picker.dart';
 import '../../core/music/music_controller.dart';
 import '../../core/network/api_client.dart';
@@ -1083,11 +1082,7 @@ class _ShelfPageState extends State<ShelfPage> {
   Future<void> _launchWatchSource(HubItemRecord item) async {
     final ws = item.watchSource;
     if (ws == null || !ws.canLaunch) return;
-    final res = await DesktopMediaBridge.launchWatchSource(
-      appName: ws.appName,
-      bundleId: ws.bundleId,
-      url: ws.url,
-    );
+    final res = await widget.controller.launchHubWatchSource(item);
     if (!mounted) return;
     if (!res.ok && res.message != null && res.message!.isNotEmpty) {
       _toast(res.message!);

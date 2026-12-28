@@ -363,6 +363,65 @@ class DesktopMediaBridge {
   @visibleForTesting
   static Future<bool> Function(String url)? openExternalUrlOverride;
 
+  @visibleForTesting
+  static Future<OpenAppResult> Function(String iinaUrl)? openIinaUrlOverride;
+
+  /// Spec 12 §4.2：macOS 原生通过 `iina://weblink` 唤起 IINA 播放 OpenList 签名流（可选外挂字幕）。
+  static Future<WatchSourceLaunchResult> launchIinaStream(
+    String iinaUrl, {
+    String? title,
+    TargetPlatform? platformOverride,
+  }) async {
+    final cleanUrl = iinaUrl.trim();
+    if (!cleanUrl.toLowerCase().startsWith('iina://')) {
+      return const WatchSourceLaunchResult(ok: false, message: '无效的 IINA 唤起链接');
+    }
+    final platform = platformOverride ?? defaultTargetPlatform;
+    if (kIsWeb || platform != TargetPlatform.macOS) {
+      return const WatchSourceLaunchResult(
+        ok: false,
+        message: 'OpenList 一键唤起 IINA 仅支持 macOS 桌面端',
+      );
+    }
+    OpenAppResult res;
+    if (openIinaUrlOverride != null) {
+      res = await openIinaUrlOverride!(cleanUrl);
+    } else {
+      try {
+        final raw = await _channel.invokeMethod<dynamic>('openIinaUrl', {
+          'url': cleanUrl,
+        });
+        if (raw is Map<dynamic, dynamic>) {
+          res = OpenAppResult(
+            ok: raw['ok'] == true,
+            reason: (raw['reason'] as String?)?.trim(),
+            appName: (raw['appName'] as String?)?.trim(),
+            error: (raw['error'] as String?)?.trim(),
+          );
+        } else {
+          res = const OpenAppResult(ok: false, reason: 'launch_failed');
+        }
+      } on MissingPluginException {
+        res = const OpenAppResult(ok: false, reason: 'unsupported_platform');
+      } catch (e) {
+        res = OpenAppResult(ok: false, reason: 'launch_failed', error: '$e');
+      }
+    }
+    if (res.ok) {
+      final cleanTitle = (title ?? '').trim();
+      return WatchSourceLaunchResult(
+        ok: true,
+        launchedTarget: cleanTitle.isNotEmpty ? 'IINA · $cleanTitle' : 'IINA',
+      );
+    }
+    final msg = switch (res.reason) {
+      'not_installed' => '未在本机找到 IINA，请先安装 IINA 播放器后再试',
+      'invalid_scheme' || 'missing_url' => '无效的 IINA 播放链接',
+      _ => '未能唤起 IINA${res.error != null && res.error!.isNotEmpty ? '：${res.error}' : ''}',
+    };
+    return WatchSourceLaunchResult(ok: false, message: msg);
+  }
+
   /// Spec 12 §4.2：macOS 沙盒合规拉起视频 App（原生 NSWorkspace.urlForApplication + openApplication）。
   static Future<OpenAppResult> openAppByBundleId(String bundleId) async {
     final clean = bundleId.trim();

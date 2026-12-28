@@ -2,7 +2,14 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, wr
 import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Clock } from "../../core/clock.ts";
-import { mergeHubConfig, type HubConfig, type PsyberConfig } from "../../core/config.ts";
+import {
+  mergeHubConfig,
+  saveConfig,
+  type HubConfig,
+  type HubOpenListConfig,
+  type OpenListAuthMode,
+  type PsyberConfig,
+} from "../../core/config.ts";
 import { loadCredentials, saveCredentials } from "../../core/credentials.ts";
 import type { MediaStore } from "../../core/media.ts";
 import { redactSecrets } from "../../core/redact.ts";
@@ -31,7 +38,7 @@ import {
   searchNeteaseMusicCandidates,
 } from "./music_netease.ts";
 
-import { extractTitleAndYearHint } from "../cinema/cowatch/text_utils.ts";
+import { cleanEpisodeTitle, extractTitleAndYearHint } from "../cinema/cowatch/text_utils.ts";
 import { isNativeVideoApp } from "../cinema/cowatch/windows.ts";
 import {
   buildEpisodePlotBody,
@@ -43,7 +50,22 @@ import {
   fetchTmdbDetails,
   pickBestTmdbCandidate,
   searchTmdbMulti,
+  searchTmdbSmart,
 } from "./tmdb.ts";
+import {
+  basenameOpenListPath,
+  ensurePathWithinRoot,
+  findMatchingSubtitle,
+  isVideoFileName,
+  isWeakParsedTitle,
+  joinOpenListPath,
+  normalizeOpenListPath,
+  OpenListClient,
+  parseMediaFromFullPath,
+  validateOpenListBaseUrl,
+  type OpenListBrowseEntry,
+  type OpenListResolvedPlayback,
+} from "./openlist.ts";
 import {
   BOOK_CHAPTER_STRIDE,
   BOOK_SPINE_STYLE_VERSION,
@@ -399,6 +421,8 @@ export interface HubServiceDeps {
   clock: Clock;
   media: MediaStore;
   getConfig: () => PsyberConfig;
+  /** 可选：持久化更新 hub.openlist 配置（同步更新运行时内存配置与 <dataDir>/config.json） */
+  saveOpenListConfig?: (next: HubOpenListConfig) => Promise<void>;
   /** 可选音乐服务引用（单向依赖 hub -> music，供音乐建档、歌词与一键送唱片角播放） */
   music?: MusicService;
   fetchImpl?: typeof fetch;
@@ -476,6 +500,21 @@ export class HubService {
   private readonly spineBackfillAttempted = new Set<string>();
   private spineBackfillUpdatedSinceNotify = 0;
   private spineBackfillLastUpdatedId: string | null = null;
+  private readonly openlistClient = new OpenListClient();
+  private openlistConfigLock: Promise<void> = Promise.resolve();
+  private readonly inFlightOpenListImports = new Map<
+    string,
+    Promise<
+      | { outcome: "imported"; summary: HubItemSummary }
+      | { outcome: "merged"; summary: HubItemSummary; replacedWatchSource: boolean }
+      | {
+          outcome: "skipped";
+          summary: HubItemSummary;
+          reason: "same_path" | "watch_source_conflict";
+          existingWatchSource?: HubWatchSource | null;
+        }
+    >
+  >();
   private stopped = false;
 
   constructor(private readonly deps: HubServiceDeps) {}
@@ -566,6 +605,912 @@ export class HubService {
   private async readTmdbApiKey(): Promise<string | null> {
     const creds = await loadCredentials(this.deps.dataDir);
     return creds.tmdbApiKey?.trim() || null;
+  }
+
+  // ── OpenList 只读影视片库接入（Spec 12 §4.2） ────────────────────────────
+
+  private async readOpenListCredentials(): Promise<{
+    token: string | null;
+    password: string | null;
+  }> {
+    const creds = await loadCredentials(this.deps.dataDir);
+    return {
+      token: creds.openlistToken?.trim() || null,
+      password: creds.openlistPassword || null,
+    };
+  }
+
+  async getOpenListConfigView(): Promise<
+    HubOpenListConfig & { tokenConfigured: boolean; passwordConfigured: boolean }
+  > {
+    const cfg = this.getHubConfig().openlist;
+    const creds = await this.readOpenListCredentials();
+    return {
+      ...cfg,
+      tokenConfigured: Boolean(creds.token),
+      passwordConfigured: Boolean(creds.password),
+    };
+  }
+
+  private isSameOpenListCredentialScope(a: string, b: string): boolean {
+    const scopeOf = (raw: string): string | null => {
+      try {
+        const u = new URL(validateOpenListBaseUrl(raw));
+        const p = u.pathname.replace(/\/+$/, "");
+        return `${u.origin}${p}`;
+      } catch {
+        return null;
+      }
+    };
+    const sa = scopeOf(a);
+    const sb = scopeOf(b);
+    return sa !== null && sb !== null ? sa === sb : a.trim() === b.trim();
+  }
+
+  async updateOpenListConfig(patch: {
+    enabled?: boolean;
+    baseUrl?: string;
+    rootPath?: string;
+    authMode?: OpenListAuthMode;
+    username?: string;
+    timeoutMs?: number;
+    token?: string | null;
+    password?: string | null;
+  }): Promise<HubOpenListConfig & { tokenConfigured: boolean; passwordConfigured: boolean }> {
+    const run = async (): Promise<
+      HubOpenListConfig & { tokenConfigured: boolean; passwordConfigured: boolean }
+    > => {
+      const prev = this.getHubConfig().openlist;
+      const nextBaseUrl =
+        patch.baseUrl !== undefined ? validateOpenListBaseUrl(patch.baseUrl) : prev.baseUrl;
+      const nextRootPath =
+        patch.rootPath !== undefined
+          ? normalizeOpenListPath(patch.rootPath, "/")
+          : prev.rootPath;
+      const nextAuthMode: OpenListAuthMode =
+        patch.authMode === "guest" || patch.authMode === "token" || patch.authMode === "password"
+          ? patch.authMode
+          : prev.authMode;
+      const nextUsername =
+        patch.username !== undefined ? patch.username.trim() : prev.username;
+      const nextTimeoutMs =
+        typeof patch.timeoutMs === "number" && Number.isFinite(patch.timeoutMs)
+          ? Math.max(2000, Math.min(30_000, Math.floor(patch.timeoutMs)))
+          : prev.timeoutMs;
+      const nextEnabled = typeof patch.enabled === "boolean" ? patch.enabled : prev.enabled;
+
+      const nextCfg: HubOpenListConfig = {
+        enabled: nextEnabled,
+        baseUrl: nextBaseUrl,
+        rootPath: nextRootPath,
+        authMode: nextAuthMode,
+        username: nextUsername,
+        timeoutMs: nextTimeoutMs,
+      };
+
+      const scopeChanged = !this.isSameOpenListCredentialScope(nextBaseUrl, prev.baseUrl);
+      const usernameChanged = nextUsername !== prev.username;
+      const shouldClearToken = scopeChanged && patch.token === undefined;
+      const shouldClearPassword = (scopeChanged || usernameChanged) && patch.password === undefined;
+
+      const persistCfg = async (targetCfg: HubOpenListConfig): Promise<void> => {
+        if (this.deps.saveOpenListConfig) {
+          await this.deps.saveOpenListConfig(targetCfg);
+        } else {
+          const currentFull = this.deps.getConfig();
+          const nextHub = mergeHubConfig(currentFull.hub, { openlist: targetCfg });
+          await saveConfig(this.deps.dataDir, { ...currentFull, hub: nextHub });
+          currentFull.hub = nextHub;
+        }
+      };
+
+      // 先落盘非敏感配置再写 0600 凭证；跨 origin/子路径或改用户名时自动清理旧凭证防外泄，写失败则回滚配置
+      await persistCfg(nextCfg);
+      if (
+        patch.token !== undefined ||
+        patch.password !== undefined ||
+        shouldClearToken ||
+        shouldClearPassword
+      ) {
+        try {
+          const creds = await loadCredentials(this.deps.dataDir);
+          let changed = false;
+          if (patch.token !== undefined) {
+            const trimmed = typeof patch.token === "string" ? patch.token.trim() : "";
+            if (trimmed) creds.openlistToken = trimmed;
+            else delete creds.openlistToken;
+            changed = true;
+          } else if (shouldClearToken && creds.openlistToken !== undefined) {
+            delete creds.openlistToken;
+            changed = true;
+          }
+          if (patch.password !== undefined) {
+            if (typeof patch.password === "string" && patch.password.length > 0) {
+              creds.openlistPassword = patch.password;
+            } else {
+              delete creds.openlistPassword;
+            }
+            changed = true;
+          } else if (shouldClearPassword && creds.openlistPassword !== undefined) {
+            delete creds.openlistPassword;
+            changed = true;
+          }
+          if (changed) {
+            await saveCredentials(this.deps.dataDir, creds);
+          }
+        } catch (err) {
+          try {
+            await persistCfg(prev);
+          } catch {
+            // best-effort rollback
+          }
+          throw err;
+        }
+      }
+
+      this.openlistClient.clearCache();
+      const creds = await this.readOpenListCredentials();
+      return {
+        ...nextCfg,
+        tokenConfigured: Boolean(creds.token),
+        passwordConfigured: Boolean(creds.password),
+      };
+    };
+
+    const prevLock = this.openlistConfigLock;
+    let releaseLock!: () => void;
+    this.openlistConfigLock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    await prevLock;
+    try {
+      return await run();
+    } finally {
+      releaseLock();
+    }
+  }
+
+  async testOpenListConnection(
+    draft?: {
+      baseUrl?: string;
+      rootPath?: string;
+      authMode?: OpenListAuthMode;
+      username?: string;
+      timeoutMs?: number;
+      token?: string | null;
+      password?: string | null;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; rootPath: string; userBasePath: string; itemCount: number }> {
+    const saved = this.getHubConfig().openlist;
+    const savedCreds = await this.readOpenListCredentials();
+    const effectiveCfg: HubOpenListConfig = {
+      enabled: true,
+      baseUrl:
+        draft?.baseUrl !== undefined ? validateOpenListBaseUrl(draft.baseUrl) : saved.baseUrl,
+      rootPath:
+        draft?.rootPath !== undefined
+          ? normalizeOpenListPath(draft.rootPath, "/")
+          : saved.rootPath,
+      authMode:
+        draft?.authMode === "guest" || draft?.authMode === "token" || draft?.authMode === "password"
+          ? draft.authMode
+          : saved.authMode,
+      username: draft?.username !== undefined ? draft.username.trim() : saved.username,
+      timeoutMs:
+        typeof draft?.timeoutMs === "number" && Number.isFinite(draft.timeoutMs)
+          ? Math.max(2000, Math.min(30_000, Math.floor(draft.timeoutMs)))
+          : saved.timeoutMs,
+    };
+    const sameOrigin = this.isSameOpenListCredentialScope(effectiveCfg.baseUrl, saved.baseUrl);
+    const sameUsername = effectiveCfg.username === saved.username;
+    const effectiveCreds = {
+      token:
+        draft?.token !== undefined
+          ? typeof draft.token === "string" && draft.token.trim()
+            ? draft.token.trim()
+            : null
+          : sameOrigin
+            ? savedCreds.token
+            : null,
+      password:
+        draft?.password !== undefined
+          ? typeof draft.password === "string" && draft.password.length > 0
+            ? draft.password
+            : null
+          : sameOrigin && sameUsername
+            ? savedCreds.password
+            : null,
+    };
+    // 测试连接使用独立临时客户端，避免污染线上缓存
+    const tester = new OpenListClient();
+    return tester.testConnection({
+      config: effectiveCfg,
+      credentials: effectiveCreds,
+      fetchImpl: this.deps.fetchImpl,
+      signal,
+    });
+  }
+
+  private buildOpenListLinkIndex(): Map<string, { id: string; title: string }> {
+    const rows = this.deps.db
+      .query("SELECT * FROM hub_items WHERE kind = 'screen'")
+      .all() as HubItemRow[];
+    const map = new Map<string, { id: string; title: string }>();
+    for (const row of rows) {
+      const item = mapItemRow(row);
+      const ws = item.meta.watchSource;
+      if (ws?.kind === "openlist" && ws.openlistPath) {
+        try {
+          map.set(normalizeOpenListPath(ws.openlistPath), { id: item.id, title: item.title });
+        } catch {
+          // ignore malformed historical path
+        }
+      }
+    }
+    return map;
+  }
+
+  private async requireEnabledOpenListContext(signal?: AbortSignal) {
+    const cfg = this.getHubConfig().openlist;
+    if (!cfg.enabled) {
+      throw new HubError("OPENLIST_DISABLED", "尚未启用 OpenList 片库，请先在影院片库设置中开启并测试连接", 400);
+    }
+    const creds = await this.readOpenListCredentials();
+    return {
+      config: cfg,
+      credentials: creds,
+      fetchImpl: this.deps.fetchImpl,
+      signal,
+    };
+  }
+
+  async browseOpenList(
+    rawPath?: string | null,
+    opts?: { refresh?: boolean; signal?: AbortSignal },
+  ): Promise<{
+    path: string;
+    rootPath: string;
+    entries: OpenListBrowseEntry[];
+  }> {
+    const ctx = await this.requireEnabledOpenListContext(opts?.signal);
+    const rootPath = normalizeOpenListPath(ctx.config.rootPath, "/");
+    const targetPath = rawPath?.trim() ? ensurePathWithinRoot(rawPath, rootPath) : rootPath;
+    const listed = await this.openlistClient.listDir(ctx, targetPath, {
+      refresh: opts?.refresh === true,
+    });
+    const linkIndex = this.buildOpenListLinkIndex();
+
+    const entries: OpenListBrowseEntry[] = [];
+    for (const raw of listed.entries) {
+      const isDir = raw.is_dir === true;
+      const isVideo = !isDir && isVideoFileName(raw.name, raw.type);
+      if (!isDir && !isVideo) continue;
+      const fullPath = joinOpenListPath(listed.path, raw.name);
+      const linked = linkIndex.get(fullPath);
+      const parsed = parseMediaFromFullPath(fullPath, isDir, rootPath);
+      entries.push({
+        name: raw.name,
+        path: fullPath,
+        isDir,
+        isVideo,
+        size: typeof raw.size === "number" && Number.isFinite(raw.size) ? raw.size : 0,
+        modified: typeof raw.modified === "string" && raw.modified.trim() ? raw.modified.trim() : null,
+        hasSubtitle: isVideo ? findMatchingSubtitle(raw.name, listed.entries) !== null : false,
+        parsed,
+        linkedItemId: linked?.id ?? null,
+        linkedItemTitle: linked?.title ?? null,
+      });
+    }
+
+    entries.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      return a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true, sensitivity: "base" });
+    });
+
+    return {
+      path: listed.path,
+      rootPath,
+      entries,
+    };
+  }
+
+  private findExistingScreenForOpenListImport(opts: {
+    candidateTitles: string[];
+    resolvedTmdb: { tmdbId: number; mediaType: "movie" | "tv"; year?: number | null } | null;
+    yearHint?: number | null;
+  }): HubItemRecord | null {
+    // 1. 优先按 TMDB 唯一 external_ref 精确匹配（零误合并）
+    if (opts.resolvedTmdb) {
+      const ref = `tmdb:${opts.resolvedTmdb.mediaType}/${Math.floor(opts.resolvedTmdb.tmdbId)}`;
+      const byRef = this.findItemByExternalRef("screen", ref);
+      if (byRef) return byRef;
+    }
+
+    // 2. 兜底按标题/别名归一化匹配（仅在无 TMDB ID 冲突且年份不冲突时自动并入）
+    const effectiveYear =
+      typeof opts.yearHint === "number" && Number.isFinite(opts.yearHint)
+        ? Math.floor(opts.yearHint)
+        : typeof opts.resolvedTmdb?.year === "number" && Number.isFinite(opts.resolvedTmdb.year)
+          ? Math.floor(opts.resolvedTmdb.year)
+          : null;
+    for (const rawTitle of opts.candidateTitles) {
+      const clean = rawTitle.trim();
+      if (!clean || isPlaceholderCinemaTitle(clean)) continue;
+      const candidate = this.findItemByTitle("screen", clean);
+      if (!candidate) continue;
+
+      const extMatch =
+        candidate.externalRef && /^tmdb:(movie|tv)\/(\d+)$/.exec(candidate.externalRef.trim());
+      const boundTmdbId =
+        typeof candidate.meta.tmdbId === "number" && Number.isFinite(candidate.meta.tmdbId)
+          ? Math.floor(candidate.meta.tmdbId)
+          : extMatch
+            ? Number.parseInt(extMatch[2]!, 10)
+            : null;
+      const boundMediaType =
+        candidate.meta.mediaType === "movie" || candidate.meta.mediaType === "tv"
+          ? candidate.meta.mediaType
+          : extMatch
+            ? (extMatch[1] as "movie" | "tv")
+            : null;
+      if (opts.resolvedTmdb && boundTmdbId !== null) {
+        if (
+          boundTmdbId !== Math.floor(opts.resolvedTmdb.tmdbId) ||
+          (boundMediaType !== null && boundMediaType !== opts.resolvedTmdb.mediaType)
+        ) {
+          continue;
+        }
+      }
+      if (
+        effectiveYear !== null &&
+        typeof candidate.year === "number" &&
+        Number.isFinite(candidate.year) &&
+        Math.abs(candidate.year - effectiveYear) > 1
+      ) {
+        continue;
+      }
+      return candidate;
+    }
+    return null;
+  }
+
+  private async importSingleOpenListEntry(
+    opts: {
+      path: string;
+      isDir: boolean;
+      status?: HubParticipantStatus;
+      tmdbId?: number;
+      mediaType?: "movie" | "tv";
+      title?: string;
+      year?: number;
+      replaceWatchSource?: boolean;
+      skipEnrich?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<
+    | { outcome: "imported"; summary: HubItemSummary }
+    | { outcome: "merged"; summary: HubItemSummary; replacedWatchSource: boolean }
+    | {
+        outcome: "skipped";
+        summary: HubItemSummary;
+        reason: "same_path" | "watch_source_conflict";
+        existingWatchSource?: HubWatchSource | null;
+      }
+  > {
+    const cfg = this.getHubConfig().openlist;
+    const safePath = ensurePathWithinRoot(opts.path, cfg.rootPath);
+    while (true) {
+      const inFlight = this.inFlightOpenListImports.get(safePath);
+      if (!inFlight) break;
+      const first = await inFlight;
+      // 若后发请求明确要求覆盖片源而前一个任务因冲突跳过，放行继续执行覆盖逻辑
+      if (
+        opts.replaceWatchSource === true &&
+        first.outcome === "skipped" &&
+        first.reason === "watch_source_conflict"
+      ) {
+        continue;
+      }
+      return {
+        outcome: "skipped",
+        summary: first.summary,
+        reason: first.outcome === "skipped" ? first.reason : "same_path",
+        existingWatchSource:
+          first.outcome === "skipped" && first.existingWatchSource !== undefined
+            ? first.existingWatchSource
+            : (first.summary.item.meta.watchSource ?? null),
+      };
+    }
+    const job = this.runImportSingleOpenListEntry(safePath, opts, signal);
+    this.inFlightOpenListImports.set(safePath, job);
+    try {
+      return await job;
+    } finally {
+      if (this.inFlightOpenListImports.get(safePath) === job) {
+        this.inFlightOpenListImports.delete(safePath);
+      }
+    }
+  }
+
+  private async runImportSingleOpenListEntry(
+    safePath: string,
+    opts: {
+      path: string;
+      isDir: boolean;
+      status?: HubParticipantStatus;
+      tmdbId?: number;
+      mediaType?: "movie" | "tv";
+      title?: string;
+      year?: number;
+      replaceWatchSource?: boolean;
+      skipEnrich?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<
+    | { outcome: "imported"; summary: HubItemSummary }
+    | { outcome: "merged"; summary: HubItemSummary; replacedWatchSource: boolean }
+    | {
+        outcome: "skipped";
+        summary: HubItemSummary;
+        reason: "same_path" | "watch_source_conflict";
+        existingWatchSource?: HubWatchSource | null;
+      }
+  > {
+    const linkIndex = this.buildOpenListLinkIndex();
+    const existingLink = linkIndex.get(safePath);
+    if (existingLink) {
+      const summary = this.getItemSummary(existingLink.id);
+      if (summary) {
+        return {
+          outcome: "skipped",
+          summary,
+          reason: "same_path",
+          existingWatchSource: summary.item.meta.watchSource ?? null,
+        };
+      }
+    }
+
+    const cfg = this.getHubConfig().openlist;
+    const baseName = basenameOpenListPath(safePath);
+    const parsed = parseMediaFromFullPath(safePath, opts.isDir, cfg.rootPath);
+    const finalTitle = opts.title?.trim() || parsed.title || baseName;
+    const explicitMediaType = opts.mediaType ?? (opts.isDir ? "tv" : parsed.mediaType);
+    const directTmdbId = opts.tmdbId ?? parsed.tmdbId ?? undefined;
+    const yearHint = typeof opts.year === "number" ? opts.year : parsed.year;
+    const altTitles = [...(parsed.altTitle ? [parsed.altTitle] : [])];
+
+    // 导入前先预解析 TMDB 候选，命中已有片单条目时直接挂片源，避免“先建卡再刮削”产生重复条目
+    let resolvedTmdb: { tmdbId: number; mediaType: "movie" | "tv"; year?: number | null } | null =
+      directTmdbId
+        ? { tmdbId: Math.floor(directTmdbId), mediaType: explicitMediaType, year: yearHint ?? null }
+        : null;
+    if (!resolvedTmdb && !opts.skipEnrich) {
+      try {
+        const apiKey = await this.readTmdbApiKey();
+        if (apiKey && !signal?.aborted) {
+          const titleHint = extractTitleAndYearHint(finalTitle);
+          const searchQuery = titleHint.title || finalTitle;
+          const effectiveYear = titleHint.year ?? yearHint ?? null;
+          const candidates = await searchTmdbSmart(
+            searchQuery,
+            {
+              apiKey,
+              config: this.getHubConfig().tmdb,
+              fetchImpl: this.deps.fetchImpl,
+              signal,
+            },
+            {
+              mediaType: explicitMediaType,
+              ...(effectiveYear !== null ? { year: effectiveYear } : {}),
+              ...(altTitles.length > 0 ? { altTitles } : {}),
+            },
+          );
+          const best = pickBestTmdbCandidate(searchQuery, candidates, effectiveYear, altTitles);
+          if (best) {
+            resolvedTmdb = {
+              tmdbId: best.tmdbId,
+              mediaType: best.mediaType,
+              year: best.year,
+            };
+          }
+        }
+      } catch {
+        // TMDB 预检失败不阻断建档与片源挂载，仍继续走本地标题查重
+      }
+    }
+
+    const rawStemAlias = opts.isDir ? baseName : baseName.replace(/\.[^.]+$/, "");
+    const ws: HubWatchSource = {
+      kind: "openlist",
+      appName: "IINA",
+      bundleId: "com.colliderli.iina",
+      openlistPath: safePath,
+      openlistIsDir: opts.isDir,
+      updatedAt: this.deps.clock.now(),
+      userEdited: true,
+      appEdited: true,
+    };
+
+    const existingTarget = this.findExistingScreenForOpenListImport({
+      candidateTitles: [finalTitle, parsed.title, ...(parsed.altTitle ? [parsed.altTitle] : [])],
+      resolvedTmdb,
+      yearHint,
+    });
+    if (existingTarget) {
+      const existingWs = existingTarget.meta.watchSource;
+      let isSameOpenListPath = false;
+      if (existingWs?.kind === "openlist" && existingWs.openlistPath) {
+        try {
+          isSameOpenListPath = normalizeOpenListPath(existingWs.openlistPath) === safePath;
+        } catch {
+          isSameOpenListPath = false;
+        }
+      }
+      // 仅当旧卡已有不同 openlistPath 或原生视频 App 锚点时视为片源冲突；仅手填网页兜底链接时无损挂上 OpenList
+      const hasConflictWs =
+        Boolean(existingWs) &&
+        !isSameOpenListPath &&
+        (existingWs!.kind === "openlist" ||
+          existingWs!.kind === "app" ||
+          Boolean(existingWs!.bundleId?.trim()) ||
+          Boolean(existingWs!.appName?.trim()));
+      if (hasConflictWs && opts.replaceWatchSource !== true) {
+        const conflictSummary = this.getItemSummary(existingTarget.id);
+        if (conflictSummary) {
+          return {
+            outcome: "skipped",
+            summary: conflictSummary,
+            reason: "watch_source_conflict",
+            existingWatchSource: existingWs ?? null,
+          };
+        }
+      }
+
+      const mergedWs: HubWatchSource = {
+        ...ws,
+        ...(existingWs?.url ? { url: existingWs.url } : {}),
+        ...(isSameOpenListPath && existingWs?.openlistLastFile
+          ? { openlistLastFile: existingWs.openlistLastFile }
+          : {}),
+        urlEdited: existingWs?.urlEdited === true,
+      };
+      const mergedAliases = this.mergeSourceAliases(
+        existingTarget.meta.sourceAliases,
+        [rawStemAlias, parsed.title, ...(parsed.altTitle ? [parsed.altTitle] : [])],
+        existingTarget.title,
+      );
+      const nextMeta: HubScreenMeta = {
+        ...existingTarget.meta,
+        ...(existingTarget.meta.mediaType ? {} : { mediaType: resolvedTmdb?.mediaType ?? explicitMediaType }),
+        ...(mergedAliases.length > 0 ? { sourceAliases: mergedAliases } : {}),
+        watchSource: mergedWs,
+      };
+      const nowMs = this.deps.clock.now();
+      this.deps.db
+        .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(nextMeta), nowMs, existingTarget.id);
+      this.deps.onUpdated?.(existingTarget.id);
+
+      // 旧卡尚未刮削完成时补拉 TMDB 详情（尊重用户手改 lockedFields，不覆盖双人状态）
+      if (!opts.skipEnrich && existingTarget.enrichStatus !== "done" && resolvedTmdb) {
+        try {
+          await this.enrichItem(existingTarget.id, {
+            tmdbId: resolvedTmdb.tmdbId,
+            mediaType: resolvedTmdb.mediaType,
+            signal,
+          });
+        } catch {
+          // 补全失败不影响已挂载的片源
+        }
+      }
+      const refreshedExisting = this.getItemSummary(existingTarget.id);
+      if (refreshedExisting) {
+        return {
+          outcome: "merged",
+          summary: refreshedExisting,
+          replacedWatchSource: hasConflictWs && opts.replaceWatchSource === true,
+        };
+      }
+    }
+
+    // 不提前锁死自动推测的年份/标题，仅将解析年份与备选标题作为临时 hint 透传 TMDB 智能检索
+    const created = this.createItem({
+      kind: "screen",
+      title: finalTitle,
+      ...(typeof opts.year === "number" ? { year: opts.year } : {}),
+      createdBy: "user",
+      status: opts.status ?? "want",
+      mediaType: resolvedTmdb?.mediaType ?? explicitMediaType,
+      ...(directTmdbId ? { tmdbId: directTmdbId } : {}),
+      autoEnrich: false,
+    });
+
+    const existingItem = this.getItemById(created.item.id)!;
+    const mergedAliases = this.mergeSourceAliases(
+      existingItem.meta.sourceAliases,
+      [rawStemAlias, parsed.title, ...(parsed.altTitle ? [parsed.altTitle] : [])],
+      finalTitle,
+    );
+    const nextMeta: HubScreenMeta = {
+      ...existingItem.meta,
+      mediaType: resolvedTmdb?.mediaType ?? explicitMediaType,
+      ...(mergedAliases.length > 0 ? { sourceAliases: mergedAliases } : {}),
+      watchSource: ws,
+    };
+    const nowMs = this.deps.clock.now();
+    this.deps.db
+      .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(nextMeta), nowMs, created.item.id);
+    this.deps.onUpdated?.(created.item.id);
+
+    if (!opts.skipEnrich) {
+      try {
+        await this.enrichItem(created.item.id, {
+          ...(resolvedTmdb
+            ? { tmdbId: resolvedTmdb.tmdbId, mediaType: resolvedTmdb.mediaType }
+            : { searchMediaType: explicitMediaType, ...(yearHint ? { yearHint } : {}), ...(altTitles.length > 0 ? { altTitles } : {}) }),
+          signal,
+        });
+      } catch {
+        // TMDB 刮削失败不阻断已建档的片单与 IINA 播放源
+      }
+    }
+
+    const refreshed = this.getItemSummary(created.item.id) ?? created;
+    return { outcome: "imported", summary: refreshed };
+  }
+
+  async importFromOpenList(
+    input:
+      | {
+          mode?: "single";
+          path: string;
+          isDir?: boolean;
+          status?: HubParticipantStatus;
+          tmdbId?: number;
+          mediaType?: "movie" | "tv";
+          title?: string;
+          year?: number;
+          replaceWatchSource?: boolean;
+        }
+      | {
+          mode: "directory";
+          dirPath: string;
+          status?: HubParticipantStatus;
+          throttleMs?: number;
+          maxItems?: number;
+        },
+    signal?: AbortSignal,
+  ): Promise<{
+    imported: HubItemSummary[];
+    merged: Array<{ path: string; item: HubItemSummary; replacedWatchSource: boolean }>;
+    skipped: Array<{
+      path: string;
+      itemId: string;
+      title: string;
+      reason: "same_path" | "watch_source_conflict";
+      existingWatchSource?: HubWatchSource | null;
+    }>;
+    errors: Array<{ path: string; error: string }>;
+  }> {
+    const ctx = await this.requireEnabledOpenListContext(signal);
+
+    if (input.mode === "directory") {
+      const safeDir = ensurePathWithinRoot(input.dirPath, ctx.config.rootPath);
+      const listed = await this.openlistClient.listDir(ctx, safeDir, { refresh: false });
+      const candidates = listed.entries.filter(
+        (e) => e.is_dir === true || isVideoFileName(e.name, e.type),
+      );
+      const maxItems = Math.max(1, Math.min(50, Math.floor(input.maxItems ?? 30)));
+      const throttleMs = Math.max(0, Math.min(2000, Math.floor(input.throttleMs ?? 350)));
+      const imported: HubItemSummary[] = [];
+      const merged: Array<{ path: string; item: HubItemSummary; replacedWatchSource: boolean }> = [];
+      const skipped: Array<{
+        path: string;
+        itemId: string;
+        title: string;
+        reason: "same_path" | "watch_source_conflict";
+        existingWatchSource?: HubWatchSource | null;
+      }> = [];
+      const errors: Array<{ path: string; error: string }> = [];
+
+      for (const [idx, entry] of candidates.slice(0, maxItems).entries()) {
+        if (signal?.aborted) break;
+        const fullPath = joinOpenListPath(listed.path, entry.name);
+        try {
+          const res = await this.importSingleOpenListEntry(
+            {
+              path: fullPath,
+              isDir: entry.is_dir === true,
+              status: input.status,
+            },
+            signal,
+          );
+          if (res.outcome === "skipped") {
+            skipped.push({
+              path: fullPath,
+              itemId: res.summary.item.id,
+              title: res.summary.item.title,
+              reason: res.reason,
+              ...(res.existingWatchSource ? { existingWatchSource: res.existingWatchSource } : {}),
+            });
+          } else if (res.outcome === "merged") {
+            merged.push({
+              path: fullPath,
+              item: res.summary,
+              replacedWatchSource: res.replacedWatchSource,
+            });
+          } else {
+            imported.push(res.summary);
+          }
+        } catch (err) {
+          errors.push({
+            path: fullPath,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        // 温和节流，避免短时间密集访问触发 TMDB / 网盘风控
+        if (throttleMs > 0 && idx + 1 < Math.min(candidates.length, maxItems) && !signal?.aborted) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, throttleMs);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+        }
+      }
+      return { imported, merged, skipped, errors };
+    }
+
+    const safePath = ensurePathWithinRoot(input.path, ctx.config.rootPath);
+    let isDir = input.isDir;
+    if (isDir === undefined) {
+      const info = await this.openlistClient.getFile(ctx, safePath);
+      isDir = info.is_dir === true;
+    }
+    const res = await this.importSingleOpenListEntry(
+      {
+        path: safePath,
+        isDir,
+        status: input.status,
+        tmdbId: input.tmdbId,
+        mediaType: input.mediaType,
+        title: input.title,
+        year: input.year,
+        replaceWatchSource: input.replaceWatchSource,
+      },
+      signal,
+    );
+    if (res.outcome === "skipped") {
+      return {
+        imported: [],
+        merged: [],
+        skipped: [
+          {
+            path: safePath,
+            itemId: res.summary.item.id,
+            title: res.summary.item.title,
+            reason: res.reason,
+            ...(res.existingWatchSource ? { existingWatchSource: res.existingWatchSource } : {}),
+          },
+        ],
+        errors: [],
+      };
+    }
+    if (res.outcome === "merged") {
+      return {
+        imported: [],
+        merged: [
+          {
+            path: safePath,
+            item: res.summary,
+            replacedWatchSource: res.replacedWatchSource,
+          },
+        ],
+        skipped: [],
+        errors: [],
+      };
+    }
+    return { imported: [res.summary], merged: [], skipped: [], errors: [] };
+  }
+
+  async resolveOpenListPlayback(
+    input: {
+      itemId?: string;
+      path?: string;
+      isDir?: boolean;
+      episodePath?: string;
+      season?: number;
+      episode?: number;
+      recordLastFile?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<OpenListResolvedPlayback & { itemId?: string; title?: string }> {
+    const ctx = await this.requireEnabledOpenListContext(signal);
+    let sourcePath = input.path?.trim() || "";
+    let isDir = input.isDir;
+    const explicitEpisode = input.episode !== undefined;
+    let preferredSeason = input.season ?? null;
+    let preferredEpisode = input.episode ?? null;
+    let lastPlayedFile: string | null = null;
+    let boundItem: HubItemRecord | null = null;
+
+    if (input.itemId?.trim()) {
+      boundItem = this.getItemById(input.itemId.trim());
+      if (!boundItem) {
+        throw new HubError("ITEM_NOT_FOUND", "架子上找不到这部作品", 404);
+      }
+      const ws = boundItem.meta.watchSource;
+      if (!ws || ws.kind !== "openlist" || !ws.openlistPath) {
+        throw new HubError("OPENLIST_NOT_BOUND", "该作品尚未绑定 OpenList 片源", 400);
+      }
+      sourcePath = ws.openlistPath;
+      isDir = ws.openlistIsDir === true;
+      lastPlayedFile = ws.openlistLastFile ?? null;
+      if (!input.episodePath && preferredEpisode === null) {
+        const userPart = this.getParticipant(boundItem.id, "user");
+        if (userPart && userPart.progressValue > 0) {
+          const decodedSeason = Math.floor(userPart.progressValue / 1_000_000);
+          const decodedEp = Math.floor((userPart.progressValue % 1_000_000) / 10_000);
+          if (decodedEp > 0) {
+            preferredSeason = decodedSeason > 0 ? decodedSeason : null;
+            preferredEpisode = decodedEp;
+          }
+        }
+      }
+    }
+
+    if (!sourcePath) {
+      throw new HubError("OPENLIST_PATH_REQUIRED", "请提供 itemId 或 OpenList 文件路径", 400);
+    }
+
+    const resolved = await this.openlistClient.resolvePlayback(ctx, {
+      sourcePath,
+      isDir,
+      episodePath: input.episodePath,
+      preferredSeason,
+      preferredEpisode,
+      lastPlayedFile,
+      // 未显式指定集数时优先续播用户上次用 IINA 实际打开的集，避免「仅播放第 5 集」下次又退回第 2 集
+      preferLastPlayed: !explicitEpisode,
+    });
+
+    const shouldRecord = input.recordLastFile !== false;
+    if (shouldRecord && boundItem && resolved.isDirSource) {
+      // 重读最新行并局部更新 watchSource.openlistLastFile，避免并发覆盖且不打乱架子 updated_at 排序
+      const latest = this.getItemById(boundItem.id);
+      const latestWs = latest?.meta.watchSource;
+      if (
+        latest &&
+        latestWs?.kind === "openlist" &&
+        latestWs.openlistPath === sourcePath &&
+        latestWs.openlistLastFile !== resolved.filePath
+      ) {
+        const nowMs = this.deps.clock.now();
+        const nextMeta: HubScreenMeta = {
+          ...latest.meta,
+          watchSource: {
+            ...latestWs,
+            openlistLastFile: resolved.filePath,
+            updatedAt: nowMs,
+          },
+        };
+        this.deps.db
+          .query("UPDATE hub_items SET meta_json = ? WHERE id = ?")
+          .run(JSON.stringify(nextMeta), latest.id);
+      }
+    }
+
+    return {
+      ...resolved,
+      ...(boundItem ? { itemId: boundItem.id, title: boundItem.title } : {}),
+    };
   }
 
   async searchTmdb(query: string, signal?: AbortSignal): Promise<TmdbSearchCandidate[]> {
@@ -799,6 +1744,41 @@ export class HubService {
           return item;
         }
       }
+
+      // 反查已绑定 OpenList 片源的文件名（仅针对单片/剧集目录本身；跳过剧集目录内可能为 01.mkv / S01E01.mkv 的 lastFile 及弱标题，防误撞其他剧集）
+      const openListRows = this.deps.db
+        .query(
+          `SELECT * FROM hub_items
+           WHERE kind = 'screen'
+             AND json_extract(meta_json, '$.watchSource.kind') = 'openlist'
+             AND length(trim(coalesce(json_extract(meta_json, '$.watchSource.openlistPath'), ''))) > 0
+           ORDER BY updated_at DESC`,
+        )
+        .all() as HubItemRow[];
+      for (const row of openListRows) {
+        const item = mapItemRow(row);
+        const ws = item.meta.watchSource;
+        const candidatePaths = [
+          ws?.openlistPath,
+          ...(ws?.openlistIsDir === true ? [] : [ws?.openlistLastFile]),
+        ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+        const matched = candidatePaths.some((p) => {
+          let base = "";
+          try {
+            base = basenameOpenListPath(p);
+          } catch {
+            base = p.split("/").pop() ?? "";
+          }
+          if (!base) return false;
+          const cleanBase = extractTitleAndYearHint(base).title;
+          if (!cleanBase || isPlaceholderCinemaTitle(cleanBase) || isWeakParsedTitle(cleanBase)) {
+            return false;
+          }
+          const baseKey = normalizeMatchKey(cleanBase);
+          return Boolean(baseKey && (baseKey === key || (cleanedKey && baseKey === cleanedKey)));
+        });
+        if (matched) return item;
+      }
     }
     return null;
   }
@@ -817,12 +1797,22 @@ export class HubService {
     status?: HubParticipantStatus;
     actor?: HubActor;
     query?: string;
+    playableOnly?: boolean;
     limit?: number;
   } = {}): HubItemSummary[] {
-    const kind = opts.kind ?? "screen";
+    const kind = opts.playableOnly ? "screen" : (opts.kind ?? "screen");
     const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 100)));
-    const rows =
-      kind === "all"
+    const rows = opts.playableOnly
+      ? (this.deps.db
+          .query(
+            `SELECT * FROM hub_items
+             WHERE kind = 'screen'
+               AND json_extract(meta_json, '$.watchSource.kind') = 'openlist'
+               AND length(trim(coalesce(json_extract(meta_json, '$.watchSource.openlistPath'), ''))) > 0
+             ORDER BY updated_at DESC`,
+          )
+          .all() as HubItemRow[])
+      : kind === "all"
         ? (this.deps.db
             .query("SELECT * FROM hub_items WHERE kind IN ('screen', 'music', 'book') ORDER BY updated_at DESC LIMIT ?")
             .all(limit) as HubItemRow[])
@@ -835,7 +1825,12 @@ export class HubService {
     const out: HubItemSummary[] = [];
 
     for (const row of rows) {
+      if (out.length >= limit) break;
       const item = mapItemRow(row);
+      if (opts.playableOnly) {
+        const ws = item.meta.watchSource;
+        if (item.kind !== "screen" || ws?.kind !== "openlist" || !ws.openlistPath) continue;
+      }
       if (
         item.kind === "book" &&
         item.coverMediaHash &&
@@ -1299,10 +2294,13 @@ export class HubService {
       meta?: Partial<HubScreenMeta>;
       watchSource?:
         | {
-            kind?: "app" | "url";
+            kind?: "app" | "url" | "openlist";
             appName?: string | null;
             bundleId?: string | null;
             url?: string | null;
+            openlistPath?: string | null;
+            openlistIsDir?: boolean;
+            openlistLastFile?: string | null;
           }
         | null;
     },
@@ -1373,22 +2371,70 @@ export class HubService {
         const patchHasUrl = patch.watchSource.url !== undefined;
         const patchHasApp =
           patch.watchSource.appName !== undefined || patch.watchSource.bundleId !== undefined;
+        const patchHasOpenListPath = patch.watchSource.openlistPath !== undefined;
+        const patchHasOpenList =
+          patchHasOpenListPath ||
+          patch.watchSource.openlistIsDir !== undefined ||
+          patch.watchSource.openlistLastFile !== undefined;
+        const switchingAwayFromOpenList =
+          (patch.watchSource.kind === "app" || patch.watchSource.kind === "url") &&
+          !patchHasOpenListPath;
         const nextUrl = patchHasUrl
           ? normalizeWatchSourceUrl(patch.watchSource.url)
           : (prevWs?.url ?? null);
+        const nextOpenListPath = patchHasOpenListPath
+          ? typeof patch.watchSource.openlistPath === "string" &&
+            patch.watchSource.openlistPath.trim()
+            ? normalizeOpenListPath(patch.watchSource.openlistPath)
+            : null
+          : switchingAwayFromOpenList
+            ? null
+            : (prevWs?.openlistPath ?? null);
+        const openListPathChanged =
+          nextOpenListPath !== (prevWs?.openlistPath ?? null);
+        const nextOpenListIsDir =
+          nextOpenListPath === null
+            ? false
+            : patch.watchSource.openlistIsDir !== undefined
+              ? Boolean(patch.watchSource.openlistIsDir)
+              : openListPathChanged
+                ? false
+                : prevWs?.openlistIsDir === true;
+        const nextOpenListLastFile =
+          nextOpenListPath === null || !nextOpenListIsDir
+            ? null
+            : patch.watchSource.openlistLastFile !== undefined
+              ? typeof patch.watchSource.openlistLastFile === "string" &&
+                patch.watchSource.openlistLastFile.trim()
+                ? normalizeOpenListPath(patch.watchSource.openlistLastFile)
+                : null
+              : openListPathChanged
+                ? null
+                : (prevWs?.openlistLastFile ?? null);
+        const switchingToOpenList =
+          Boolean(nextOpenListPath) && prevWs?.kind !== "openlist";
         const nextAppName =
           patch.watchSource.appName !== undefined
             ? sanitizeWatchSourceField(patch.watchSource.appName, 80)
-            : (prevWs?.appName ?? null);
+            : switchingToOpenList
+              ? "IINA"
+              : nextOpenListPath && !prevWs?.appName
+                ? "IINA"
+                : (prevWs?.appName ?? null);
         const nextBundleId =
           patch.watchSource.bundleId !== undefined
             ? sanitizeWatchSourceField(patch.watchSource.bundleId, 160)
-            : (prevWs?.bundleId ?? null);
-        if (!nextBundleId && !nextUrl) {
+            : switchingToOpenList
+              ? "com.colliderli.iina"
+              : nextOpenListPath && !prevWs?.bundleId
+                ? "com.colliderli.iina"
+                : (prevWs?.bundleId ?? null);
+        if (!nextBundleId && !nextUrl && !nextOpenListPath) {
           delete meta.watchSource;
         } else {
-          const nextKind: "app" | "url" =
-            patch.watchSource.kind === "app" || patch.watchSource.kind === "url"
+          const nextKind: "app" | "url" | "openlist" = nextOpenListPath
+            ? "openlist"
+            : patch.watchSource.kind === "app" || patch.watchSource.kind === "url"
               ? patch.watchSource.kind
               : nextBundleId
                 ? "app"
@@ -1396,14 +2442,23 @@ export class HubService {
           const nextUrlEdited = patchHasUrl ? nextUrl !== null : prevWs?.urlEdited === true;
           const nextAppEdited = patchHasApp
             ? Boolean(nextAppName || nextBundleId)
-            : prevWs?.appEdited === true;
+            : nextOpenListPath
+              ? prevWs?.appEdited === true || switchingToOpenList
+              : prevWs?.appEdited === true && Boolean(nextAppName || nextBundleId);
           const ws: HubWatchSource = {
             kind: nextKind,
             appName: nextAppName,
             bundleId: nextBundleId,
             url: nextUrl,
+            ...(nextOpenListPath
+              ? {
+                  openlistPath: nextOpenListPath,
+                  openlistIsDir: nextOpenListIsDir,
+                  ...(nextOpenListLastFile ? { openlistLastFile: nextOpenListLastFile } : {}),
+                }
+              : {}),
             updatedAt: this.deps.clock.now(),
-            userEdited: Boolean(nextUrlEdited || nextAppEdited),
+            userEdited: Boolean(nextUrlEdited || nextAppEdited || patchHasOpenList || nextOpenListPath),
             urlEdited: nextUrlEdited,
             appEdited: nextAppEdited,
           };
@@ -1471,6 +2526,338 @@ export class HubService {
     return true;
   }
 
+  /**
+   * 将重复条目（sourceItemId）合并进主条目（targetItemId）：
+   * - 仅支持同品类 `screen` 或 `music`（电子书涉及磁盘目录搬迁暂不开放）；
+   * - 全流程在单 SQLite 事务中完成：保留主卡 `id` 与非空字段，状态不倒退、进度取更靠后者、
+   *   迁移 `hub_notes`、`hub_plot_entries`、`hub_activity_links` 与私藏匣引用，合并别名与缺失片源后删除副卡。
+   */
+  mergeItems(
+    targetItemId: string,
+    opts: {
+      sourceItemId: string;
+      preferSourceWatchSource?: boolean;
+    },
+  ): {
+    detail: HubItemDetail;
+    mergedFromId: string;
+    moved: {
+      participants: number;
+      notes: number;
+      plots: number;
+      activityLinks: number;
+    };
+  } {
+    const sourceItemId = opts.sourceItemId.trim();
+    if (!sourceItemId) {
+      throw new HubError("MISSING_SOURCE_ITEM_ID", "请选择要合并的重复条目", 400);
+    }
+    if (targetItemId === sourceItemId) {
+      throw new HubError("SAME_ITEM_MERGE", "不能将作品合并到它自己", 400);
+    }
+
+    const target = this.getItemById(targetItemId);
+    if (!target) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到主条目", 404);
+    }
+    const source = this.getItemById(sourceItemId);
+    if (!source) {
+      throw new HubError("SOURCE_ITEM_NOT_FOUND", "架子上找不到待合并的副条目", 404);
+    }
+    if (target.kind !== source.kind) {
+      throw new HubError("KIND_MISMATCH", "只能合并相同品类的条目", 400);
+    }
+    if (target.kind !== "screen" && target.kind !== "music") {
+      throw new HubError("MERGE_UNSUPPORTED_KIND", "当前仅支持合并影视或音乐条目", 400);
+    }
+
+    this.cancelInFlightEnrich(sourceItemId, "ITEM_MERGED");
+    const sourcePlotRows = this.deps.db
+      .query("SELECT id FROM hub_plot_entries WHERE item_id = ?")
+      .all(sourceItemId) as Array<{ id: string }>;
+    for (const p of sourcePlotRows) {
+      const ac = this.resynthControllers.get(p.id);
+      if (ac) {
+        ac.abort(new Error("ITEM_MERGED"));
+        this.resynthControllers.delete(p.id);
+      }
+    }
+
+    const statusRank: Record<HubParticipantStatus, number> = {
+      want: 0,
+      paused: 1,
+      dropped: 2,
+      doing: 3,
+      done: 4,
+    };
+    const nowMs = this.deps.clock.now();
+    const targetLocked = new Set(target.lockedFields);
+    const sourceLocked = new Set(source.lockedFields);
+
+    const adoptField = <T>(
+      fieldName: string,
+      tVal: T | null,
+      sVal: T | null,
+      isEmpty: (v: T | null) => boolean,
+    ): T | null => {
+      if (!isEmpty(tVal)) return tVal;
+      if (!isEmpty(sVal)) {
+        if (sourceLocked.has(fieldName)) targetLocked.add(fieldName);
+        return sVal;
+      }
+      return tVal;
+    };
+    const isBlankStr = (v: string | null) => !v || !v.trim();
+    const nextSubtitle = adoptField("subtitle", target.subtitle, source.subtitle, isBlankStr);
+    const nextCreator = adoptField("creator", target.creator, source.creator, isBlankStr);
+    const nextYear = adoptField("year", target.year, source.year, (v) => v === null);
+    const nextOverview = adoptField("overview", target.overview, source.overview, isBlankStr);
+    const nextCover = adoptField(
+      "cover_media_hash",
+      target.coverMediaHash,
+      source.coverMediaHash,
+      isBlankStr,
+    );
+    const extractTmdbIdFromRef = (ref: string | null | undefined): number | null => {
+      if (!ref) return null;
+      const m = /^tmdb:(?:movie|tv)\/(\d+)$/.exec(ref.trim());
+      return m?.[1] ? Number.parseInt(m[1], 10) : null;
+    };
+    const targetBoundTmdbId =
+      target.kind === "screen" &&
+      typeof (target.meta as HubScreenMeta).tmdbId === "number" &&
+      Number.isFinite((target.meta as HubScreenMeta).tmdbId)
+        ? Math.floor((target.meta as HubScreenMeta).tmdbId!)
+        : extractTmdbIdFromRef(target.externalRef);
+    const sourceRefTmdbId = extractTmdbIdFromRef(source.externalRef);
+    const canAdoptExternalRef =
+      target.kind !== "screen" ||
+      targetBoundTmdbId === null ||
+      sourceRefTmdbId === null ||
+      targetBoundTmdbId === sourceRefTmdbId;
+    const nextExternalRef = canAdoptExternalRef
+      ? adoptField("external_ref", target.externalRef, source.externalRef, isBlankStr)
+      : target.externalRef;
+    const nextThreadPath = target.memoryThreadPath || source.memoryThreadPath || null;
+
+    const mergedTags: string[] = [];
+    const tagSeen = new Set<string>();
+    for (const tag of [...target.tags, ...source.tags]) {
+      const t = tag.trim();
+      if (t && !tagSeen.has(t.toLowerCase())) {
+        tagSeen.add(t.toLowerCase());
+        mergedTags.push(t);
+      }
+    }
+
+    const nextMeta: HubItemMeta = { ...target.meta };
+    if (target.kind === "screen") {
+      const tMeta = target.meta as HubScreenMeta;
+      const sMeta = source.meta as HubScreenMeta;
+      const mergedAliases = this.mergeSourceAliases(
+        tMeta.sourceAliases,
+        [...(sMeta.sourceAliases ?? []), source.title],
+        target.title,
+      );
+      if (mergedAliases.length > 0) nextMeta.sourceAliases = mergedAliases;
+
+      if (tMeta.tmdbId === undefined && sMeta.tmdbId !== undefined) {
+        nextMeta.tmdbId = sMeta.tmdbId;
+        if (sMeta.mediaType) nextMeta.mediaType = sMeta.mediaType;
+        if (sMeta.cast && sMeta.cast.length > 0) nextMeta.cast = sMeta.cast;
+        if (sMeta.seasons !== undefined) nextMeta.seasons = sMeta.seasons;
+        if (sMeta.episodes !== undefined) nextMeta.episodes = sMeta.episodes;
+        if (sMeta.runtimeMin !== undefined) nextMeta.runtimeMin = sMeta.runtimeMin;
+      } else if (!tMeta.mediaType && sMeta.mediaType) {
+        nextMeta.mediaType = sMeta.mediaType;
+      }
+
+      const charSeen = new Set<string>();
+      const mergedChars: string[] = [];
+      for (const ch of [...(tMeta.verifiedCharacters ?? []), ...(sMeta.verifiedCharacters ?? [])]) {
+        const key = normalizeMatchKey(ch);
+        if (key && !charSeen.has(key)) {
+          charSeen.add(key);
+          mergedChars.push(ch);
+        }
+      }
+      if (mergedChars.length > 0) nextMeta.verifiedCharacters = mergedChars;
+
+      if (sMeta.watchSource && (!tMeta.watchSource || opts.preferSourceWatchSource === true)) {
+        nextMeta.watchSource = sMeta.watchSource;
+      }
+    } else if (target.kind === "music") {
+      const tTracks = Array.isArray((target.meta as { tracks?: unknown[] }).tracks)
+        ? (target.meta as { tracks: unknown[] }).tracks
+        : [];
+      const sTracks = Array.isArray((source.meta as { tracks?: unknown[] }).tracks)
+        ? (source.meta as { tracks: unknown[] }).tracks
+        : [];
+      if (tTracks.length === 0 && sTracks.length > 0) {
+        (nextMeta as { tracks?: unknown[] }).tracks = sTracks;
+      }
+    }
+
+    const adoptedDoneEnrich =
+      target.enrichStatus !== "done" &&
+      source.enrichStatus === "done" &&
+      Boolean(source.externalRef?.trim()) &&
+      nextExternalRef === source.externalRef;
+    const nextEnrichStatus = adoptedDoneEnrich ? "done" : target.enrichStatus;
+    const nextEnrichedAt = adoptedDoneEnrich ? (source.enrichedAt ?? nowMs) : target.enrichedAt;
+
+    const moved = { participants: 0, notes: 0, plots: 0, activityLinks: 0 };
+
+    const tx = this.deps.db.transaction(() => {
+      this.deps.db
+        .query(
+          `UPDATE hub_items
+           SET subtitle = ?, creator = ?, year = ?, overview = ?, cover_media_hash = ?,
+               tags_json = ?, external_ref = ?, memory_thread_path = ?, meta_json = ?,
+               locked_fields_json = ?, enrich_status = ?, enriched_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextSubtitle,
+          nextCreator,
+          nextYear,
+          nextOverview,
+          nextCover,
+          JSON.stringify(mergedTags),
+          nextExternalRef,
+          nextThreadPath,
+          JSON.stringify(nextMeta),
+          JSON.stringify(Array.from(targetLocked)),
+          nextEnrichStatus,
+          nextEnrichedAt,
+          nowMs,
+          targetItemId,
+        );
+
+      const sourceParticipants = this.deps.db
+        .query("SELECT * FROM hub_participants WHERE item_id = ?")
+        .all(sourceItemId) as HubParticipantRow[];
+      for (const sp of sourceParticipants) {
+        const tp = this.deps.db
+          .query("SELECT * FROM hub_participants WHERE item_id = ? AND actor = ?")
+          .get(targetItemId, sp.actor) as HubParticipantRow | null;
+        if (!tp) {
+          this.deps.db
+            .query("UPDATE hub_participants SET item_id = ? WHERE item_id = ? AND actor = ?")
+            .run(targetItemId, sourceItemId, sp.actor);
+          moved.participants += 1;
+        } else {
+          const tRank = isValidParticipantStatus(tp.status) ? statusRank[tp.status] : 0;
+          const sRank = isValidParticipantStatus(sp.status) ? statusRank[sp.status] : 0;
+          const nextStatus =
+            sRank > tRank
+              ? sp.status
+              : sRank < tRank
+                ? tp.status
+                : sp.updated_at > tp.updated_at
+                  ? sp.status
+                  : tp.status;
+          const sameUnit = (tp.progress_unit ?? "") === (sp.progress_unit ?? "");
+          let useSourceProgress = false;
+          if (sameUnit) {
+            if (sRank > tRank && sp.progress_value > 0) {
+              useSourceProgress = true;
+            } else if (tRank > sRank && tp.status === "done") {
+              useSourceProgress = false;
+            } else if (
+              sRank === tRank &&
+              tp.status === "done" &&
+              tp.progress_value === 0 &&
+              sp.progress_value > 0
+            ) {
+              useSourceProgress = true;
+            } else {
+              useSourceProgress = sp.progress_value > tp.progress_value;
+            }
+          } else if (tp.progress_value === 0 && sp.progress_value > 0) {
+            useSourceProgress = sRank >= tRank || tp.status !== "done";
+          }
+          const nextMode = tp.mode === "together" || sp.mode === "together" ? "together" : tp.mode;
+          const nextStarted =
+            tp.started_at !== null && sp.started_at !== null
+              ? Math.min(tp.started_at, sp.started_at)
+              : (tp.started_at ?? sp.started_at);
+          const nextFinished =
+            tp.finished_at !== null && sp.finished_at !== null
+              ? Math.max(tp.finished_at, sp.finished_at)
+              : (tp.finished_at ?? sp.finished_at);
+          this.deps.db
+            .query(
+              `UPDATE hub_participants
+               SET status = ?, mode = ?, progress_unit = ?, progress_value = ?,
+                   progress_max = ?, progress_label = ?, stance = ?, impression = ?,
+                   recommended_by = ?, recommendation_note = ?,
+                   started_at = ?, finished_at = ?, updated_at = ?
+               WHERE item_id = ? AND actor = ?`,
+            )
+            .run(
+              nextStatus,
+              nextMode,
+              useSourceProgress ? sp.progress_unit : tp.progress_unit,
+              useSourceProgress ? sp.progress_value : tp.progress_value,
+              useSourceProgress ? sp.progress_max : tp.progress_max,
+              useSourceProgress ? sp.progress_label : tp.progress_label,
+              tp.stance?.trim() ? tp.stance : sp.stance,
+              tp.impression?.trim() ? tp.impression : sp.impression,
+              tp.recommended_by?.trim() ? tp.recommended_by : sp.recommended_by,
+              tp.recommendation_note?.trim() ? tp.recommendation_note : sp.recommendation_note,
+              nextStarted,
+              nextFinished,
+              Math.max(tp.updated_at, sp.updated_at),
+              targetItemId,
+              sp.actor,
+            );
+          this.deps.db
+            .query("DELETE FROM hub_participants WHERE item_id = ? AND actor = ?")
+            .run(sourceItemId, sp.actor);
+          moved.participants += 1;
+        }
+      }
+
+      moved.notes = this.deps.db
+        .query("UPDATE hub_notes SET item_id = ? WHERE item_id = ?")
+        .run(targetItemId, sourceItemId).changes;
+      moved.plots = this.deps.db
+        .query("UPDATE hub_plot_entries SET item_id = ? WHERE item_id = ?")
+        .run(targetItemId, sourceItemId).changes;
+      moved.activityLinks = this.deps.db
+        .query("UPDATE hub_activity_links SET item_id = ? WHERE item_id = ?")
+        .run(targetItemId, sourceItemId).changes;
+
+      const hasCollections = this.deps.db
+        .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_collections'")
+        .get();
+      if (hasCollections) {
+        this.deps.db
+          .query("UPDATE user_collections SET source_hub_item_id = ? WHERE source_hub_item_id = ?")
+          .run(targetItemId, sourceItemId);
+      }
+
+      this.deps.db.query("DELETE FROM hub_items WHERE id = ?").run(sourceItemId);
+    });
+    tx();
+
+    // 静默清理已删除副条目的未看标记，避免触发针对已删除 ID 的 onUpdated SSE
+    const unseenMap = this.readUnseenMap();
+    if (sourceItemId in unseenMap) {
+      delete unseenMap[sourceItemId];
+      this.writeUnseenMap(unseenMap);
+    }
+
+    this.deps.onDeleted?.(sourceItemId);
+    this.deps.onUpdated?.(targetItemId);
+    return {
+      detail: this.getItemDetail(targetItemId, "user"),
+      mergedFromId: sourceItemId,
+      moved,
+    };
+  }
+
   // ── TMDB 异步/同步客观资料补全 ───────────────────────────────────────────
 
   private cancelInFlightEnrich(itemId: string, reason: string): number {
@@ -1499,7 +2886,14 @@ export class HubService {
 
   async enrichItem(
     itemId: string,
-    opts: { tmdbId?: number; mediaType?: "tv" | "movie"; signal?: AbortSignal } = {},
+    opts: {
+      tmdbId?: number;
+      mediaType?: "tv" | "movie";
+      searchMediaType?: "tv" | "movie";
+      yearHint?: number | null;
+      altTitles?: string[];
+      signal?: AbortSignal;
+    } = {},
   ): Promise<HubItemRecord | null> {
     if (
       opts.tmdbId !== undefined &&
@@ -1554,9 +2948,20 @@ export class HubService {
       if (!mediaType || !tmdbId) {
         const titleHint = extractTitleAndYearHint(existing.title);
         const searchQuery = titleHint.title || existing.title;
-        const candidates = await searchTmdbMulti(searchQuery, reqCtx);
+        const effectiveYear = titleHint.year ?? opts.yearHint ?? existing.year;
+        const preferredType =
+          opts.searchMediaType ??
+          (existing.meta.mediaType === "movie" || existing.meta.mediaType === "tv"
+            ? existing.meta.mediaType
+            : undefined);
+        const altTitles = opts.altTitles ?? [];
+        const candidates = await searchTmdbSmart(searchQuery, reqCtx, {
+          ...(preferredType ? { mediaType: preferredType } : {}),
+          ...(effectiveYear !== null && effectiveYear !== undefined ? { year: effectiveYear } : {}),
+          ...(altTitles.length > 0 ? { altTitles } : {}),
+        });
         if (!isStillCurrent()) return this.getItemById(itemId);
-        const best = pickBestTmdbCandidate(searchQuery, candidates, titleHint.year ?? existing.year);
+        const best = pickBestTmdbCandidate(searchQuery, candidates, effectiveYear, altTitles);
         if (!best) {
           if (this.getItemById(itemId)) this.setEnrichStatus(itemId, "not_found");
           return this.getItemById(itemId);
@@ -2994,12 +4399,20 @@ export class HubService {
     const dramaName = typeof meta.dramaName === "string" ? meta.dramaName.trim() : "";
     const rawTitle = dramaName || (session.title ?? "").trim();
     if (isPlaceholderCinemaTitle(rawTitle)) return null;
+    const cleanedCandidate = cleanEpisodeTitle(rawTitle);
+    const safeTitle =
+      cleanedCandidate && !isPlaceholderCinemaTitle(cleanedCandidate)
+        ? cleanedCandidate
+        : rawTitle;
 
     let item = this.findItemByTitle("screen", rawTitle);
+    if (!item && safeTitle !== rawTitle) {
+      item = this.findItemByTitle("screen", safeTitle);
+    }
     if (!item) {
       const created = this.createItem({
         kind: "screen",
-        title: rawTitle,
+        title: safeTitle,
         createdBy: "user",
         autoEnrich: true,
       });
@@ -3068,7 +4481,7 @@ export class HubService {
     }
 
     const rawParsed = parseScreenProgress({
-      title: rawTitle,
+      title: safeTitle,
       season: typeof meta.season === "number" ? meta.season : undefined,
       episode: typeof meta.episode === "number" ? meta.episode : undefined,
       episodeTitle: typeof meta.episodeTitle === "string" ? meta.episodeTitle : undefined,
@@ -3095,7 +4508,7 @@ export class HubService {
       rawParsed.sec > Math.max(knownDurationSec * 1.25, knownDurationSec + 600);
     const parsed = secExceedsMovieRuntime
       ? parseScreenProgress({
-          title: rawTitle,
+          title: safeTitle,
           season: rawParsed.season,
           episode: rawParsed.episode,
           episodeTitle: typeof meta.episodeTitle === "string" ? meta.episodeTitle : undefined,
@@ -3117,7 +4530,8 @@ export class HubService {
       meta.hasWindow !== false &&
       windowOwner &&
       windowBundleId &&
-      isNativeVideoApp({ window_id: 0, owner: windowOwner, bundle_id: windowBundleId })
+      isNativeVideoApp({ window_id: 0, owner: windowOwner, bundle_id: windowBundleId }) &&
+      !(item.meta.watchSource?.kind === "openlist" && item.meta.watchSource.openlistPath)
     ) {
       const prevWs = item.meta.watchSource;
       const keepUrl = prevWs?.url ?? null;

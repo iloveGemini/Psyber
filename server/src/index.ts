@@ -25,6 +25,7 @@ import {
   loadOrCreateConfig,
   mergeCinemaConfig,
   mergeCircadianConfig,
+  mergeHubConfig,
   mergeMemoryMcpConfig,
   mergePerceptionConfig,
   mergePulseConfig,
@@ -663,6 +664,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     clock,
     media,
     getConfig: () => config,
+    saveOpenListConfig: async (nextOpenList) => {
+      const nextHub = mergeHubConfig(config.hub, { openlist: nextOpenList });
+      await saveConfig(dataDir, { ...config, hub: nextHub });
+      config.hub = nextHub;
+    },
     music,
     fetchImpl: opts.fetchImpl,
     synthesizePlot: (input) =>

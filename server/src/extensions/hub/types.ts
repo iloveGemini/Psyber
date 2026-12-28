@@ -79,14 +79,20 @@ export const HUB_STANCES: readonly HubStance[] = ["loved", "liked", "mixed", "me
 
 export const HUB_NOTE_TYPES: readonly HubNoteType[] = ["excerpt", "note"] as const;
 
-/** 影视观看来源（Spec 12 §4.2）：记录原生视频 App 或用户手填链接，供客户端原生拉起 */
+/** 影视观看来源（Spec 12 §4.2）：记录原生视频 App、用户手填链接或 OpenList 稳定片源路径，供客户端原生拉起 */
 export interface HubWatchSource {
-  kind: "app" | "url";
+  kind: "app" | "url" | "openlist";
   appName?: string | null;
   bundleId?: string | null;
   url?: string | null;
+  /** OpenList 稳定网盘路径（电影文件或剧集目录，不落盘时效签名直链） */
+  openlistPath?: string | null;
+  /** openlistPath 是否指向剧集目录 */
+  openlistIsDir?: boolean;
+  /** 剧集目录最近一次播放的具体集路径，便于一键续播 */
+  openlistLastFile?: string | null;
   updatedAt: number;
-  /** 兼容旧字段：只要用户编辑过 url 或 app 锚点即为 true */
+  /** 兼容旧字段：只要用户编辑过 url / app 锚点 / openlist 片源即为 true */
   userEdited?: boolean;
   /** 用户手动编辑/补充过网页链接时置 true，自动采集绝不覆盖 */
   urlEdited?: boolean;
@@ -412,6 +418,10 @@ export interface TmdbSearchCandidate {
   year: number | null;
   overview: string | null;
   posterUrl: string | null;
+  /** TMDB 搜索接口返回的热度分（可选，供同名/外文别名消歧） */
+  popularity?: number;
+  /** TMDB 搜索接口返回的评价人数（可选，供同名/外文别名消歧） */
+  voteCount?: number;
 }
 
 export class HubError extends Error {

@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
-import '../../../core/media/desktop_media.dart';
 import '../../../core/media/image_picker.dart';
 import '../../../core/models/models.dart';
 import '../../../core/state/app_controller.dart';
@@ -757,11 +756,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
   Future<void> _launchRecentWatchSource(HubItemSummary summary) async {
     final ws = summary.item.watchSource;
     if (ws == null || !ws.canLaunch) return;
-    final res = await DesktopMediaBridge.launchWatchSource(
-      appName: ws.appName,
-      bundleId: ws.bundleId,
-      url: ws.url,
-    );
+    final res = await widget.controller.launchHubWatchSource(summary.item);
     if (!mounted) return;
     if (!res.ok && res.message != null && res.message!.isNotEmpty) {
       setState(() => _error = res.message);

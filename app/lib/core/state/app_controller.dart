@@ -9,6 +9,7 @@ import '../../features/space/space_models.dart';
 import '../../shared/theme.dart';
 import '../desktop/cinema_overlay_bridge.dart';
 import '../desktop/cinema_overlay_coordinator.dart';
+import '../media/desktop_media.dart';
 import '../media/system_audio_bridge.dart';
 import '../media/voice_bridge.dart';
 import '../models/models.dart';
@@ -2003,6 +2004,7 @@ class AppController {
     String? status,
     String? actor,
     String? query,
+    int? limit,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return const <HubItemSummary>[];
@@ -2012,6 +2014,7 @@ class AppController {
       status: status,
       actor: actor,
       query: query,
+      limit: limit,
     );
   }
 
@@ -2083,6 +2086,21 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return;
     await _api.deleteHubItem(profile, itemId);
+  }
+
+  Future<HubMergeResult?> mergeHubItems(
+    String targetItemId, {
+    required String sourceItemId,
+    bool? preferSourceWatchSource,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.mergeHubItems(
+      profile,
+      targetItemId,
+      sourceItemId: sourceItemId,
+      preferSourceWatchSource: preferSourceWatchSource,
+    );
   }
 
   Future<HubItemRecord?> enrichHubItem(
@@ -2181,6 +2199,191 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return false;
     return _api.setHubTmdbKey(profile, key);
+  }
+
+  Future<HubOpenListConfig?> getHubOpenListConfig() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getHubOpenListConfig(profile);
+  }
+
+  Future<HubOpenListConfig?> updateHubOpenListConfig(Map<String, Object?> patch) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.updateHubOpenListConfig(profile, patch);
+  }
+
+  Future<HubOpenListTestResult?> testHubOpenListConnection({
+    Map<String, Object?>? draft,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.testHubOpenListConnection(profile, draft: draft);
+  }
+
+  Future<HubOpenListBrowseResult?> browseHubOpenList({
+    String? path,
+    bool refresh = false,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.browseHubOpenList(profile, path: path, refresh: refresh);
+  }
+
+  Future<HubOpenListImportResult?> importFromHubOpenList(
+    Map<String, Object?> payload,
+  ) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.importFromHubOpenList(profile, payload);
+  }
+
+  Future<HubOpenListPlayback?> resolveHubOpenListPlayback({
+    String? itemId,
+    String? path,
+    bool? isDir,
+    String? episodePath,
+    int? season,
+    int? episode,
+    bool? recordLastFile,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.resolveHubOpenListPlayback(
+      profile,
+      itemId: itemId,
+      path: path,
+      isDir: isDir,
+      episodePath: episodePath,
+      season: season,
+      episode: episode,
+      recordLastFile: recordLastFile,
+    );
+  }
+
+  Future<void> _ensureCinemaModeAfterLaunch(
+    String? startCinemaMode, {
+    String? title,
+  }) async {
+    final mode = startCinemaMode;
+    if (mode == null || (mode != 'together' && mode != 'solo')) return;
+    final active = activeActivityNotifier.value;
+    if (active == null) {
+      await startCinemaActivity(title: title, mode: mode);
+    } else if (active.isCinema) {
+      final currentMode = active.isSoloCinema ? 'solo' : 'together';
+      if (currentMode != mode) {
+        await setCinemaWatchMode(mode);
+      } else {
+        unawaited(refreshCinemaBridgeStatus());
+      }
+    }
+  }
+
+  /// 统一拉起影视作品的观看来源：
+  /// - OpenList 片源：实时向服务端换取新鲜签名直链并唤起 macOS IINA；
+  /// - 原生 App / 网页链接：沿用原生 NSWorkspace / 外链唤起；
+  /// - 可选顺手联动开启或切换「一起看 / 独看记录」。
+  Future<WatchSourceLaunchResult> launchHubWatchSource(
+    HubItemRecord item, {
+    String? episodePath,
+    String? startCinemaMode,
+  }) async {
+    final ws = item.watchSource;
+    if (ws == null || !ws.canLaunch) {
+      return const WatchSourceLaunchResult(ok: false, message: '暂未记录可拉起的观看来源');
+    }
+    if (ws.isOpenList) {
+      // 移动端若已补充网页/分享链接，优先回退外链唤起（Spec 12 §4.2）
+      if ((kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) && ws.hasUrl) {
+        final fallback = await DesktopMediaBridge.launchWatchSource(
+          url: ws.url,
+        );
+        if (fallback.ok && startCinemaMode != null) {
+          try {
+            await _ensureCinemaModeAfterLaunch(startCinemaMode, title: item.title);
+          } catch (_) {
+            // 忽略伴看自动启动非致命错误
+          }
+        }
+        return fallback;
+      }
+      try {
+        final playback = await resolveHubOpenListPlayback(
+          itemId: item.id,
+          episodePath: episodePath,
+        );
+        if (playback == null || playback.iinaUrl.isEmpty) {
+          return const WatchSourceLaunchResult(ok: false, message: '未能解析 OpenList 播放链接');
+        }
+        final launched = await DesktopMediaBridge.launchIinaStream(
+          playback.iinaUrl,
+          title: item.title,
+        );
+        if (launched.ok && startCinemaMode != null) {
+          try {
+            await _ensureCinemaModeAfterLaunch(startCinemaMode, title: item.title);
+          } catch (_) {
+            // IINA 已成功唤起，观影模式联动失败不覆盖成功态
+          }
+        }
+        return launched;
+      } on ApiException catch (e) {
+        return WatchSourceLaunchResult(ok: false, message: e.message);
+      } catch (e) {
+        return WatchSourceLaunchResult(ok: false, message: '解析 OpenList 播放链接失败：$e');
+      }
+    }
+
+    final launched = await DesktopMediaBridge.launchWatchSource(
+      appName: ws.appName,
+      bundleId: ws.bundleId,
+      url: ws.url,
+    );
+    if (launched.ok && startCinemaMode != null) {
+      try {
+        await _ensureCinemaModeAfterLaunch(startCinemaMode, title: item.title);
+      } catch (_) {
+        // 忽略伴看自动启动非致命错误
+      }
+    }
+    return launched;
+  }
+
+  /// 直接从 OpenList 片库浏览器用 IINA 播放指定文件或目录（可选同时开启一起看/独看）。
+  Future<WatchSourceLaunchResult> launchOpenListPath({
+    required String path,
+    bool? isDir,
+    String? episodePath,
+    String? title,
+    String? startCinemaMode,
+  }) async {
+    try {
+      final playback = await resolveHubOpenListPlayback(
+        path: path,
+        isDir: isDir,
+        episodePath: episodePath,
+      );
+      if (playback == null || playback.iinaUrl.isEmpty) {
+        return const WatchSourceLaunchResult(ok: false, message: '未能解析 OpenList 播放链接');
+      }
+      final launched = await DesktopMediaBridge.launchIinaStream(
+        playback.iinaUrl,
+        title: title ?? playback.fileName,
+      );
+      if (launched.ok && startCinemaMode != null) {
+        try {
+          await _ensureCinemaModeAfterLaunch(startCinemaMode, title: title ?? playback.fileName);
+        } catch (_) {
+          // 忽略联动错误
+        }
+      }
+      return launched;
+    } on ApiException catch (e) {
+      return WatchSourceLaunchResult(ok: false, message: e.message);
+    } catch (e) {
+      return WatchSourceLaunchResult(ok: false, message: '解析 OpenList 播放链接失败：$e');
+    }
   }
 
   Future<HubParticipantRecord?> updateHubUserParticipant(

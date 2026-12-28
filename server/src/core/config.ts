@@ -1471,9 +1471,29 @@ export interface CinemaConfig {
   proactiveCooldownMin: number;
 }
 
+export type OpenListAuthMode = "guest" | "token" | "password";
+
+/**
+ * OpenList 只读影视片库配置（非敏感参数存 config.json；Token 与密码强制仅存 0600 credentials.json）。
+ */
+export interface HubOpenListConfig {
+  /** 是否启用 OpenList 影院片库接入（默认 false） */
+  enabled: boolean;
+  /** OpenList 服务基地址（默认本机 OpenList Desktop：http://127.0.0.1:5244） */
+  baseUrl: string;
+  /** 允许在影院片库中浏览的影视根目录（默认 "/"，防止误暴露网盘其他目录） */
+  rootPath: string;
+  /** 鉴权方式：guest（免密游客） / token（永久 API Token） / password（账号密码登录） */
+  authMode: OpenListAuthMode;
+  /** 账号密码登录时的用户名（仅 authMode="password" 使用，默认 ""） */
+  username: string;
+  /** 单次 OpenList HTTP 请求超时（单位：毫秒，默认 10000，范围 2000..30000；网络慢或云盘响应慢时可调大） */
+  timeoutMs: number;
+}
+
 /**
  * 「架子」（Activity Hub）配置（集中维护于 <dataDir>/config.json 的 hub 节点）。
- * TMDB Key 是密钥，只存 0600 credentials.json（tmdbApiKey），绝不放这里。
+ * TMDB Key 与 OpenList 凭证均为密钥，只存 0600 credentials.json，绝不放这里。
  */
 export interface HubConfig {
   /** 是否启用架子（默认 true；关闭后不自动建档、不注册 hub.* 工具） */
@@ -1501,7 +1521,18 @@ export interface HubConfig {
   };
   /** 额外挂载的本机只读书库目录白名单（默认空，仅使用 <dataDir>/library/books/） */
   libraryDirs: string[];
+  /** 可选 OpenList 只读影视片库配置（Spec 12 §4.2） */
+  openlist: HubOpenListConfig;
 }
+
+export const DEFAULT_HUB_OPENLIST_CONFIG: HubOpenListConfig = {
+  enabled: false,
+  baseUrl: "http://127.0.0.1:5244",
+  rootPath: "/",
+  authMode: "guest",
+  username: "",
+  timeoutMs: 10_000,
+};
 
 export const DEFAULT_HUB_CONFIG: HubConfig = {
   enabled: true,
@@ -1518,7 +1549,21 @@ export const DEFAULT_HUB_CONFIG: HubConfig = {
     readingContextMaxChars: 1200,
   },
   libraryDirs: [],
+  openlist: { ...DEFAULT_HUB_OPENLIST_CONFIG },
 };
+
+function normalizeConfigOpenListRoot(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  if (!trimmed || trimmed === "/") return "/";
+  const parts = trimmed.split("/").filter((s) => s.length > 0 && s !== ".");
+  if (parts.some((s) => s === "..")) return fallback;
+  return parts.length === 0 ? "/" : `/${parts.join("/")}`;
+}
+
+function normalizeOpenListAuthMode(raw: unknown, fallback: OpenListAuthMode): OpenListAuthMode {
+  return raw === "guest" || raw === "token" || raw === "password" ? raw : fallback;
+}
 
 export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubConfig>): HubConfig {
   const b = isPlainRecord(base) ? (base as Partial<HubConfig>) : undefined;
@@ -1527,6 +1572,8 @@ export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubCon
   const pt = isPlainRecord(p?.tmdb) ? (p!.tmdb as Partial<HubConfig["tmdb"]>) : undefined;
   const bb = isPlainRecord(b?.book) ? (b!.book as Partial<HubConfig["book"]>) : undefined;
   const pb = isPlainRecord(p?.book) ? (p!.book as Partial<HubConfig["book"]>) : undefined;
+  const bo = isPlainRecord(b?.openlist) ? (b!.openlist as Partial<HubOpenListConfig>) : undefined;
+  const po = isPlainRecord(p?.openlist) ? (p!.openlist as Partial<HubOpenListConfig>) : undefined;
   const str = (a: unknown, c: unknown, d: string) =>
     typeof c === "string" && c.trim()
       ? c.trim()
@@ -1545,6 +1592,20 @@ export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubCon
   };
   const libraryDirs =
     cleanDirList(p?.libraryDirs) ?? cleanDirList(b?.libraryDirs) ?? DEFAULT_HUB_CONFIG.libraryDirs;
+  const baseOpenListRoot = normalizeConfigOpenListRoot(
+    bo?.rootPath,
+    DEFAULT_HUB_OPENLIST_CONFIG.rootPath,
+  );
+  const openListAuthMode = normalizeOpenListAuthMode(
+    po?.authMode,
+    normalizeOpenListAuthMode(bo?.authMode, DEFAULT_HUB_OPENLIST_CONFIG.authMode),
+  );
+  const openListUsername =
+    typeof po?.username === "string"
+      ? po.username.trim()
+      : typeof bo?.username === "string"
+        ? bo.username.trim()
+        : DEFAULT_HUB_OPENLIST_CONFIG.username;
   return {
     enabled:
       typeof p?.enabled === "boolean"
@@ -1613,6 +1674,30 @@ export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubCon
       ),
     },
     libraryDirs,
+    openlist: {
+      enabled:
+        typeof po?.enabled === "boolean"
+          ? po.enabled
+          : typeof bo?.enabled === "boolean"
+            ? bo.enabled
+            : DEFAULT_HUB_OPENLIST_CONFIG.enabled,
+      baseUrl: str(bo?.baseUrl, po?.baseUrl, DEFAULT_HUB_OPENLIST_CONFIG.baseUrl).replace(
+        /\/+$/,
+        "",
+      ),
+      rootPath: normalizeConfigOpenListRoot(po?.rootPath, baseOpenListRoot),
+      authMode: openListAuthMode,
+      username: openListUsername,
+      timeoutMs: Math.max(
+        2000,
+        Math.min(
+          30_000,
+          Math.floor(
+            pickFinite(bo?.timeoutMs, po?.timeoutMs, DEFAULT_HUB_OPENLIST_CONFIG.timeoutMs),
+          ),
+        ),
+      ),
+    },
   };
 }
 

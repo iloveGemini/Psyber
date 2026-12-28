@@ -728,6 +728,7 @@ abstract class PsyberApiClient {
     String? status,
     String? actor,
     String? query,
+    int? limit,
   });
 
   /// 架子：手动新建影视、网易云音乐、双人主题歌单或书籍。
@@ -766,6 +767,14 @@ abstract class PsyberApiClient {
 
   /// 架子：删除作品。
   Future<void> deleteHubItem(ConnectionProfile profile, String itemId);
+
+  /// 架子：将重复条目（sourceItemId）合并进主条目（targetItemId）。
+  Future<HubMergeResult> mergeHubItems(
+    ConnectionProfile profile,
+    String targetItemId, {
+    required String sourceItemId,
+    bool? preferSourceWatchSource,
+  });
 
   /// 架子：重新触发 TMDB 补全（可指定候选）。
   Future<HubItemRecord?> enrichHubItem(
@@ -831,6 +840,46 @@ abstract class PsyberApiClient {
 
   /// 架子：写入或清除 TMDB Key（null 表示清除）。
   Future<bool> setHubTmdbKey(ConnectionProfile profile, String? key);
+
+  /// 影院 OpenList 片库：读取脱敏配置。
+  Future<HubOpenListConfig> getHubOpenListConfig(ConnectionProfile profile);
+
+  /// 影院 OpenList 片库：更新配置与可选凭证。
+  Future<HubOpenListConfig> updateHubOpenListConfig(
+    ConnectionProfile profile,
+    Map<String, Object?> patch,
+  );
+
+  /// 影院 OpenList 片库：测试连接与鉴权。
+  Future<HubOpenListTestResult> testHubOpenListConnection(
+    ConnectionProfile profile, {
+    Map<String, Object?>? draft,
+  });
+
+  /// 影院 OpenList 片库：浏览指定目录下的文件夹与视频文件。
+  Future<HubOpenListBrowseResult> browseHubOpenList(
+    ConnectionProfile profile, {
+    String? path,
+    bool refresh = false,
+  });
+
+  /// 影院 OpenList 片库：单片入架或单目录温和批量导入并触发 TMDB 刮削。
+  Future<HubOpenListImportResult> importFromHubOpenList(
+    ConnectionProfile profile,
+    Map<String, Object?> payload,
+  );
+
+  /// 影院 OpenList 片库：实时签发播放链接、字幕链接与 `iina://weblink` 唤起地址。
+  Future<HubOpenListPlayback> resolveHubOpenListPlayback(
+    ConnectionProfile profile, {
+    String? itemId,
+    String? path,
+    bool? isDir,
+    String? episodePath,
+    int? season,
+    int? episode,
+    bool? recordLastFile,
+  });
 
   /// 架子：更新 User 自己的状态、进度、态度与一句话。
   Future<HubParticipantRecord> updateHubUserParticipant(
@@ -3618,12 +3667,14 @@ class HttpPsyberApiClient implements PsyberApiClient {
     String? status,
     String? actor,
     String? query,
+    int? limit,
   }) async {
     final qp = <String, String>{
       'kind': kind,
       if (status != null && status.isNotEmpty) 'status': status,
       if (actor != null && actor.isNotEmpty) 'actor': actor,
       if (query != null && query.trim().isNotEmpty) 'q': query.trim(),
+      if (limit != null && limit > 0) 'limit': '$limit',
     };
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items')
         .replace(queryParameters: qp);
@@ -3740,6 +3791,29 @@ class HttpPsyberApiClient implements PsyberApiClient {
       uri: uri,
       bearerToken: profile.token,
     );
+  }
+
+  @override
+  Future<HubMergeResult> mergeHubItems(
+    ConnectionProfile profile,
+    String targetItemId, {
+    required String sourceItemId,
+    bool? preferSourceWatchSource,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(targetItemId)}/merge',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'sourceItemId': sourceItemId,
+        if (preferSourceWatchSource != null)
+          'preferSourceWatchSource': preferSourceWatchSource,
+      },
+    );
+    return HubMergeResult.fromJson(json);
   }
 
   @override
@@ -3944,6 +4018,113 @@ class HttpPsyberApiClient implements PsyberApiClient {
       body: <String, Object?>{'key': key},
     );
     return json['configured'] == true;
+  }
+
+  @override
+  Future<HubOpenListConfig> getHubOpenListConfig(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/openlist/config');
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return HubOpenListConfig.fromJson(json);
+  }
+
+  @override
+  Future<HubOpenListConfig> updateHubOpenListConfig(
+    ConnectionProfile profile,
+    Map<String, Object?> patch,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/openlist/config');
+    final json = await _requestJson(
+      method: 'PUT',
+      uri: uri,
+      bearerToken: profile.token,
+      body: patch,
+    );
+    return HubOpenListConfig.fromJson(json);
+  }
+
+  @override
+  Future<HubOpenListTestResult> testHubOpenListConnection(
+    ConnectionProfile profile, {
+    Map<String, Object?>? draft,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/openlist/test');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: draft ?? const <String, Object?>{},
+    );
+    return HubOpenListTestResult.fromJson(json);
+  }
+
+  @override
+  Future<HubOpenListBrowseResult> browseHubOpenList(
+    ConnectionProfile profile, {
+    String? path,
+    bool refresh = false,
+  }) async {
+    final base = '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/openlist/list';
+    final uri = Uri.parse(base).replace(
+      queryParameters: <String, String>{
+        if (path != null && path.trim().isNotEmpty) 'path': path.trim(),
+        if (refresh) 'refresh': '1',
+      },
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return HubOpenListBrowseResult.fromJson(json);
+  }
+
+  @override
+  Future<HubOpenListImportResult> importFromHubOpenList(
+    ConnectionProfile profile,
+    Map<String, Object?> payload,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/openlist/import');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: payload,
+      timeout: const Duration(seconds: 90),
+    );
+    return HubOpenListImportResult.fromJson(json);
+  }
+
+  @override
+  Future<HubOpenListPlayback> resolveHubOpenListPlayback(
+    ConnectionProfile profile, {
+    String? itemId,
+    String? path,
+    bool? isDir,
+    String? episodePath,
+    int? season,
+    int? episode,
+    bool? recordLastFile,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/openlist/resolve');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        if (itemId != null && itemId.trim().isNotEmpty) 'itemId': itemId.trim(),
+        if (path != null && path.trim().isNotEmpty) 'path': path.trim(),
+        if (isDir != null) 'isDir': isDir,
+        if (episodePath != null && episodePath.trim().isNotEmpty) 'episodePath': episodePath.trim(),
+        if (season != null) 'season': season,
+        if (episode != null) 'episode': episode,
+        if (recordLastFile != null) 'recordLastFile': recordLastFile,
+      },
+    );
+    return HubOpenListPlayback.fromJson(json);
   }
 
   @override

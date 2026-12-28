@@ -114,15 +114,18 @@
 
 ### 4.2 观看来源记录与客户端原生拉起（`watchSource`）
 
-复用 `hub_items.meta_json`，新增精简字段 `watchSource`（无需改表结构；**本期不做浏览器 AppleScript 抓 URL，也不做沙盒 `local_file` 持久化授权**）：
+复用 `hub_items.meta_json`，支持精简字段 `watchSource`（无需改表结构；**不做浏览器 AppleScript 抓 URL，也不做沙盒 `local_file` 持久化授权**）：
 
 ```json
 {
   "watchSource": {
-    "kind": "app",              // "app" | "url"（后者仅来自用户手动填写链接）
+    "kind": "app",              // "app" | "url" | "openlist"
     "appName": "优酷",           // 窗口所属视频 App 名称
     "bundleId": "com.youku.mac",// macOS Bundle ID（原生拉起锚点）
     "url": null,                // 可选：用户手动粘贴的平台分享链/网页链（供移动端兜底）
+    "openlistPath": null,       // 可选：OpenList 稳定片源路径（电影文件或剧集目录，不落过期直链）
+    "openlistIsDir": false,     // 可选：openlistPath 是否为剧集目录
+    "openlistLastFile": null,   // 可选：剧集目录最近一次播放的具体集文件路径
     "updatedAt": 1797730000000
   }
 }
@@ -130,10 +133,16 @@
 
 - **自动采集机制（macOS `cowatch`）**：
   - `cowatch/youku_helper.swift` 在 `--list-windows` 输出中为每个窗口增补 `bundle_id`（通过 `NSRunningApplication(processIdentifier: pid)?.bundleIdentifier` 获取，无额外权限要求）。
-  - 独看记录或伴看锁定原生视频 App 窗口并归档剧目时，自动将 `{ kind: "app", appName, bundleId }` 写入 `watchSource`（若用户已手动编辑/锁定链接则保留用户手填字段不覆盖）。
+  - 独看记录或伴看锁定原生视频 App 窗口并归档剧目时，自动将 `{ kind: "app", appName, bundleId }` 写入 `watchSource`（若用户已手动编辑/锁定链接或已绑定 `openlist` 片源，则保留用户字段不覆盖）。
+- **OpenList 片库接入与 IINA 一键拉起（macOS 桌面端）**：
+  - 支持用户对接本机或局域网自建的 **OpenList** 实例（如 macOS OpenList Desktop 挂载夸克 TV/网盘），服务端仅通过标准只读 REST API（`/api/fs/list`、`/api/fs/get`、`/api/auth/login`）交互，**不内置任何网盘逆向驱动、不请求第三方公共中转 API、不执行写/删操作**。
+  - 连接配置存放于 `<dataDir>/config.json` 的 `hub.openlist`（`enabled`、`baseUrl`、`rootPath`、`authMode: "guest" | "token" | "password"`、`username`、`timeoutMs`），敏感凭证（`openlistToken`、`openlistPassword`）强制仅存 `0600` 权限的 `credentials.json`，永不回显明文。
+  - **温和刮削、查重挂载与片单绑定**：用户在影院页通过「OpenList 片库」浏览配置根目录下的视频与剧集文件夹，支持单片入架或单目录温和串行批量导入；导入时**先解析/检索 TMDB 再查重**（优先级：`openlistPath` 完全相同跳过 → `external_ref` 相同合并 → 标题/别名归一化且年份不冲突/TMDB 不冲突时兜底合并），命中旧卡时保留旧卡 `id` 与双人进度/批注/剧情/伴看关联、状态不倒退、仅补全缺失 `watchSource`（已有不同片源时不静默覆盖，并返回 `reason: "watch_source_conflict"` 供用户确认 `replaceWatchSource`）；同时在详情页提供手动合并接口 `POST /api/v1/hub/items/:id/merge`（`{ sourceItemId }`，支持 `screen`/`music` 同品类事务合并进度、批注、分集剧情、伴看关联、私藏匣引用与 `sourceAliases`）。已有片单条目亦可在详情页一键绑定 OpenList 文件/目录。
+  - **实时签发与唤起 IINA**：用户点播时由服务端实时向 OpenList 请求最新签名入口（`<baseUrl>/d/<encodedPath>?sign=<sign>`，天然沿用 OpenList 后台配置的 302 直链或本机代理策略），若同目录存在同名 `.srt`/`.ass`/`.ssa`/`.vtt` 字幕则一并签发并拼装 `iina://weblink?url=...[&mpv_sub-file=...]`；由 macOS 客户端经 `NSWorkspace` 唤起 IINA 开播，并支持一键联动开启「一起看 / 独看记录」。
+  - **Psyber 只读片库边界**：不向 Psyber 暴露原始 OpenList 目录浏览或写操作工具；Psyber 仍仅通过既有 `hub.list`（新增可选 `playable_only: true` 筛选）与 `hub.get` 翻阅**已完成刮削入架的影院片单**，并在结果中明确标注 `[影视·片库可播]` 方便约看挑片。
 - **拉起归属客户端原生层（不归 Bun 服务端）**：
-  - **macOS（沙盒合规）**：由 Flutter macOS 客户端通过原生 `MethodChannel` 调用 **`NSWorkspace.shared.urlForApplication(withBundleIdentifier:)` + `NSWorkspace.shared.openApplication(at:configuration:)`** 拉起目标视频 App（严禁在沙盒客户端执行 `open -b` 子进程，也不由 Bun 服务端代拉）；若 `bundleId` 缺失或未安装，则向用户轻提示。
-  - **iOS / Android**：若用户为该剧手动填写了 `url`，经 `url_launcher`（`LaunchMode.externalApplication`）通过系统 Universal Link 唤起对应 App 或网页；若仅记录了桌面端 `bundleId` 且无 `url`，轻提示「该来源为桌面端应用，可补充链接以在移动端拉起」。
+  - **macOS（沙盒合规）**：由 Flutter macOS 客户端通过原生 `MethodChannel` 调用 **`NSWorkspace.shared.urlForApplication(withBundleIdentifier:)` + `NSWorkspace.shared.openApplication(at:configuration:)`** 拉起目标视频 App，或经 `NSWorkspace.shared.open(url)` 唤起 `iina://weblink?...`（先检测 `com.colliderli.iina` 是否安装）；若缺失则轻提示。
+  - **iOS / Android**：若用户为该剧手动填写了 `url`，经 `url_launcher`（`LaunchMode.externalApplication`）通过系统 Universal Link 唤起对应 App 或网页；若仅记录了桌面端 `bundleId` 或 `openlist` 片源且无 `url`，轻提示桌面端可用。
 
 ---
 

@@ -356,10 +356,13 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
           ? {
               watchSource: body.watchSource as
                 | {
-                    kind?: "app" | "url";
+                    kind?: "app" | "url" | "openlist";
                     appName?: string | null;
                     bundleId?: string | null;
                     url?: string | null;
+                    openlistPath?: string | null;
+                    openlistIsDir?: boolean;
+                    openlistLastFile?: string | null;
                   }
                 | null,
             }
@@ -382,6 +385,32 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
       }
       hub.markUserSeen(itemId);
       return c.json({ ok: true });
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 合并重复作品（将 sourceItemId 并入 :id 主条目）──
+  app.post("/api/v1/hub/items/:id/merge", async (c) => {
+    const body = await parseJsonObject(c);
+    if (!body) {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+    }
+    const sourceItemId = typeof body.sourceItemId === "string" ? body.sourceItemId.trim() : "";
+    if (!sourceItemId) {
+      return c.json({ error: { code: "MISSING_SOURCE_ITEM_ID", message: "请提供 sourceItemId" } }, 400);
+    }
+    try {
+      const targetItemId = c.req.param("id");
+      const res = hub.mergeItems(targetItemId, {
+        sourceItemId,
+        ...(typeof body.preferSourceWatchSource === "boolean"
+          ? { preferSourceWatchSource: body.preferSourceWatchSource }
+          : {}),
+      });
+      hub.markUserSeen(targetItemId);
+      return c.json(res);
     } catch (err) {
       const e = hubErrorResponse(err);
       return c.json(e.body, e.status);
@@ -543,6 +572,216 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
     try {
       const status = await hub.setTmdbApiKey(rawKey);
       return c.json(status);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── OpenList 只读影视片库接入（Spec 12 §4.2） ──
+  app.get("/api/v1/hub/openlist/config", async (c) => {
+    try {
+      const cfg = await hub.getOpenListConfigView();
+      return c.json(cfg);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.put("/api/v1/hub/openlist/config", async (c) => {
+    const body = await parseJsonObject(c);
+    if (!body) {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+    }
+    try {
+      if (
+        body.authMode !== undefined &&
+        body.authMode !== "guest" &&
+        body.authMode !== "token" &&
+        body.authMode !== "password"
+      ) {
+        return c.json(
+          { error: { code: "INVALID_AUTH_MODE", message: "authMode 须为 guest / token / password" } },
+          400,
+        );
+      }
+      const updated = await hub.updateOpenListConfig({
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+        ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+        ...(typeof body.rootPath === "string" ? { rootPath: body.rootPath } : {}),
+        ...(body.authMode === "guest" || body.authMode === "token" || body.authMode === "password"
+          ? { authMode: body.authMode }
+          : {}),
+        ...(typeof body.username === "string" ? { username: body.username } : {}),
+        ...(typeof body.timeoutMs === "number" ? { timeoutMs: body.timeoutMs } : {}),
+        ...(body.token === null || typeof body.token === "string"
+          ? { token: body.token as string | null }
+          : {}),
+        ...(body.password === null || typeof body.password === "string"
+          ? { password: body.password as string | null }
+          : {}),
+      });
+      return c.json(updated);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/hub/openlist/test", async (c) => {
+    const body = (await parseJsonObject(c)) ?? {};
+    try {
+      const result = await hub.testOpenListConnection(
+        {
+          ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+          ...(typeof body.rootPath === "string" ? { rootPath: body.rootPath } : {}),
+          ...(body.authMode === "guest" || body.authMode === "token" || body.authMode === "password"
+            ? { authMode: body.authMode }
+            : {}),
+          ...(typeof body.username === "string" ? { username: body.username } : {}),
+          ...(typeof body.timeoutMs === "number" ? { timeoutMs: body.timeoutMs } : {}),
+          ...(body.token === null || typeof body.token === "string"
+            ? { token: body.token as string | null }
+            : {}),
+          ...(body.password === null || typeof body.password === "string"
+            ? { password: body.password as string | null }
+            : {}),
+        },
+        c.req.raw.signal,
+      );
+      return c.json(result);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/hub/openlist/list", async (c) => {
+    try {
+      const rawPath = c.req.query("path");
+      const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+      const result = await hub.browseOpenList(rawPath, {
+        refresh,
+        signal: c.req.raw.signal,
+      });
+      return c.json(result);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/hub/openlist/import", async (c) => {
+    const body = await parseJsonObject(c);
+    if (!body) {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+    }
+    try {
+      const status = isValidParticipantStatus(body.status) ? body.status : undefined;
+      if (body.mode === "directory") {
+        const dirPath = typeof body.dirPath === "string" ? body.dirPath.trim() : "";
+        if (!dirPath) {
+          return c.json({ error: { code: "MISSING_DIR_PATH", message: "请提供 dirPath" } }, 400);
+        }
+        const res = await hub.importFromOpenList(
+          {
+            mode: "directory",
+            dirPath,
+            ...(status ? { status } : {}),
+            ...(typeof body.throttleMs === "number" ? { throttleMs: body.throttleMs } : {}),
+            ...(typeof body.maxItems === "number" ? { maxItems: body.maxItems } : {}),
+          },
+          c.req.raw.signal,
+        );
+        const httpStatus = res.imported.length > 0 ? 201 : 200;
+        return c.json(res, httpStatus);
+      }
+      const targetPath = typeof body.path === "string" ? body.path.trim() : "";
+      if (!targetPath) {
+        return c.json({ error: { code: "MISSING_PATH", message: "请提供 path" } }, 400);
+      }
+      let tmdbId: number | undefined;
+      if (body.tmdbId !== undefined && body.tmdbId !== null) {
+        if (typeof body.tmdbId !== "number" || !Number.isInteger(body.tmdbId) || body.tmdbId <= 0) {
+          return c.json({ error: { code: "INVALID_TMDB_ID", message: "tmdbId 须为正整数" } }, 400);
+        }
+        tmdbId = body.tmdbId;
+      }
+      let year: number | undefined;
+      if (body.year !== undefined && body.year !== null) {
+        if (
+          typeof body.year !== "number" ||
+          !Number.isInteger(body.year) ||
+          body.year < 1880 ||
+          body.year > 2100
+        ) {
+          return c.json(
+            { error: { code: "INVALID_YEAR", message: "year 须为 1880..2100 的整数" } },
+            400,
+          );
+        }
+        year = body.year;
+      }
+      const res = await hub.importFromOpenList(
+        {
+          mode: "single",
+          path: targetPath,
+          ...(typeof body.isDir === "boolean" ? { isDir: body.isDir } : {}),
+          ...(status ? { status } : {}),
+          ...(tmdbId ? { tmdbId } : {}),
+          ...(body.mediaType === "tv" || body.mediaType === "movie" ? { mediaType: body.mediaType } : {}),
+          ...(typeof body.title === "string" ? { title: body.title } : {}),
+          ...(year !== undefined ? { year } : {}),
+          ...(typeof body.replaceWatchSource === "boolean"
+            ? { replaceWatchSource: body.replaceWatchSource }
+            : {}),
+        },
+        c.req.raw.signal,
+      );
+      const httpStatus = res.imported.length > 0 ? 201 : 200;
+      return c.json(res, httpStatus);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/hub/openlist/resolve", async (c) => {
+    const body = await parseJsonObject(c);
+    if (!body) {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+    }
+    try {
+      let season: number | undefined;
+      if (body.season !== undefined && body.season !== null) {
+        if (typeof body.season !== "number" || !Number.isInteger(body.season) || body.season <= 0) {
+          return c.json({ error: { code: "INVALID_SEASON", message: "season 须为正整数" } }, 400);
+        }
+        season = body.season;
+      }
+      let episode: number | undefined;
+      if (body.episode !== undefined && body.episode !== null) {
+        if (typeof body.episode !== "number" || !Number.isInteger(body.episode) || body.episode <= 0) {
+          return c.json({ error: { code: "INVALID_EPISODE", message: "episode 须为正整数" } }, 400);
+        }
+        episode = body.episode;
+      }
+      const resolved = await hub.resolveOpenListPlayback(
+        {
+          ...(typeof body.itemId === "string" ? { itemId: body.itemId } : {}),
+          ...(typeof body.path === "string" ? { path: body.path } : {}),
+          ...(typeof body.isDir === "boolean" ? { isDir: body.isDir } : {}),
+          ...(typeof body.episodePath === "string" ? { episodePath: body.episodePath } : {}),
+          ...(season !== undefined ? { season } : {}),
+          ...(episode !== undefined ? { episode } : {}),
+          ...(typeof body.recordLastFile === "boolean"
+            ? { recordLastFile: body.recordLastFile }
+            : {}),
+        },
+        c.req.raw.signal,
+      );
+      return c.json(resolved);
     } catch (err) {
       const e = hubErrorResponse(err);
       return c.json(e.body, e.status);

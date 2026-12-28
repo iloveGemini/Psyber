@@ -326,29 +326,40 @@ class HubBookSpineStyle {
   }
 }
 
-/// Spec 12 §4.2 · 影视观看来源（记录原生视频 App 或用户手填链接，供一键拉起续看）。
+/// Spec 12 §4.2 · 影视观看来源（记录原生视频 App、用户手填链接或 OpenList 稳定片源路径，供一键拉起续看）。
 class HubWatchSource {
   const HubWatchSource({
     required this.kind,
     this.appName,
     this.bundleId,
     this.url,
+    this.openlistPath,
+    this.openlistIsDir = false,
+    this.openlistLastFile,
     this.updatedAt = 0,
     this.userEdited = false,
   });
 
-  final String kind; // 'app' | 'url'
+  final String kind; // 'app' | 'url' | 'openlist'
   final String? appName;
   final String? bundleId;
   final String? url;
+  final String? openlistPath;
+  final bool openlistIsDir;
+  final String? openlistLastFile;
   final int updatedAt;
   final bool userEdited;
 
+  bool get isOpenList =>
+      kind == 'openlist' && openlistPath != null && openlistPath!.trim().isNotEmpty;
   bool get hasApp => bundleId != null && bundleId!.trim().isNotEmpty;
   bool get hasUrl => url != null && url!.trim().isNotEmpty;
-  bool get canLaunch => hasApp || hasUrl;
+  bool get canLaunch => isOpenList || hasApp || hasUrl;
 
   String get displayLabel {
+    if (isOpenList) {
+      return openlistIsDir ? 'IINA · OpenList 剧集' : 'IINA · OpenList';
+    }
     if (appName != null && appName!.trim().isNotEmpty) {
       return appName!.trim();
     }
@@ -367,22 +378,424 @@ class HubWatchSource {
     final rawKind = _optStr(json['kind']);
     final bundleId = _optStr(json['bundleId']);
     final url = _optStr(json['url']);
-    final kind = rawKind == 'url'
-        ? 'url'
-        : rawKind == 'app'
-            ? 'app'
-            : ((url != null && url.isNotEmpty) && (bundleId == null || bundleId.isEmpty)
-                ? 'url'
-                : 'app');
+    final openlistPath = _optStr(json['openlistPath']);
+    final kind = rawKind == 'openlist' || (openlistPath != null && openlistPath.isNotEmpty)
+        ? 'openlist'
+        : rawKind == 'url'
+            ? 'url'
+            : rawKind == 'app'
+                ? 'app'
+                : ((url != null && url.isNotEmpty) && (bundleId == null || bundleId.isEmpty)
+                    ? 'url'
+                    : 'app');
     return HubWatchSource(
       kind: kind,
       appName: _optStr(json['appName']),
       bundleId: bundleId,
       url: url,
+      openlistPath: openlistPath,
+      openlistIsDir: json['openlistIsDir'] == true,
+      openlistLastFile: _optStr(json['openlistLastFile']),
       updatedAt: _optInt(json['updatedAt']) ?? 0,
       userEdited: json['userEdited'] == true,
     );
   }
+}
+
+/// OpenList 只读影视片库配置视图（敏感 Token/密码只返 configured 布尔值）。
+class HubOpenListConfig {
+  const HubOpenListConfig({
+    this.enabled = false,
+    this.baseUrl = 'http://127.0.0.1:5244',
+    this.rootPath = '/',
+    this.authMode = 'guest',
+    this.username = '',
+    this.timeoutMs = 10000,
+    this.tokenConfigured = false,
+    this.passwordConfigured = false,
+  });
+
+  final bool enabled;
+  final String baseUrl;
+  final String rootPath;
+  final String authMode; // 'guest' | 'token' | 'password'
+  final String username;
+  final int timeoutMs;
+  final bool tokenConfigured;
+  final bool passwordConfigured;
+
+  factory HubOpenListConfig.fromJson(Map<String, dynamic> json) {
+    return HubOpenListConfig(
+      enabled: json['enabled'] == true,
+      baseUrl: _optStr(json['baseUrl']) ?? 'http://127.0.0.1:5244',
+      rootPath: _optStr(json['rootPath']) ?? '/',
+      authMode: _optStr(json['authMode']) ?? 'guest',
+      username: _optStr(json['username']) ?? '',
+      timeoutMs: _optInt(json['timeoutMs']) ?? 10000,
+      tokenConfigured: json['tokenConfigured'] == true,
+      passwordConfigured: json['passwordConfigured'] == true,
+    );
+  }
+}
+
+class HubOpenListTestResult {
+  const HubOpenListTestResult({
+    required this.ok,
+    required this.rootPath,
+    required this.userBasePath,
+    required this.itemCount,
+  });
+
+  final bool ok;
+  final String rootPath;
+  final String userBasePath;
+  final int itemCount;
+
+  factory HubOpenListTestResult.fromJson(Map<String, dynamic> json) {
+    return HubOpenListTestResult(
+      ok: json['ok'] == true,
+      rootPath: _optStr(json['rootPath']) ?? '/',
+      userBasePath: _optStr(json['userBasePath']) ?? '/',
+      itemCount: _optInt(json['itemCount']) ?? 0,
+    );
+  }
+}
+
+class HubOpenListParsedMedia {
+  const HubOpenListParsedMedia({
+    required this.title,
+    this.year,
+    this.season,
+    this.episode,
+    this.mediaType = 'movie',
+  });
+
+  final String title;
+  final int? year;
+  final int? season;
+  final int? episode;
+  final String mediaType;
+
+  factory HubOpenListParsedMedia.fromJson(Map<String, dynamic> json) {
+    return HubOpenListParsedMedia(
+      title: _optStr(json['title']) ?? '',
+      year: _optInt(json['year']),
+      season: _optInt(json['season']),
+      episode: _optInt(json['episode']),
+      mediaType: _optStr(json['mediaType']) ?? 'movie',
+    );
+  }
+}
+
+class HubOpenListEntry {
+  const HubOpenListEntry({
+    required this.name,
+    required this.path,
+    required this.isDir,
+    required this.isVideo,
+    this.size = 0,
+    this.modified,
+    this.hasSubtitle = false,
+    required this.parsed,
+    this.linkedItemId,
+    this.linkedItemTitle,
+  });
+
+  final String name;
+  final String path;
+  final bool isDir;
+  final bool isVideo;
+  final int size;
+  final String? modified;
+  final bool hasSubtitle;
+  final HubOpenListParsedMedia parsed;
+  final String? linkedItemId;
+  final String? linkedItemTitle;
+
+  bool get isLinked => linkedItemId != null && linkedItemId!.isNotEmpty;
+
+  factory HubOpenListEntry.fromJson(Map<String, dynamic> json) {
+    final parsedRaw = json['parsed'];
+    return HubOpenListEntry(
+      name: _optStr(json['name']) ?? '',
+      path: _optStr(json['path']) ?? '/',
+      isDir: json['isDir'] == true,
+      isVideo: json['isVideo'] == true,
+      size: _optInt(json['size']) ?? 0,
+      modified: _optStr(json['modified']),
+      hasSubtitle: json['hasSubtitle'] == true,
+      parsed: parsedRaw is Map<String, dynamic>
+          ? HubOpenListParsedMedia.fromJson(parsedRaw)
+          : HubOpenListParsedMedia(title: _optStr(json['name']) ?? ''),
+      linkedItemId: _optStr(json['linkedItemId']),
+      linkedItemTitle: _optStr(json['linkedItemTitle']),
+    );
+  }
+}
+
+class HubOpenListBrowseResult {
+  const HubOpenListBrowseResult({
+    required this.path,
+    required this.rootPath,
+    this.entries = const <HubOpenListEntry>[],
+  });
+
+  final String path;
+  final String rootPath;
+  final List<HubOpenListEntry> entries;
+
+  factory HubOpenListBrowseResult.fromJson(Map<String, dynamic> json) {
+    final rawEntries = json['entries'];
+    return HubOpenListBrowseResult(
+      path: _optStr(json['path']) ?? '/',
+      rootPath: _optStr(json['rootPath']) ?? '/',
+      entries: rawEntries is List<dynamic>
+          ? rawEntries
+              .whereType<Map<String, dynamic>>()
+              .map(HubOpenListEntry.fromJson)
+              .toList(growable: false)
+          : const <HubOpenListEntry>[],
+    );
+  }
+}
+
+class HubOpenListEpisode {
+  const HubOpenListEpisode({
+    required this.name,
+    required this.path,
+    this.size = 0,
+    this.season,
+    this.episode,
+    required this.label,
+    this.hasSubtitle = false,
+  });
+
+  final String name;
+  final String path;
+  final int size;
+  final int? season;
+  final int? episode;
+  final String label;
+  final bool hasSubtitle;
+
+  factory HubOpenListEpisode.fromJson(Map<String, dynamic> json) {
+    return HubOpenListEpisode(
+      name: _optStr(json['name']) ?? '',
+      path: _optStr(json['path']) ?? '',
+      size: _optInt(json['size']) ?? 0,
+      season: _optInt(json['season']),
+      episode: _optInt(json['episode']),
+      label: _optStr(json['label']) ?? _optStr(json['name']) ?? '',
+      hasSubtitle: json['hasSubtitle'] == true,
+    );
+  }
+}
+
+class HubOpenListPlayback {
+  const HubOpenListPlayback({
+    required this.filePath,
+    required this.fileName,
+    required this.playUrl,
+    required this.iinaUrl,
+    this.subtitleUrl,
+    this.subtitleName,
+    this.size = 0,
+    this.isDirSource = false,
+    this.season,
+    this.episode,
+    this.episodes = const <HubOpenListEpisode>[],
+    this.itemId,
+    this.title,
+  });
+
+  final String filePath;
+  final String fileName;
+  final String playUrl;
+  final String iinaUrl;
+  final String? subtitleUrl;
+  final String? subtitleName;
+  final int size;
+  final bool isDirSource;
+  final int? season;
+  final int? episode;
+  final List<HubOpenListEpisode> episodes;
+  final String? itemId;
+  final String? title;
+
+  factory HubOpenListPlayback.fromJson(Map<String, dynamic> json) {
+    final rawEps = json['episodes'];
+    return HubOpenListPlayback(
+      filePath: _optStr(json['filePath']) ?? '',
+      fileName: _optStr(json['fileName']) ?? '',
+      playUrl: _optStr(json['playUrl']) ?? '',
+      iinaUrl: _optStr(json['iinaUrl']) ?? '',
+      subtitleUrl: _optStr(json['subtitleUrl']),
+      subtitleName: _optStr(json['subtitleName']),
+      size: _optInt(json['size']) ?? 0,
+      isDirSource: json['isDirSource'] == true,
+      season: _optInt(json['season']),
+      episode: _optInt(json['episode']),
+      episodes: rawEps is List<dynamic>
+          ? rawEps
+              .whereType<Map<String, dynamic>>()
+              .map(HubOpenListEpisode.fromJson)
+              .toList(growable: false)
+          : const <HubOpenListEpisode>[],
+      itemId: _optStr(json['itemId']),
+      title: _optStr(json['title']),
+    );
+  }
+}
+
+class HubOpenListMergedEntry {
+  const HubOpenListMergedEntry({
+    required this.path,
+    required this.item,
+    this.replacedWatchSource = false,
+  });
+
+  final String path;
+  final HubItemSummary item;
+  final bool replacedWatchSource;
+
+  factory HubOpenListMergedEntry.fromJson(Map<String, dynamic> json) {
+    final rawItem = json['item'];
+    return HubOpenListMergedEntry(
+      path: _optStr(json['path']) ?? '',
+      item: HubItemSummary.fromJson(
+        rawItem is Map<String, dynamic> ? rawItem : const <String, dynamic>{},
+      ),
+      replacedWatchSource: json['replacedWatchSource'] == true,
+    );
+  }
+}
+
+class HubOpenListSkippedEntry {
+  const HubOpenListSkippedEntry({
+    required this.path,
+    required this.itemId,
+    required this.title,
+    this.reason = 'same_path',
+    this.existingWatchSource,
+  });
+
+  final String path;
+  final String itemId;
+  final String title;
+  final String reason; // 'same_path' | 'watch_source_conflict'
+  final HubWatchSource? existingWatchSource;
+
+  bool get isWatchSourceConflict => reason == 'watch_source_conflict';
+
+  factory HubOpenListSkippedEntry.fromJson(Map<String, dynamic> json) {
+    final rawWs = json['existingWatchSource'];
+    return HubOpenListSkippedEntry(
+      path: _optStr(json['path']) ?? '',
+      itemId: _optStr(json['itemId']) ?? '',
+      title: _optStr(json['title']) ?? '',
+      reason: _optStr(json['reason']) ?? 'same_path',
+      existingWatchSource: rawWs is Map<String, dynamic>
+          ? HubWatchSource.fromJson(rawWs)
+          : null,
+    );
+  }
+}
+
+class HubOpenListImportResult {
+  const HubOpenListImportResult({
+    this.imported = const <HubItemSummary>[],
+    this.merged = const <HubOpenListMergedEntry>[],
+    this.skipped = const <HubOpenListSkippedEntry>[],
+    int? skippedCount,
+    this.errors = const <String>[],
+  }) : _skippedCount = skippedCount;
+
+  final List<HubItemSummary> imported;
+  final List<HubOpenListMergedEntry> merged;
+  final List<HubOpenListSkippedEntry> skipped;
+  final int? _skippedCount;
+  int get skippedCount => _skippedCount ?? skipped.length;
+  final List<String> errors;
+
+  factory HubOpenListImportResult.fromJson(Map<String, dynamic> json) {
+    final rawImp = json['imported'];
+    final rawMerged = json['merged'];
+    final rawSkip = json['skipped'];
+    final rawErr = json['errors'];
+    final skippedList = rawSkip is List<dynamic>
+        ? rawSkip
+            .whereType<Map<String, dynamic>>()
+            .map(HubOpenListSkippedEntry.fromJson)
+            .toList(growable: false)
+        : const <HubOpenListSkippedEntry>[];
+    return HubOpenListImportResult(
+      imported: rawImp is List<dynamic>
+          ? rawImp
+              .whereType<Map<String, dynamic>>()
+              .map(HubItemSummary.fromJson)
+              .toList(growable: false)
+          : const <HubItemSummary>[],
+      merged: rawMerged is List<dynamic>
+          ? rawMerged
+              .whereType<Map<String, dynamic>>()
+              .map(HubOpenListMergedEntry.fromJson)
+              .toList(growable: false)
+          : const <HubOpenListMergedEntry>[],
+      skipped: skippedList,
+      skippedCount: skippedList.length,
+      errors: rawErr is List<dynamic>
+          ? rawErr
+              .whereType<Map<String, dynamic>>()
+              .map((e) => _optStr(e['error']) ?? _optStr(e['path']) ?? '导入失败')
+              .toList(growable: false)
+          : const <String>[],
+    );
+  }
+}
+
+class HubMergeResult {
+  const HubMergeResult({
+    required this.detail,
+    required this.mergedFromId,
+    this.movedParticipants = 0,
+    this.movedNotes = 0,
+    this.movedPlots = 0,
+    this.movedActivityLinks = 0,
+  });
+
+  final HubItemDetail detail;
+  final String mergedFromId;
+  final int movedParticipants;
+  final int movedNotes;
+  final int movedPlots;
+  final int movedActivityLinks;
+
+  factory HubMergeResult.fromJson(Map<String, dynamic> json) {
+    final rawDetail = json['detail'];
+    final rawMoved = json['moved'];
+    final moved = rawMoved is Map<String, dynamic> ? rawMoved : const <String, dynamic>{};
+    return HubMergeResult(
+      detail: HubItemDetail.fromJson(
+        rawDetail is Map<String, dynamic> ? rawDetail : const <String, dynamic>{},
+      ),
+      mergedFromId: _optStr(json['mergedFromId']) ?? '',
+      movedParticipants: _optInt(moved['participants']) ?? 0,
+      movedNotes: _optInt(moved['notes']) ?? 0,
+      movedPlots: _optInt(moved['plots']) ?? 0,
+      movedActivityLinks: _optInt(moved['activityLinks']) ?? 0,
+    );
+  }
+}
+
+String hubFormatBytes(int bytes) {
+  if (bytes <= 0) return '';
+  const kb = 1024;
+  const mb = kb * 1024;
+  const gb = mb * 1024;
+  if (bytes >= gb) return '${(bytes / gb).toStringAsFixed(1)} GB';
+  if (bytes >= mb) return '${(bytes / mb).toStringAsFixed(0)} MB';
+  if (bytes >= kb) return '${(bytes / kb).toStringAsFixed(0)} KB';
+  return '$bytes B';
 }
 
 class HubItemRecord {

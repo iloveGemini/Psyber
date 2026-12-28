@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
-import '../../core/media/desktop_media.dart';
 import '../../core/media/image_picker.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
@@ -12,6 +11,7 @@ import '../../shared/theme.dart';
 import 'book_file_picker.dart';
 import 'book_reader_page.dart';
 import 'hub_models.dart';
+import 'openlist_library_sheet.dart';
 
 /// 「架子」作品详情页（Spec 07 §7.1–7.3：影视 / 音乐 / 书房）。
 class ShelfDetailPage extends StatefulWidget {
@@ -1042,6 +1042,113 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     }
   }
 
+  Future<void> _openMergeItemDialog() async {
+    final detail = _detail;
+    if (detail == null) return;
+    final current = detail.item;
+    if (!current.isScreen && !current.isMusic) return;
+
+    List<HubItemSummary> allCandidates;
+    try {
+      allCandidates = await widget.controller.listHubItems(kind: current.kind, limit: 200);
+    } catch (_) {
+      if (mounted) _toast('拉取同品类条目失败');
+      return;
+    }
+    if (!mounted) return;
+    final others = allCandidates.where((s) => s.item.id != current.id).toList();
+    if (others.isEmpty) {
+      _toast('暂时没有其他可合并的条目');
+      return;
+    }
+
+    int suspectScore(HubItemRecord other) {
+      var score = 0;
+      if (current.externalRef != null &&
+          current.externalRef!.isNotEmpty &&
+          current.externalRef == other.externalRef) {
+        score += 100;
+      }
+      final curTitle = current.title.trim().toLowerCase();
+      final othTitle = other.title.trim().toLowerCase();
+      if (curTitle.isNotEmpty && othTitle.isNotEmpty) {
+        if (curTitle == othTitle) {
+          score += 60;
+        } else if (curTitle.contains(othTitle) || othTitle.contains(curTitle)) {
+          score += 25;
+        }
+      }
+      if (current.year != null && other.year != null && current.year == other.year) {
+        score += 15;
+      }
+      return score;
+    }
+
+    others.sort((a, b) {
+      final sa = suspectScore(a.item);
+      final sb = suspectScore(b.item);
+      if (sa != sb) return sb.compareTo(sa);
+      return b.item.updatedAt.compareTo(a.item.updatedAt);
+    });
+
+    final picked = await showDialog<HubItemSummary>(
+      context: context,
+      builder: (_) => _MergeItemPickerDialog(
+        targetTitle: current.title,
+        candidates: others,
+        suspectScore: suspectScore,
+      ),
+    );
+    if (picked == null || !mounted) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final colors = ctx.colors;
+        return AlertDialog(
+          backgroundColor: colors.letterSurface,
+          title: const Text('确认合并'),
+          content: Text(
+            '将《${picked.item.title}》的双方进度、批注、剧情和缺失片源并入当前《${current.title}》，并移除《${picked.item.title}》。',
+            style: TextStyle(fontSize: 13.5, height: 1.5, color: colors.inkQuiet),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: colors.accent,
+                foregroundColor: colors.onAccent,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('确认合并'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _busyAction = true);
+    try {
+      final res = await widget.controller.mergeHubItems(
+        current.id,
+        sourceItemId: picked.item.id,
+      );
+      if (!mounted) return;
+      if (res != null) {
+        setState(() => _detail = res.detail);
+        _toast('已合并《${picked.item.title}》到当前条目');
+      }
+      await _load(silent: true);
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('合并失败，请稍后重试');
+    } finally {
+      if (mounted) setState(() => _busyAction = false);
+    }
+  }
+
   Future<void> _confirmDeleteItem() async {
     final detail = _detail;
     if (detail == null) return;
@@ -1077,17 +1184,68 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     }
   }
 
-  Future<void> _launchWatchSource(HubItemRecord item) async {
+  Future<void> _launchWatchSource(HubItemRecord item, {String? startCinemaMode}) async {
     final ws = item.watchSource;
     if (ws == null || !ws.canLaunch) return;
-    final res = await DesktopMediaBridge.launchWatchSource(
-      appName: ws.appName,
-      bundleId: ws.bundleId,
-      url: ws.url,
+    final res = await widget.controller.launchHubWatchSource(
+      item,
+      startCinemaMode: startCinemaMode,
     );
     if (!mounted) return;
     if (!res.ok && res.message != null && res.message!.isNotEmpty) {
       _toast(res.message!);
+    }
+  }
+
+  Future<void> _bindOpenListSource() async {
+    final detail = _detail;
+    if (detail == null) return;
+    final picked = await showOpenListLibraryDialog(
+      context,
+      widget.controller,
+      bindMode: true,
+      bindTargetTitle: detail.item.title,
+    );
+    if (picked == null || !mounted) return;
+    try {
+      await widget.controller.patchHubItem(widget.itemId, <String, Object?>{
+        'watchSource': <String, Object?>{
+          'kind': 'openlist',
+          'appName': 'IINA',
+          'bundleId': 'com.colliderli.iina',
+          'openlistPath': picked.path,
+          'openlistIsDir': picked.isDir,
+          'openlistLastFile': null,
+        },
+      });
+      if (!mounted) return;
+      await _load(silent: true);
+      if (mounted) _toast('已绑定 OpenList 片源：${picked.name}');
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (e) {
+      if (mounted) _toast('绑定片源失败：$e');
+    }
+  }
+
+  Future<void> _unbindOpenListSource() async {
+    try {
+      await widget.controller.patchHubItem(widget.itemId, <String, Object?>{
+        'watchSource': <String, Object?>{
+          'openlistPath': null,
+          'openlistIsDir': false,
+          'openlistLastFile': null,
+          'appName': null,
+          'bundleId': null,
+        },
+      });
+      if (!mounted) return;
+      await _load(silent: true);
+      if (mounted) _toast('已解绑 OpenList 片源');
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (e) {
+      if (mounted) _toast('解绑片源失败：$e');
     }
   }
 
@@ -1127,10 +1285,17 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   Widget _buildWatchSourceBar(HubItemDetail detail) {
     final colors = context.colors;
     final ws = detail.item.watchSource;
+    final isOpenList = ws?.isOpenList == true;
     final hasApp = ws?.hasApp == true;
     final hasUrl = ws?.hasUrl == true;
+    final openListDisplay = isOpenList
+        ? 'IINA · OpenList（${ws!.openlistPath!.split('/').where((s) => s.isNotEmpty).lastOrNull ?? ws.openlistPath!}）'
+        : null;
     final labelParts = <String>[
-      if (hasApp) ws!.appName?.trim().isNotEmpty == true ? ws.appName!.trim() : ws.bundleId!,
+      if (openListDisplay != null)
+        openListDisplay
+      else if (hasApp)
+        ws!.appName?.trim().isNotEmpty == true ? ws.appName!.trim() : ws.bundleId!,
       if (hasUrl) '已配链接',
     ];
     final sourceSummary = labelParts.isEmpty ? '暂未记录观看来源' : labelParts.join(' · ');
@@ -1142,65 +1307,191 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: colors.hairline),
       ),
-      child: Row(
-        children: [
-          Icon(
-            PhosphorIconsLight.televisionSimple,
-            size: 17,
-            color: ws?.canLaunch == true ? colors.accent : colors.inkQuiet,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
+      child: isOpenList
+          ? Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  '观看来源',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: colors.inkDeep,
-                  ),
+                Row(
+                  children: [
+                    Icon(
+                      PhosphorIconsLight.hardDrives,
+                      size: 17,
+                      color: colors.accent,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '观看来源',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: colors.inkDeep,
+                            ),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            sourceSummary,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 1),
-                Text(
-                  sourceSummary,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    FilledButton.tonalIcon(
+                      key: const Key('hub_detail_watch_source_launch'),
+                      onPressed: () => unawaited(_launchWatchSource(detail.item)),
+                      icon: const Icon(PhosphorIconsLight.play, size: 13),
+                      label: const Text('IINA 播放', style: TextStyle(fontSize: 12)),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                    FilledButton.icon(
+                      key: const Key('hub_detail_openlist_cowatch'),
+                      onPressed: () => unawaited(
+                        _launchWatchSource(detail.item, startCinemaMode: 'together'),
+                      ),
+                      icon: const Icon(PhosphorIconsLight.filmStrip, size: 13),
+                      label: const Text('一起看', style: TextStyle(fontSize: 12)),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                    if (ws!.openlistIsDir)
+                      OutlinedButton(
+                        key: const Key('hub_detail_openlist_episodes'),
+                        onPressed: () => unawaited(
+                          showOpenListEpisodePickerDialog(context, widget.controller, detail.item),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: const Text('选集', style: TextStyle(fontSize: 12)),
+                      ),
+                    TextButton(
+                      key: const Key('hub_detail_openlist_bind'),
+                      onPressed: () => unawaited(_bindOpenListSource()),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text('换片源', style: TextStyle(fontSize: 12)),
+                    ),
+                    TextButton(
+                      key: const Key('hub_detail_openlist_unbind'),
+                      onPressed: () => unawaited(_unbindOpenListSource()),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text('解绑', style: TextStyle(fontSize: 12)),
+                    ),
+                    TextButton(
+                      key: const Key('hub_detail_watch_source_edit'),
+                      onPressed: () => unawaited(_openEditWatchSourceDialog()),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: Text(
+                        hasUrl ? '编辑链接' : '补充链接',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
                 ),
               ],
+            )
+          : Row(
+              children: [
+                Icon(
+                  PhosphorIconsLight.televisionSimple,
+                  size: 17,
+                  color: ws?.canLaunch == true ? colors.accent : colors.inkQuiet,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '观看来源',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        sourceSummary,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                      ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  key: const Key('hub_detail_openlist_bind'),
+                  onPressed: () => unawaited(_bindOpenListSource()),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('绑定片库', style: TextStyle(fontSize: 12)),
+                ),
+                TextButton(
+                  key: const Key('hub_detail_watch_source_edit'),
+                  onPressed: () => unawaited(_openEditWatchSourceDialog()),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(
+                    hasUrl ? '编辑链接' : '补充链接',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+                if (ws?.canLaunch == true) ...[
+                  const SizedBox(width: 6),
+                  FilledButton.tonalIcon(
+                    key: const Key('hub_detail_watch_source_launch'),
+                    onPressed: () => unawaited(_launchWatchSource(detail.item)),
+                    icon: const Icon(PhosphorIconsLight.play, size: 13),
+                    label: const Text('继续观看', style: TextStyle(fontSize: 12)),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                ],
+              ],
             ),
-          ),
-          TextButton(
-            key: const Key('hub_detail_watch_source_edit'),
-            onPressed: () => unawaited(_openEditWatchSourceDialog()),
-            style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-              minimumSize: Size.zero,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: Text(
-              hasUrl ? '编辑链接' : '补充链接',
-              style: const TextStyle(fontSize: 12),
-            ),
-          ),
-          if (ws?.canLaunch == true) ...[
-            const SizedBox(width: 6),
-            FilledButton.tonalIcon(
-              key: const Key('hub_detail_watch_source_launch'),
-              onPressed: () => unawaited(_launchWatchSource(detail.item)),
-              icon: const Icon(PhosphorIconsLight.play, size: 13),
-              label: const Text('继续观看', style: TextStyle(fontSize: 12)),
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                minimumSize: Size.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-            ),
-          ],
-        ],
-      ),
     );
   }
 
@@ -1226,6 +1517,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
             if (value == 'edit') unawaited(_openEditObjectiveDialog());
             if (value == 'cover') unawaited(_changeCover());
             if (value == 'tmdb') unawaited(_openTmdbPicker());
+            if (value == 'merge') unawaited(_openMergeItemDialog());
             if (value == 'attach_book') unawaited(_attachBookFile());
             if (value == 'reindex_book') unawaited(_reindexBook());
             if (value == 'delete') unawaited(_confirmDeleteItem());
@@ -1241,6 +1533,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
             if (isBook && detail.item.bookHasContent)
               const PopupMenuItem(value: 'reindex_book', child: Text('重新解析章节目录')),
             if (!isMusic && !isBook) const PopupMenuItem(value: 'tmdb', child: Text('换一个 TMDB 匹配')),
+            if (!isBook) const PopupMenuItem(value: 'merge', child: Text('合并重复条目…')),
             const PopupMenuItem(value: 'delete', child: Text('从架子上删除')),
           ],
         ),
@@ -2788,6 +3081,139 @@ class _HubNoteReplyDialogState extends State<_HubNoteReplyDialog> {
           key: widget.submitKey,
           onPressed: () => Navigator.of(context).pop(_ctrl.text),
           child: const Text('贴上去'),
+        ),
+      ],
+    );
+  }
+}
+
+class _MergeItemPickerDialog extends StatefulWidget {
+  const _MergeItemPickerDialog({
+    required this.targetTitle,
+    required this.candidates,
+    required this.suspectScore,
+  });
+
+  final String targetTitle;
+  final List<HubItemSummary> candidates;
+  final int Function(HubItemRecord other) suspectScore;
+
+  @override
+  State<_MergeItemPickerDialog> createState() => _MergeItemPickerDialogState();
+}
+
+class _MergeItemPickerDialogState extends State<_MergeItemPickerDialog> {
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final q = _searchCtrl.text.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? widget.candidates
+        : widget.candidates.where((s) {
+            return s.item.title.toLowerCase().contains(q) ||
+                (s.item.subtitle?.toLowerCase().contains(q) ?? false) ||
+                (s.item.year?.toString().contains(q) ?? false);
+          }).toList();
+    return AlertDialog(
+      backgroundColor: colors.letterSurface,
+      title: Text(
+        '合并重复条目到《${widget.targetTitle}》',
+        style: TextStyle(fontSize: 15.5, color: colors.inkDeep),
+      ),
+      content: SizedBox(
+        width: 440,
+        height: 360,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _searchCtrl,
+              onChanged: (_) => setState(() {}),
+              decoration: const InputDecoration(
+                hintText: '搜索片名 / 副标题 / 年份',
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Expanded(
+              child: filtered.isEmpty
+                  ? Center(
+                      child: Text(
+                        '没有匹配的条目',
+                        style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+                      itemBuilder: (_, idx) {
+                        final entry = filtered[idx];
+                        final item = entry.item;
+                        final isSuspect = widget.suspectScore(item) >= 60;
+                        final metaParts = <String>[
+                          if (item.year != null) '${item.year}',
+                          if (entry.noteCount > 0) '${entry.noteCount} 条批注',
+                          if (entry.plotCount > 0) '${entry.plotCount} 条剧情',
+                          if (item.watchSource != null &&
+                              item.watchSource!.displayLabel.isNotEmpty)
+                            item.watchSource!.displayLabel,
+                        ];
+                        return ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  item.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                                ),
+                              ),
+                              if (isSuspect)
+                                Container(
+                                  margin: const EdgeInsets.only(left: 6),
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: colors.celadonWash,
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '疑似重复',
+                                    style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          subtitle: metaParts.isNotEmpty
+                              ? Text(
+                                  metaParts.join(' · '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
+                                )
+                              : null,
+                          onTap: () => Navigator.of(context).pop(entry),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
         ),
       ],
     );

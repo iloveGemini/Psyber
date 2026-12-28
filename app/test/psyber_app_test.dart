@@ -2312,8 +2312,9 @@ class FakePsyberApiClient implements PsyberApiClient {
     String? status,
     String? actor,
     String? query,
+    int? limit,
   }) async {
-    return hubItems.where((e) {
+    final matched = hubItems.where((e) {
       if (kind != 'all' && e.item.kind != kind) return false;
       if (status != null &&
           e.userParticipant?.status != status &&
@@ -2321,7 +2322,11 @@ class FakePsyberApiClient implements PsyberApiClient {
         return false;
       }
       return true;
-    }).toList(growable: false);
+    });
+    if (limit != null && limit > 0) {
+      return matched.take(limit).toList(growable: false);
+    }
+    return matched.toList(growable: false);
   }
 
   @override
@@ -2403,6 +2408,35 @@ class FakePsyberApiClient implements PsyberApiClient {
   Future<void> deleteHubItem(ConnectionProfile profile, String itemId) async {
     hubItems.removeWhere((e) => e.item.id == itemId);
     hubDetails.remove(itemId);
+  }
+
+  HubMergeResult? fakeHubMergeResult;
+  final List<Map<String, Object?>> mergeHubCalls = <Map<String, Object?>>[];
+
+  @override
+  Future<HubMergeResult> mergeHubItems(
+    ConnectionProfile profile,
+    String targetItemId, {
+    required String sourceItemId,
+    bool? preferSourceWatchSource,
+  }) async {
+    mergeHubCalls.add(<String, Object?>{
+      'targetItemId': targetItemId,
+      'sourceItemId': sourceItemId,
+      'preferSourceWatchSource': preferSourceWatchSource,
+    });
+    hubItems.removeWhere((e) => e.item.id == sourceItemId);
+    hubDetails.remove(sourceItemId);
+    if (fakeHubMergeResult != null) return fakeHubMergeResult!;
+    final detail = hubDetails[targetItemId];
+    if (detail == null) {
+      throw const ApiException(
+        statusCode: 404,
+        code: 'ITEM_NOT_FOUND',
+        message: '找不到目标作品',
+      );
+    }
+    return HubMergeResult(detail: detail, mergedFromId: sourceItemId);
   }
 
   @override
@@ -2565,6 +2599,104 @@ class FakePsyberApiClient implements PsyberApiClient {
   Future<bool> setHubTmdbKey(ConnectionProfile profile, String? key) async {
     hubTmdbKeyConfigured = key != null && key.trim().isNotEmpty;
     return hubTmdbKeyConfigured;
+  }
+
+  HubOpenListConfig fakeOpenListConfig = const HubOpenListConfig();
+  HubOpenListBrowseResult fakeOpenListBrowse = const HubOpenListBrowseResult(
+    path: '/',
+    rootPath: '/',
+  );
+  HubOpenListPlayback? fakeOpenListPlayback;
+  int openListImportCalls = 0;
+  HubOpenListImportResult? fakeOpenListImportResult;
+  bool? lastRecordLastFileArg;
+  Object? fakeOpenListConfigError;
+
+  @override
+  Future<HubOpenListConfig> getHubOpenListConfig(ConnectionProfile profile) async {
+    if (fakeOpenListConfigError != null) throw fakeOpenListConfigError!;
+    return fakeOpenListConfig;
+  }
+
+  @override
+  Future<HubOpenListConfig> updateHubOpenListConfig(
+    ConnectionProfile profile,
+    Map<String, Object?> patch,
+  ) async {
+    fakeOpenListConfig = HubOpenListConfig(
+      enabled: patch['enabled'] is bool ? patch['enabled'] as bool : fakeOpenListConfig.enabled,
+      baseUrl: patch['baseUrl'] is String ? patch['baseUrl'] as String : fakeOpenListConfig.baseUrl,
+      rootPath: patch['rootPath'] is String ? patch['rootPath'] as String : fakeOpenListConfig.rootPath,
+      authMode: patch['authMode'] is String ? patch['authMode'] as String : fakeOpenListConfig.authMode,
+      username: patch['username'] is String ? patch['username'] as String : fakeOpenListConfig.username,
+      timeoutMs: patch['timeoutMs'] is int ? patch['timeoutMs'] as int : fakeOpenListConfig.timeoutMs,
+      tokenConfigured: patch.containsKey('token')
+          ? (patch['token'] is String && (patch['token'] as String).trim().isNotEmpty)
+          : fakeOpenListConfig.tokenConfigured,
+      passwordConfigured: patch.containsKey('password')
+          ? (patch['password'] is String && (patch['password'] as String).isNotEmpty)
+          : fakeOpenListConfig.passwordConfigured,
+    );
+    return fakeOpenListConfig;
+  }
+
+  @override
+  Future<HubOpenListTestResult> testHubOpenListConnection(
+    ConnectionProfile profile, {
+    Map<String, Object?>? draft,
+  }) async {
+    return HubOpenListTestResult(
+      ok: true,
+      rootPath: (draft?['rootPath'] as String?) ?? fakeOpenListConfig.rootPath,
+      userBasePath: '/',
+      itemCount: fakeOpenListBrowse.entries.length,
+    );
+  }
+
+  @override
+  Future<HubOpenListBrowseResult> browseHubOpenList(
+    ConnectionProfile profile, {
+    String? path,
+    bool refresh = false,
+  }) async {
+    return fakeOpenListBrowse;
+  }
+
+  final List<Map<String, Object?>> openListImportPayloads = <Map<String, Object?>>[];
+  HubOpenListImportResult Function(Map<String, Object?> payload)? onOpenListImport;
+
+  @override
+  Future<HubOpenListImportResult> importFromHubOpenList(
+    ConnectionProfile profile,
+    Map<String, Object?> payload,
+  ) async {
+    openListImportCalls += 1;
+    openListImportPayloads.add(Map<String, Object?>.from(payload));
+    if (onOpenListImport != null) return onOpenListImport!(payload);
+    return fakeOpenListImportResult ?? const HubOpenListImportResult();
+  }
+
+  @override
+  Future<HubOpenListPlayback> resolveHubOpenListPlayback(
+    ConnectionProfile profile, {
+    String? itemId,
+    String? path,
+    bool? isDir,
+    String? episodePath,
+    int? season,
+    int? episode,
+    bool? recordLastFile,
+  }) async {
+    lastRecordLastFileArg = recordLastFile;
+    return fakeOpenListPlayback ??
+        HubOpenListPlayback(
+          filePath: episodePath ?? path ?? '/movies/demo.mkv',
+          fileName: 'demo.mkv',
+          playUrl: 'http://127.0.0.1:5244/d/movies/demo.mkv?sign=fake',
+          iinaUrl: 'iina://weblink?url=http%3A%2F%2F127.0.0.1%3A5244%2Fd%2Fmovies%2Fdemo.mkv%3Fsign%3Dfake',
+          itemId: itemId,
+          title: 'Demo',
+        );
   }
 
   @override

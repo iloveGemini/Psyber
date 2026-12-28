@@ -597,9 +597,63 @@ function isGenericOrUtilityTitle(normalized: string): boolean {
   return false;
 }
 
+const URL_EXT_QUERY_RE =
+  /(\.(?:mp4|mkv|avi|mov|rmvb|rm|flv|wmv|webm|m4v|m2ts|mts|ts|mpg|mpeg|vob|3gp|ogv|f4v|asf|divx|iso|flac|mp3|m4a|aac|wav|opus|ogg))[?#].*$/i;
+const SIGNED_QUERY_TAIL_RE =
+  /[?&](?:sign|signature|token|access_token|auth|expires|ossaccesskeyid|x-amz-[a-z0-9-]+)=.*$/i;
+
+function safeDecodePercent(raw: string): string {
+  if (!/%[0-9A-Fa-f]{2}/.test(raw)) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** 剥离 HTTP(S) 直链前缀、查询参数（如 OpenList `?sign=...`）、锚点与 URL 编码，防临时签名落库或破坏片名匹配 */
+function stripUrlNoiseFromTitle(raw: string): { text: string; stripped: boolean } {
+  let t = raw.trim();
+  let stripped = false;
+  if (/^https?:\/\//i.test(t)) {
+    try {
+      const parsed = new URL(t);
+      const lastSeg = parsed.pathname.split("/").filter(Boolean).pop() ?? "";
+      if (lastSeg) {
+        t = lastSeg;
+        stripped = true;
+      }
+    } catch {
+      const noQuery = t.replace(/[?#].*$/, "");
+      const lastSeg = noQuery.split("/").filter(Boolean).pop() ?? "";
+      if (lastSeg) {
+        t = lastSeg;
+        stripped = true;
+      }
+    }
+  }
+  const afterExtQuery = t.replace(URL_EXT_QUERY_RE, "$1");
+  if (afterExtQuery !== t) {
+    t = afterExtQuery;
+    stripped = true;
+  }
+  const afterSignedQuery = t.replace(SIGNED_QUERY_TAIL_RE, "").trim();
+  if (afterSignedQuery && afterSignedQuery !== t) {
+    t = afterSignedQuery;
+    stripped = true;
+  }
+  const decoded = safeDecodePercent(t);
+  if (decoded !== t) {
+    t = decoded;
+    stripped = true;
+  }
+  return { text: t.trim() || raw.trim(), stripped };
+}
+
 function cleanLocalFilenameTitle(text: string): string {
-  let t = text.trim();
-  let hadLocalHint = false;
+  const urlCleaned = stripUrlNoiseFromTitle(text);
+  let t = urlCleaned.text;
+  let hadLocalHint = urlCleaned.stripped;
 
   const strippedPath = t.replace(LOCAL_PATH_SUFFIX_RE, "").trim();
   if (strippedPath !== t) {

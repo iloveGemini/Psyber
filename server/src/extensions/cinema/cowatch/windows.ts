@@ -785,7 +785,7 @@ export function applyWindowSwitch(opts: {
     auto_reset: "🎯 已自动识别到视频窗口",
   };
   const label = reasonLabels[reason] || "🎯 已锁定视频窗口";
-  logFn(`${label}: [${newOwner}] ${newEpTitle} (ID: ${newWin.window_id})`);
+  logFn(`${label}: [${newOwner}] ${cleanEp} (ID: ${newWin.window_id})`);
 
   watcher.compareRefPath = null;
   watcher.lastKfPath = null;

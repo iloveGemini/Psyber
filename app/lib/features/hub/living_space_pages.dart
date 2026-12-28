@@ -10,6 +10,7 @@ import '../../shared/theme.dart';
 import '../chat/widgets/app_drawers.dart';
 import '../music/turntable_player_page.dart';
 import 'book_file_picker.dart';
+import 'openlist_library_sheet.dart';
 import 'shelf_page.dart';
 
 /// Spec 12 §3.1 · 「书架」一级生活空间：
@@ -253,6 +254,10 @@ class _CinemaConsoleBannerState extends State<CinemaConsoleBanner> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _openOpenListLibrary() async {
+    await showOpenListLibraryDialog(context, widget.controller);
   }
 
   @override
@@ -513,6 +518,17 @@ class _CinemaConsoleBannerState extends State<CinemaConsoleBanner> {
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           ),
                         ),
+                      OutlinedButton.icon(
+                        key: const Key('cinema_console_openlist_button'),
+                        onPressed: _busy ? null : () => unawaited(_openOpenListLibrary()),
+                        icon: const Icon(PhosphorIconsLight.hardDrives, size: 14),
+                        label: const Text('片库', style: TextStyle(fontSize: 12.5)),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                      ),
                     ],
                   ),
                 ],
