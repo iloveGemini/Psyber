@@ -118,8 +118,84 @@ const STATIC_PREFIX_PATHS = new Set([
 ]);
 
 export const MAX_TOOL_STEPS = 24;
-const WAKE_SILENT_PREFIX_BUFFER_LEN = 16;
+const DOOR_NOTE_HISTORY_PREFIX = "[我留在门缝下的纸条]";
 const ROLLOVER_RATIO = 0.75;
+
+function matchesPendingDoorNote(
+  candidate: string,
+  pendingDoorNotes?: ReadonlyArray<{ content: string }>,
+): boolean {
+  const cleaned = candidate.trim();
+  if (!cleaned || !pendingDoorNotes || pendingDoorNotes.length === 0) return false;
+  return pendingDoorNotes.some((n) => {
+    const nc = n.content.trim();
+    return nc.length > 0 && cleaned === nc;
+  });
+}
+
+export function isSilentWakeModelOutput(
+  rawText: string,
+  pendingDoorNotes?: ReadonlyArray<{ content: string }>,
+): boolean {
+  const trimmed = rawText.trim();
+  if (trimmed === "[SILENT]") return true;
+  if (trimmed.startsWith("[SILENT]")) {
+    const rest = trimmed.slice("[SILENT]".length).trim();
+    if (!rest) return true;
+    if (rest.startsWith(DOOR_NOTE_HISTORY_PREFIX)) {
+      return matchesPendingDoorNote(
+        rest.slice(DOOR_NOTE_HISTORY_PREFIX.length),
+        pendingDoorNotes,
+      );
+    }
+    return matchesPendingDoorNote(rest, pendingDoorNotes);
+  }
+  if (trimmed.startsWith(DOOR_NOTE_HISTORY_PREFIX)) {
+    return matchesPendingDoorNote(
+      trimmed.slice(DOOR_NOTE_HISTORY_PREFIX.length),
+      pendingDoorNotes,
+    );
+  }
+  return false;
+}
+
+function couldBeSilentWakePrefix(
+  rawText: string,
+  pendingDoorNotes?: ReadonlyArray<{ content: string }>,
+): boolean {
+  const trimmed = rawText.trimStart();
+  if ("[SILENT]".startsWith(trimmed)) return true;
+
+  const hasPendingDoorNotes = (pendingDoorNotes?.length ?? 0) > 0;
+  const matchesPendingPrefix = (candidate: string): boolean => {
+    if (!hasPendingDoorNotes || !pendingDoorNotes) return false;
+    const prefix = candidate.trimStart().trimEnd();
+    if (!prefix) return true;
+    return pendingDoorNotes.some((n) => {
+      const nc = n.content.trim();
+      return nc.length > 0 && nc.startsWith(prefix);
+    });
+  };
+
+  if (trimmed.startsWith("[SILENT]")) {
+    const rest = trimmed.slice("[SILENT]".length).trimStart();
+    if (!rest) return true;
+    if (!hasPendingDoorNotes) return false;
+    if (DOOR_NOTE_HISTORY_PREFIX.startsWith(rest)) return true;
+    if (rest.startsWith(DOOR_NOTE_HISTORY_PREFIX)) {
+      return matchesPendingPrefix(rest.slice(DOOR_NOTE_HISTORY_PREFIX.length));
+    }
+    return matchesPendingPrefix(rest);
+  }
+
+  if (hasPendingDoorNotes) {
+    if (DOOR_NOTE_HISTORY_PREFIX.startsWith(trimmed)) return true;
+    if (trimmed.startsWith(DOOR_NOTE_HISTORY_PREFIX)) {
+      return matchesPendingPrefix(trimmed.slice(DOOR_NOTE_HISTORY_PREFIX.length));
+    }
+  }
+  return false;
+}
 const DEFAULT_RETRY_DELAYS_MS = [1000, 3000];
 const STICKER_INJECT_LIMIT = 32;
 const STICKER_INJECT_MAX_CHARS = 1200;
@@ -1991,6 +2067,34 @@ export class DirectEngine {
       beforeSeq,
     });
     const pendingToolCalls = new Map<string, ChatToolCall>();
+    // 预扫描已有 leave_door_note 工具调用的轮次：该轮工具参数已完整携带纸条正文，
+    // 回放历史时跳过同轮未撤回的 assistant door_note，避免紧跟 wake [SILENT] 产生连续两条 assistant 消息
+    // （Gemini 会合并相邻 model 消息，进而把 "[SILENT][我留在门缝下的纸条] ..." 当成 few-shot 模仿输出）
+    const turnIdsWithLeaveDoorNote = new Set<string>();
+    for (const ev of sessionEvents) {
+      if (ev.role === "assistant" && ev.kind === "tool_step" && ev.turnId) {
+        const rawCalls = Array.isArray(ev.metadata?.toolCalls) ? ev.metadata.toolCalls : [];
+        const hasLeaveDoorNote = rawCalls.some((tc: unknown) => {
+          if (!tc || typeof tc !== "object") return false;
+          const rec = tc as { name?: unknown; arguments?: unknown };
+          if (rec.name === "leave_door_note") return true;
+          if (
+            (rec.name === "tool_call" || rec.name === "call_tool") &&
+            rec.arguments &&
+            typeof rec.arguments === "object" &&
+            !Array.isArray(rec.arguments) &&
+            (rec.arguments as { name?: unknown }).name === "leave_door_note"
+          ) {
+            return true;
+          }
+          return false;
+        });
+        if (hasLeaveDoorNote) {
+          turnIdsWithLeaveDoorNote.add(ev.turnId);
+        }
+      }
+    }
+
     for (const ev of sessionEvents) {
       if (ev.role === "user" && ev.kind === "wake_trigger") {
         pendingToolCalls.clear();
@@ -2116,6 +2220,14 @@ export class DirectEngine {
           });
         }
       } else if (ev.role === "assistant" && (ev.kind === "chat" || ev.kind === "wake" || ev.kind === "door_note")) {
+        if (
+          ev.kind === "door_note" &&
+          ev.status !== "retracted" &&
+          ev.turnId &&
+          turnIdsWithLeaveDoorNote.has(ev.turnId)
+        ) {
+          continue;
+        }
         pendingToolCalls.clear();
         // 跨轮历史严格剥除 thinking；Psyber自己撤回的消息在自身上下文里保留原话；含内联贴纸分段时还原 [sticker:id]
         const isSilentWake = ev.kind === "wake" && ev.metadata?.silent === true;
@@ -2129,7 +2241,7 @@ export class DirectEngine {
                 ? renderBlocksForHistory(parsedBlocks)
                 : ev.content;
         const baseContent =
-          ev.kind === "door_note" ? `[我留在门缝下的纸条] ${rawBody}` : rawBody;
+          ev.kind === "door_note" ? `${DOOR_NOTE_HISTORY_PREFIX} ${rawBody}` : rawBody;
         const content =
           ev.status === "retracted"
             ? `${baseContent}\n（我后来撤回了这条消息，${userLabel}看不到内容）`
@@ -4418,6 +4530,8 @@ export class DirectEngine {
           let retryableFailure: { code: LlmErrorCode; message: string; retryable: boolean } | undefined;
           let overflowFailure: { code: LlmErrorCode; message: string; retryable: boolean } | undefined;
           let producedOutputInAttempt = false;
+          let stepPendingSilentText = "";
+          let stepSilentChecked = opts.mode !== "wake";
           stepThinkingAcc.reset();
           stepStopReason = undefined;
 
@@ -4465,15 +4579,29 @@ export class DirectEngine {
               stepText += chunk.delta;
               rawFullText += chunk.delta;
               if (streamStarted) {
-                emitParsedPieces(stickerParser.push(chunk.delta), true);
+                if (!stepSilentChecked) {
+                  stepPendingSilentText += chunk.delta;
+                  const couldBeSilent = couldBeSilentWakePrefix(
+                    stepPendingSilentText,
+                    toolCtx.pendingDoorNotes,
+                  );
+                  if (!couldBeSilent) {
+                    stepSilentChecked = true;
+                    const toEmit = stepPendingSilentText;
+                    stepPendingSilentText = "";
+                    emitParsedPieces(stickerParser.push(toEmit), true);
+                  }
+                } else {
+                  emitParsedPieces(stickerParser.push(chunk.delta), true);
+                }
               } else {
                 pendingText += chunk.delta;
-                const trimmed = pendingText.trimStart();
-                const couldBeSilent = "[SILENT]".startsWith(trimmed) || trimmed.startsWith("[SILENT]");
-                if (!couldBeSilent || pendingText.length >= WAKE_SILENT_PREFIX_BUFFER_LEN) {
-                  if (trimmed !== "[SILENT]") {
-                    flushWakeStart();
-                  }
+                const couldBeSilent = couldBeSilentWakePrefix(
+                  pendingText,
+                  toolCtx.pendingDoorNotes,
+                );
+                if (!couldBeSilent) {
+                  flushWakeStart();
                 }
               }
             } else if (chunk.type === "tool_call") {
@@ -4537,6 +4665,18 @@ export class DirectEngine {
               }
               break;
             }
+          }
+
+          if (streamStarted && stepPendingSilentText) {
+            const shouldSuppressSilentStepText =
+              stepToolCalls.length === 0 &&
+              !lastError &&
+              !aborted &&
+              isSilentWakeModelOutput(rawFullText, toolCtx.pendingDoorNotes);
+            if (!shouldSuppressSilentStepText) {
+              emitParsedPieces(stickerParser.push(stepPendingSilentText), true);
+            }
+            stepPendingSilentText = "";
           }
 
           if (streamStarted) {
@@ -5115,7 +5255,7 @@ export class DirectEngine {
         opts.mode === "wake" &&
         !lastError &&
         !aborted &&
-        (rawFullText.trim() === "[SILENT]" ||
+        (isSilentWakeModelOutput(rawFullText, toolCtx.pendingDoorNotes) ||
           (rawFullText.trim() === "" &&
             toolCtx.expressions.length === 0 &&
             shareCount === 0 &&

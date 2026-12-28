@@ -7,6 +7,7 @@ import { MediaStore } from "../src/core/media.ts";
 import {
   DirectEngine,
   formatPrefixDeltaSummary,
+  isSilentWakeModelOutput,
   stripTurnEnvelopeForRecall,
 } from "../src/engine/direct.ts";
 import { HubService } from "../src/extensions/hub/service.ts";
@@ -1069,5 +1070,129 @@ describe("三层 <runtime_context> 拆分 + <turn_event> 信封 + 自定义 core
         process.env.PSYBER_FRESH_BASELINE = prevFreshEnv;
       }
     }
+  });
+
+  test("wake 调用 leave_door_note 后：历史回放不生成相邻两条 assistant，且静默后缀与流式输出均被拦截", async () => {
+    const tCtx = await createTestContext();
+    ctx = tCtx;
+    const chat = new MockChatModel();
+    const tools = new ToolRegistry();
+    const memoryTools = new MemoryTools(tCtx.dataDir, tCtx.index, tCtx.clock);
+    registerCoreTier1Tools(tools, {
+      memoryTools,
+      events: tCtx.events,
+      clock: tCtx.clock,
+      getConfig: () => tCtx.config,
+      saveConfig: async () => {},
+      dataDir: tCtx.dataDir,
+    });
+    const engine = new DirectEngine({
+      dataDir: tCtx.dataDir,
+      events: tCtx.events,
+      memoryIndex: tCtx.index,
+      registry: tools,
+      chatModel: chat,
+      clock: tCtx.clock,
+      promptsDir: PROMPTS_DIR,
+      getConfig: () => tCtx.config,
+    });
+
+    // 1. 第一轮 wake：调用 leave_door_note 后输出正常 [SILENT]，不应向前端推送任何 text_delta
+    const streamed1: string[] = [];
+    chat.queueStream(() => [
+      {
+        type: "tool_call",
+        id: "tc-note-1",
+        name: "tool_call",
+        args: { name: "leave_door_note", arguments: { content: "第一张门缝纸条" } },
+      },
+    ]);
+    chat.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+    const res1 = await engine.runTurn({
+      mode: "wake",
+      wakeReason: "锁屏独处 1",
+      callbacks: {
+        onTextDelta: (d) => streamed1.push(d),
+      },
+    });
+    expect(res1.silent).toBe(true);
+    expect(streamed1).toEqual([]);
+
+    // 2. 第二轮 wake：检查回放给模型的历史消息，确认不会出现连续两条 assistant（[SILENT] + [我留在门缝下的纸条]）
+    //    并模拟模型即便模仿输出 "[SILENT][我留在门缝下的纸条] ..."，也仍应判为静默、不推送 text_delta、不重复落可见 wake 气泡
+    ctx.clock.advance(45 * 60_000);
+    const streamed2: string[] = [];
+    chat.queueStream(() => [
+      {
+        type: "tool_call",
+        id: "tc-note-2",
+        name: "tool_call",
+        args: { name: "leave_door_note", arguments: { content: "趁你刚锁屏，顺手验了货。" } },
+      },
+    ]);
+    chat.queueStream(() => [
+      { type: "text_delta", delta: "[SILENT]" },
+      { type: "text_delta", delta: "[我留在门缝下的纸条] " },
+      { type: "text_delta", delta: "趁你刚锁屏，顺手验了货。" },
+    ]);
+    const res2 = await engine.runTurn({
+      mode: "wake",
+      wakeReason: "锁屏独处 2",
+      callbacks: {
+        onTextDelta: (d) => streamed2.push(d),
+      },
+    });
+
+    // 验证第二轮发给模型的 history 中，没有紧跟在 [SILENT] 后面的冗余 "[我留在门缝下的纸条]" assistant 消息
+    const secondTurnHistory = chat.requests[2]!.messages;
+    const redundantDoorNoteMsg = secondTurnHistory.find(
+      (m) => m.role === "assistant" && typeof m.content === "string" && m.content.includes("[我留在门缝下的纸条]"),
+    );
+    expect(redundantDoorNoteMsg).toBeUndefined();
+    for (let i = 1; i < secondTurnHistory.length; i++) {
+      const prev = secondTurnHistory[i - 1]!;
+      const curr = secondTurnHistory[i]!;
+      const bothPlainAssistant =
+        prev.role === "assistant" &&
+        !prev.toolCalls?.length &&
+        curr.role === "assistant" &&
+        !curr.toolCalls?.length;
+      expect(bothPlainAssistant).toBe(false);
+    }
+
+    // 验证第二轮被正确判为静默，前端零文本流输出，库里只落一条 silent wake + 一条 door_note
+    expect(res2.silent).toBe(true);
+    expect(res2.text).toBe("");
+    expect(streamed2).toEqual([]);
+    const turn2Events = ctx.events
+      .listSessionMessages(engine.getActiveSessionId())
+      .filter((e) => e.turnId === res2.turnId);
+    const wakeEvs = turn2Events.filter((e) => e.kind === "wake");
+    const doorNoteEvs = turn2Events.filter((e) => e.kind === "door_note");
+    expect(wakeEvs).toHaveLength(1);
+    expect(wakeEvs[0]!.content).toBe("[SILENT]");
+    expect(wakeEvs[0]!.metadata?.silent).toBe(true);
+    expect(doorNoteEvs).toHaveLength(1);
+    expect(doorNoteEvs[0]!.content).toBe("趁你刚锁屏，顺手验了货。");
+
+    // 3. 防回归：无匹配 pendingDoorNotes 时，"[SILENT][我留在门缝下的纸条] 新消息" 与 "[SILENT] 算了还是聊两句"
+    //    不得被误吞为静默，且流式输出应正常放行
+    ctx.clock.advance(30 * 60_000);
+    const streamed3: string[] = [];
+    chat.queueStream(() => [
+      { type: "text_delta", delta: "[SILENT]" },
+      { type: "text_delta", delta: "[我留在门缝下的纸条] " },
+      { type: "text_delta", delta: "这是一条新消息" },
+    ]);
+    const res3 = await engine.runTurn({
+      mode: "wake",
+      wakeReason: "锁屏独处 3",
+      callbacks: {
+        onTextDelta: (d) => streamed3.push(d),
+      },
+    });
+    expect(res3.silent).toBe(false);
+    expect(streamed3.join("")).toContain("这是一条新消息");
+    expect(isSilentWakeModelOutput("[SILENT][我留在门缝下的纸条] 未留过的内容", [])).toBe(false);
   });
 });
