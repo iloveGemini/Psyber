@@ -3098,7 +3098,6 @@ class SettingsSnapshot {
     this.cinemaDigestSlot,
     this.decisionSlot,
     this.embeddingSlot,
-    this.rerankerSlot,
     this.imageGenSlot,
     this.thinkingEnabled = true,
     this.thinkingLevel = 'medium',
@@ -3155,7 +3154,6 @@ class SettingsSnapshot {
   final ModelSlotView? cinemaDigestSlot;
   final ModelSlotView? decisionSlot;
   final ModelSlotView? embeddingSlot;
-  final ModelSlotView? rerankerSlot;
   final ModelSlotView? imageGenSlot;
   final bool thinkingEnabled;
   final String thinkingLevel;
@@ -3219,7 +3217,6 @@ class SettingsSnapshot {
       cinemaDigestSlot: cinemaDigestSlot,
       decisionSlot: decisionSlot,
       embeddingSlot: embeddingSlot,
-      rerankerSlot: rerankerSlot,
       imageGenSlot: imageGenSlot,
       thinkingEnabled: thinkingEnabled,
       thinkingLevel: thinkingLevel,
@@ -3376,7 +3373,6 @@ class SettingsSnapshot {
       cinemaDigestSlot: parseSlot('cinema_digest'),
       decisionSlot: parseSlot('decision'),
       embeddingSlot: parseSlot('embedding'),
-      rerankerSlot: parseSlot('reranker'),
       imageGenSlot: parseSlot('image_gen'),
       thinkingEnabled: thinkingEnabled,
       thinkingLevel: thinkingLevel,

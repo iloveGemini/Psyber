@@ -116,7 +116,6 @@ import type { AudioDigestClient } from "./llm/audio_digest.ts";
 import { DynamicMediaDigestClient, type MediaDigestClient } from "./llm/media_digest.ts";
 import { synthesizeLegacyCapabilities } from "./llm/modality_router.ts";
 import { DynamicImageGenClient, type ImageGenClient } from "./llm/image_gen.ts";
-import { DynamicRerankerClient, type RerankerClient } from "./llm/reranker.ts";
 import { DynamicChatModel, type ResolvedByokSlot } from "./llm/router.ts";
 import { findUpcomingCoreDates } from "./memory/dates.ts";
 import { filterActiveStateMarkdown } from "./memory/frontmatter.ts";
@@ -208,8 +207,6 @@ export interface BootOptions {
   decisionClient?: DecisionClient;
   /** 可注入向量嵌入客户端（供离线测试或覆盖配置槽位） */
   embeddingClient?: EmbeddingClient;
-  /** 可注入二阶段精排客户端（供离线测试或覆盖配置槽位） */
-  rerankerClient?: RerankerClient;
   /** 可注入生图模型客户端（供离线测试或覆盖配置槽位） */
   imageGenClient?: ImageGenClient;
   /** 可注入桌面通知发送器，供离线测试阻断系统弹窗 */
@@ -1102,15 +1099,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           getConfig: () => config,
           fetchImpl: opts.fetchImpl,
         }));
-  const rerankerClient: RerankerClient | undefined =
-    opts.rerankerClient ??
-    (opts.chatModel
-      ? undefined
-      : new DynamicRerankerClient({
-          dataDir,
-          getConfig: () => config,
-          fetchImpl: opts.fetchImpl,
-        }));
 
   // 运行时作息与异步队列状态
   let lastBedtimeNightDate = events.getBedtimeNightDate();
@@ -1708,7 +1696,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     db,
     media,
     embedding: embeddingClient,
-    reranker: rerankerClient,
     decisionClient: bedtimeDecisionClient,
     digestModel,
     cinemaDigestModel,

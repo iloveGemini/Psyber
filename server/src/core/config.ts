@@ -51,7 +51,7 @@ export interface RecallMultiHopConfig {
 export interface RecallSensitiveConfig {
   /** 是否允许将 memory/sensitive/ 高敏卡片正文发往外部 Embedding 接口（默认 false：仅走本地 FTS5 关键词 + when_to_recall 按需触发；若部署纯本地向量模型可开启） */
   allowExternalEmbedding: boolean;
-  /** 高敏卡片通过 Decision / Reranker 精排的最低相关性门槛（0..1，默认 0.55，显著高于普通卡 0.30 以防闲聊撞词误揭私事） */
+  /** 高敏卡片通过 Decision 精排的最低相关性门槛（0..1，默认 0.55，显著高于普通卡 0.30 以防闲聊撞词误揭私事） */
   rerankThreshold: number;
   /** 高敏卡片进入本地 FTS5 候选或降级放行的最低归一化分门槛（0..1，默认 0.45，高于普通卡 0.25） */
   ftsMinScore: number;
@@ -144,10 +144,7 @@ export interface RecallConfig {
   ftsMinScore?: number;
   /** 向量粗筛最低余弦相似度门槛（0..1，未配置时开启精排默认 0.25、单阶段默认 0.35；调高减少弱相关向量入池，调低扩大候选覆盖面） */
   embedMinScore?: number;
-  /** 向量可用时是否使用 RRF 将 FTS5 字面命中与向量语义命中混合融合（默认 false，纯向量 + 0.35/0.30 + multiHop 误召更低；若开启混合检索，建议同步收紧门控至 gate=0.45 / rerank=0.40 以压低噪声；FTS5 仍作为向量异常时的降级兜底） */
-  hybridFtsWithEmbedding?: boolean;
-  /** 二阶段独立精排模型（reranker）单次超时阈值（单位：毫秒，默认 3000；调大容忍慢网络但增加延迟，调小更快超时回退） */
-  rerankTimeoutMs?: number;
+
   /** 基于 [[短标题]] 与 Markdown 双链的 1 跳扩展及证据充分性早停配置 */
   multiHop?: RecallMultiHopConfig;
   /** 高敏私密记忆区（memory/sensitive/）的外部向量隔离与高门槛召回策略 */
@@ -175,12 +172,10 @@ export const DEFAULT_RECALL_CONFIG: RecallConfig = {
     threshold: 0.3,
   },
   decisionTimeoutMs: 3000,
-  rerankTimeoutMs: 3000,
   queryWindowTurns: 4,
   candidatePool: 15,
   catalogScanMaxCards: 250,
   ftsMinScore: 0.25,
-  hybridFtsWithEmbedding: false,
   multiHop: {
     enabled: true,
     maxNeighbors: 6,
@@ -315,11 +310,6 @@ export function mergeRecallConfig(
       p?.decisionTimeoutMs,
       DEFAULT_RECALL_CONFIG.decisionTimeoutMs!,
     ),
-    rerankTimeoutMs: pickFinite(
-      b?.rerankTimeoutMs,
-      p?.rerankTimeoutMs,
-      DEFAULT_RECALL_CONFIG.rerankTimeoutMs!,
-    ),
     queryWindowTurns: pickFinite(
       b?.queryWindowTurns,
       p?.queryWindowTurns,
@@ -333,11 +323,6 @@ export function mergeRecallConfig(
     ),
     ftsMinScore: pickFinite(b?.ftsMinScore, p?.ftsMinScore, DEFAULT_RECALL_CONFIG.ftsMinScore!),
     ...(embedMinScore !== undefined ? { embedMinScore } : {}),
-    hybridFtsWithEmbedding: pickBool(
-      b?.hybridFtsWithEmbedding,
-      p?.hybridFtsWithEmbedding,
-      DEFAULT_RECALL_CONFIG.hybridFtsWithEmbedding!,
-    ),
     gate: {
       enabled: pickBool(bGate?.enabled, pGate?.enabled, DEFAULT_RECALL_CONFIG.gate!.enabled),
       threshold: pickFinite(bGate?.threshold, pGate?.threshold, DEFAULT_RECALL_CONFIG.gate!.threshold),
@@ -1136,7 +1121,6 @@ export interface LlmConfig {
     /** 轻量决策门控槽位（推荐 Google gemini-decision-1；用于日/周反思门控及后续按轮召回判定） */
     decision?: ModelRef;
     embedding?: ModelRef;
-    reranker?: ModelRef;
     image_gen?: ModelRef;
   };
   thinking: {

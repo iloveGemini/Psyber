@@ -184,11 +184,16 @@ function sanitizeSettings(
       })),
     };
 
+    const { reranker: _legacyReranker, ...cleanSlots } = (cfg.llm?.slots ?? {}) as Record<
+      string,
+      unknown
+    >;
+
     return {
     timezone: cfg.timezone,
     llm: {
       providers,
-      slots: cfg.llm?.slots ?? {},
+      slots: cleanSlots,
       thinking: {
         enabled: effectiveLevel !== "off",
         level: effectiveLevel,
@@ -632,9 +637,6 @@ function validateRecallPatch(patch: Partial<RecallConfig>): string | null {
   if (patch.decisionTimeoutMs !== undefined && !isNumInRange(patch.decisionTimeoutMs, 200, 60_000)) {
     return "recall.decisionTimeoutMs 须在 200..60000 之间";
   }
-  if (patch.rerankTimeoutMs !== undefined && !isNumInRange(patch.rerankTimeoutMs, 200, 60_000)) {
-    return "recall.rerankTimeoutMs 须在 200..60000 之间";
-  }
   if (patch.queryWindowTurns !== undefined && !isNumInRange(patch.queryWindowTurns, 0, 20)) {
     return "recall.queryWindowTurns 须在 0..20 之间";
   }
@@ -648,9 +650,6 @@ function validateRecallPatch(patch: Partial<RecallConfig>): string | null {
     if (patch[scoreField] !== undefined && !isNumInRange(patch[scoreField], 0, 1)) {
       return `recall.${scoreField} 须在 0..1 之间`;
     }
-  }
-  if (patch.hybridFtsWithEmbedding !== undefined && typeof patch.hybridFtsWithEmbedding !== "boolean") {
-    return "recall.hybridFtsWithEmbedding 须为布尔值";
   }
   if (patch.gate !== undefined) {
     if (!patch.gate || typeof patch.gate !== "object" || Array.isArray(patch.gate)) {
@@ -1942,6 +1941,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.recall && typeof body.recall === "object" && !Array.isArray(body.recall)) {
       cfg.recall = mergeRecallConfig(cfg.recall, body.recall);
+      if (cfg.llm?.slots && "reranker" in (cfg.llm.slots as Record<string, unknown>)) {
+        delete (cfg.llm.slots as Record<string, unknown>).reranker;
+      }
     }
     if (body.radar && typeof body.radar === "object" && !Array.isArray(body.radar)) {
       cfg.radar = mergeRadarConfig(cfg.radar, body.radar);
@@ -2036,6 +2038,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         ...(cfg.llm?.slots ?? {}),
         ...(body.llm.slots ?? {}),
       };
+      delete nextSlots.reranker;
       for (const [k, v] of Object.entries(nextSlots)) {
         if (v === null) {
           delete nextSlots[k];

@@ -8,7 +8,6 @@ import {
   hasPastCallbackCue,
   parseRecallGatePrompt,
   recallMemories,
-  type RerankerClient,
 } from "../src/memory/recall.ts";
 import { readPrompt } from "../src/core/prompts.ts";
 import {
@@ -406,7 +405,7 @@ describe("历史原话证据补充轨（recall.verbatim）", () => {
     expect(hitSeqs.has(fresh2.seq)).toBe(true);
   });
 
-  test("安全红线：无 Decision 裁判或裁判超时绝不降级直塞原话；凭证与 turn_event 信封强制脱敏；Reranker 并发路径同样受控", async () => {
+  test("安全红线：无 Decision 裁判或裁判超时绝不降级直塞原话；凭证与 turn_event 信封强制脱敏", async () => {
     ctx = await createTestContext();
     const baseMs = Date.parse("2026-12-27T16:00:00+08:00");
 
@@ -461,14 +460,8 @@ describe("历史原话证据补充轨（recall.verbatim）", () => {
     expect(timeoutRes.verbatimItems ?? []).toEqual([]);
     expect(timeoutRes.renderedBlock ?? "").not.toContain("[历史原话");
 
-    // 3) 独立 Reranker + Decision 并发路径：单次 Decision 并行评原话，且脱敏剥离 <turn_event> 与明文密钥
+    // 3) Decision 裁判放行原话时，脱敏剥离 <turn_event> 信封与明文密钥
     let decisionCalls = 0;
-    const mockReranker: RerankerClient = {
-      modelKey: "mock:reranker",
-      async rerank(_q, docs) {
-        return docs.map((_, i) => ({ index: i, relevanceScore: 0.8 }));
-      },
-    };
     const passDecision: DecisionClient = {
       async decide(req) {
         decisionCalls++;
@@ -479,21 +472,20 @@ describe("历史原话证据补充轨（recall.verbatim）", () => {
         return { answers };
       },
     };
-    const rerankRes = await recallMemories({
+    const passRes = await recallMemories({
       db: ctx.db,
       dataDir: ctx.dataDir,
       index: ctx.index,
       clock: ctx.clock,
       sessionId: "sess-now-sec",
-      turnId: "t-rerank-ok",
+      turnId: "t-decision-ok",
       query: "昨天聊的青瓷茶壶原话是什么",
-      reranker: mockReranker,
       decisionClient: passDecision,
       promptsDir: PROMPTS_DIR,
     });
     expect(decisionCalls).toBe(1);
-    expect(rerankRes.verbatimItems?.length).toBe(1);
-    const snippet = rerankRes.verbatimItems?.[0]?.snippet ?? "";
+    expect(passRes.verbatimItems?.length).toBe(1);
+    const snippet = passRes.verbatimItems?.[0]?.snippet ?? "";
     expect(snippet).toContain("青瓷茶壶");
     expect(snippet).not.toContain("<turn_event");
     expect(snippet).not.toContain("sk-1234567890abcdef");

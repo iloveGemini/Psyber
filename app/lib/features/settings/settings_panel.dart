@@ -5858,7 +5858,6 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
       addSlot(snap.cinemaDigestSlot);
       addSlot(snap.decisionSlot);
       addSlot(snap.embeddingSlot);
-      addSlot(snap.rerankerSlot);
       addSlot(snap.imageGenSlot);
       for (final f in snap.fallbackSlots) {
         addSlot(f);
@@ -6433,14 +6432,6 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                 subtitle: '记忆向量检索；不配则退回关键词检索',
                 current: snap?.embeddingSlot,
                 emptyLabel: '未配置（关键词检索）',
-              ),
-              Divider(height: 1, color: colors.hairline),
-              buildSlotRow(
-                slotKey: 'reranker',
-                title: 'Rerank',
-                subtitle: '记忆检索结果重排；不配则跳过重排',
-                current: snap?.rerankerSlot,
-                emptyLabel: '未配置',
               ),
               Divider(height: 1, color: colors.hairline),
               buildSlotRow(

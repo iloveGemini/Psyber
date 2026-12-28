@@ -72,7 +72,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
  └────────┴──► notifications ──────────────────────┘
 ```
 
-- `memory/` **绝不依赖** `mood/`、`engine/`、`expression/` 或任何具体扩展，仅通过纯字符串 `activity_hint` 与抽象的 `DecisionClient`/`EmbeddingClient`/`RerankerClient` 端口协作。
+- `memory/` **绝不依赖** `mood/`、`engine/`、`expression/` 或任何具体扩展，仅通过纯字符串 `activity_hint` 与抽象的 `DecisionClient`/`EmbeddingClient` 端口协作。
 - `mood/` **绝不直接读写** `memory/` 磁盘文件，仅通过只读快照产出作息与触发器动作。
 - 入站对外记忆 MCP 服务端适配层（`api/memory_mcp.ts`）位于最外圈 `api/`，只读/常规写入调用 `memory/`、`store/` 与 `core/`，仅在 `memory_replay` 搬家模式下经合法单向依赖调用 `engine/replay_runner.ts`，绝不反向侵入内圈。
 
@@ -105,7 +105,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 
 - **模型槽位与防爆配置**（统一在 `config.json` 配置）：
   - **Ring 1** 仅需落 `chat`（主对话与静默整理共用，保持第一人称一致）与可选 `embedding`（向量召回）；
-  - **Ring 1.5** 扩展 `reranker`、`decision`、独立 `memory_task` 覆盖位、**`digest` 附件摘要槽位**（按能力分档路由图/音/视多模态附件，回复结束后生成文字描述替代历史原件以大幅降低 Token 消耗；后台异步摘要严格要求显式配置不回落 `chat`；详见 Spec 11）、**`fallbacks` 主/备模型降级链**（主模型重试耗尽后自动切换备用模型并在时间线仅于切换点插入 `ModelSwitchDivider`；按候选模型能力对称剥离不支持的多模态块）、**思考深度离散档位**（`thinking.level: "auto" | "off" | "low" | "medium" | "high"`）、**聊天 / 独处双上下文上限**（`contextLimits: { chat, solo }`）与 **`image_gen` 自主生图槽位**（Google 原生生图模型与中转站，严禁隐式回落 `chat`）；历史废弃字段 `slots.vision` 已随 Spec 11 移除；
+  - **Ring 1.5** 扩展 `decision`、独立 `memory_task` 覆盖位、**`digest` 附件摘要槽位**（按能力分档路由图/音/视多模态附件，回复结束后生成文字描述替代历史原件以大幅降低 Token 消耗；后台异步摘要严格要求显式配置不回落 `chat`；详见 Spec 11）、**`fallbacks` 主/备模型降级链**（主模型重试耗尽后自动切换备用模型并在时间线仅于切换点插入 `ModelSwitchDivider`；按候选模型能力对称剥离不支持的多模态块）、**思考深度离散档位**（`thinking.level: "auto" | "off" | "low" | "medium" | "high"`）、**聊天 / 独处双上下文上限**（`contextLimits: { chat, solo }`）与 **`image_gen` 自主生图槽位**（Google 原生生图模型与中转站，严禁隐式回落 `chat`）；历史废弃字段 `slots.vision` 与 `slots.reranker` 已移除；
   - **消耗统计落盘（严守 NG-4）**：每轮助手回复在 `events.metadata.usage` 记录真实输入/输出/缓存读写 Token 与估算费用，仅在设置页独立「消耗统计」视图（及悬停单条消息元数据）中呈现，绝不常驻污染主聊天面。
 - **异常安全降级**：`embedding` 不可用时召回自动降级为 SQLite FTS5；静默整理轮写作阶段遇模型错误或超时时回滚未提交磁盘改动且不推进游标；上下文超阈值（默认 75% 或 `contextLimits.chat`）或用户手动触发「存记忆换段」时**先同步执行 `daily_wrapup` 收尾整理旧会话（前端提示「正在收拢这段记忆…」）再切新 `session_id`**，整理失败保留旧段不硬切防失忆；主对话遇鉴权过期或限流通过 SSE `turn.error` 返回标准错误码并支持原地无痕重试（不重复插入用户消息）。
 

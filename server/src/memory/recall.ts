@@ -8,7 +8,6 @@ import { vagueWhen } from "../core/clock.ts";
 import { DEFAULT_RECALL_CONFIG, mergeRecallConfig, type RecallConfig } from "../core/config.ts";
 import { sanitizeUnicode, type DecisionClient, type DecisionQuestion } from "../core/decision.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
-import type { RerankerClient } from "../core/reranker.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
 import { redactSecrets } from "../core/redact.ts";
 import {
@@ -29,15 +28,12 @@ import {
 } from "./frontmatter.ts";
 import type { CardIndexRow, MemoryIndex } from "./index.ts";
 import {
-  fuseRankListsRrf,
   hasPastCallbackCue,
   loadAliasStopTokens,
   loadEntityDirectMatches,
   matchesTimeFilter,
   parseStructuredTimeFilter,
   type EntityDirectMatch,
-  type RrfFusedItem,
-  type RrfRankList,
   type StructuredTimeFilter,
 } from "./recall_query.ts";
 import {
@@ -78,13 +74,10 @@ export type {
   LessonSituation,
   RecallSituationContext,
   RecalledVerbatim,
-  RerankerClient,
-  RrfFusedItem,
-  RrfRankList,
   StructuredTimeFilter,
   VerbatimCandidate,
 };
-export { fuseRankListsRrf, hasPastCallbackCue, loadEntityDirectMatches, parseStructuredTimeFilter };
+export { hasPastCallbackCue, loadEntityDirectMatches, parseStructuredTimeFilter };
 
 export type RecallTrack =
   | "entity_direct"
@@ -745,7 +738,6 @@ export async function recallMemories(opts: {
   /** 可选：仅启用通过 §3.3 门控准确率验收的互动局面枚举取值（缺省全部启用） */
   enabledLessonSituations?: ReadonlySet<LessonSituation>;
   embedding?: EmbeddingClient;
-  reranker?: RerankerClient;
   decisionClient?: DecisionClient;
   promptsDir?: string;
   charBudget?: number;
@@ -762,11 +754,9 @@ export async function recallMemories(opts: {
   const embedTimeoutMs = clampTimeout(cfg.embedTimeoutMs, 2500);
   const gateEnabled = Boolean(cfg.gate?.enabled && opts.decisionClient);
   const embeddingActive = Boolean(opts.embedding && opts.embedding.isConfigured?.() !== false);
-  const rerankerActive = Boolean(opts.reranker && opts.reranker.isConfigured?.() !== false);
   const gateThreshold = cfg.gate?.threshold ?? 0.35;
   const rerankThreshold = cfg.rerank?.threshold ?? 0.3;
   const decisionTimeoutMs = clampTimeout(cfg.decisionTimeoutMs, 3000);
-  const rerankTimeoutMs = clampTimeout(cfg.rerankTimeoutMs, decisionTimeoutMs);
   const queryWindowTurns = cfg.queryWindowTurns ?? 4;
   const candidatePoolLimit = cfg.candidatePool ?? 15;
   const catalogScanMaxCards = cfg.catalogScanMaxCards ?? 250;
@@ -1936,10 +1926,9 @@ export async function recallMemories(opts: {
     }
   };
 
-  // 配置了向量或独立精排模型时，跳过全卡目录直扫（避免截胡向量/精排路线）；
-  // 未配置二者且活跃热卡 <= catalogScanMaxCards 时启用全卡目录直扫（并叠加点名命中的冷卡与原话切片）绕开 FTS5 字面漏召。
+  // 配置了向量模型时，跳过全卡目录直扫（避免截胡向量路线）；
+  // 未配置向量且活跃热卡 <= catalogScanMaxCards 时启用全卡目录直扫（并叠加点名命中的冷卡与原话切片）绕开 FTS5 字面漏召。
   const canCatalogScan =
-    !rerankerActive &&
     gateEnabled &&
     Boolean(opts.decisionClient) &&
     catalogScanMaxCards > 0 &&
@@ -1956,8 +1945,8 @@ export async function recallMemories(opts: {
     const candidates: CandidateEntry[] = [];
     const selectedPaths = new Set<string>();
 
-    // 有二阶段门控/精排时，将专名命中作为置顶候选送入精排评分，不再绕过门控强行注入
-    if (entityDirectCandidates.length > 0 && (gateEnabled || rerankerActive)) {
+    // 有二阶段 Decision 门控/精排时，将专名命中作为置顶候选送入精排评分，不再绕过门控强行注入
+    if (entityDirectCandidates.length > 0 && gateEnabled) {
       for (const ec of entityDirectCandidates) {
         if (!allowedPaths.has(ec.row.path) || selectedPaths.has(ec.row.path)) continue;
         candidates.push(ec);
@@ -1983,14 +1972,13 @@ export async function recallMemories(opts: {
       }
     }
 
-    // Step 2: 全局相关性召回（优先 Embedding 余弦 + 可选 FTS5 RRF 混合；超时/报错/未配置自动降级纯 FTS5 2-gram）
+    // Step 2: 全局相关性召回（优先纯 Embedding 余弦；超时/报错/未配置自动降级 FTS5 2-gram）
     const remaining = activePool.filter((r) => !selectedPaths.has(r.path) && !recentPaths.has(r.path));
     let usedEmbedding = false;
-    const hasSecondStage = (gateEnabled && !timedOut) || rerankerActive;
+    const hasSecondStage = gateEnabled && !timedOut;
     const globalLimit = hasSecondStage ? Math.max(6, candidatePoolLimit) : 5;
     const embedMinScore =
       cfg.embedMinScore !== undefined ? cfg.embedMinScore : hasSecondStage ? 0.25 : 0.35;
-    const hybridFtsWithEmbedding = cfg.hybridFtsWithEmbedding === true;
 
     const collectFtsHits = () => {
       const ftsHits = index.searchFts(searchQuery, globalLimit + 6, { ...ftsBaseOpts, includeCold: true });
@@ -2110,85 +2098,41 @@ export async function recallMemories(opts: {
           }
         }
 
-        if (hybridFtsWithEmbedding) {
-          // 倒排秩融合（RRF）：偏语义权重 + FTS 最低分/相对分门槛，防止弱字面撞词挤出高相关语义卡
-          const semTop = semScored.slice(0, globalLimit * 2);
-          const ftsWarm = collectFtsHits().filter(
-            (x) =>
-              !x.isCold &&
-              !(x.row.space === "sensitive" && allActive.length >= 10 && x.kwScore < sensitiveFtsMinScore),
-          );
-          const bestFtsKw = ftsWarm.reduce((m, x) => Math.max(m, x.kwScore), 0);
-          const ftsTop = ftsWarm
+        for (const item of semScored.slice(0, globalLimit)) {
+          candidates.push({
+            row: item.row,
+            track: "cross_vector",
+            semScore: item.score,
+            kwScore: 0,
+            rerankScore: null,
+            finalScore: item.score,
+            matchedChunk: item.matchedChunk,
+          });
+          selectedPaths.add(item.row.path);
+        }
+        // 高敏区默认不外发外部 Embedding：仅当本地 FTS5 命中补充最多 2 条进入高门槛精排
+        if (!sensitiveAllowExternalEmbedding) {
+          const localSensitiveHits = collectFtsHits()
             .filter(
-              (x) =>
-                allActive.length < 10 ||
-                (x.kwScore >= ftsMinScore && x.kwScore >= bestFtsKw * 0.6),
+              (item) =>
+                item.row.space === "sensitive" &&
+                (!item.isCold || coldMaxCandidates > 0) &&
+                (allActive.length < 10 || item.kwScore >= sensitiveFtsMinScore) &&
+                !selectedPaths.has(item.row.path),
             )
-            .slice(0, globalLimit);
-          const semByPath = new Map(semTop.map((x) => [x.row.path, x]));
-          const ftsByPath = new Map(ftsTop.map((x) => [x.row.path, x]));
-          const rankedFused = fuseRankListsRrf<CardIndexRow>(
-            [
-              { items: semTop.map((x) => x.row), weight: 1.5 },
-              { items: ftsTop.map((x) => x.row), weight: 0.6 },
-            ],
-            (row) => row.path,
-            { k: 60, limit: globalLimit },
-          );
-          for (const fusedItem of rankedFused) {
-            const semHit = semByPath.get(fusedItem.id);
-            const ftsHit = ftsByPath.get(fusedItem.id);
-            const semScore = semHit?.score ?? 0;
-            const kwScore = ftsHit?.kwScore ?? 0;
-            candidates.push({
-              row: fusedItem.item,
-              track: "cross_vector",
-              semScore,
-              kwScore,
-              rerankScore: null,
-              finalScore: semScore > 0 ? semScore : kwScore,
-              matchedChunk: semHit?.matchedChunk ?? null,
-            });
-            selectedPaths.add(fusedItem.id);
-          }
-        } else {
-          for (const item of semScored.slice(0, globalLimit)) {
+            .slice(0, 2);
+          for (const item of localSensitiveHits) {
             candidates.push({
               row: item.row,
-              track: "cross_vector",
-              semScore: item.score,
-              kwScore: 0,
+              track: item.isCold ? "cold_direct" : "cross_vector",
+              semScore: 0,
+              kwScore: item.kwScore,
               rerankScore: null,
-              finalScore: item.score,
-              matchedChunk: item.matchedChunk,
+              finalScore: item.kwScore,
+              isCold: item.isCold,
+              directTitleHit: item.isCold ? isDirectTitleHit(item.row) : false,
             });
             selectedPaths.add(item.row.path);
-          }
-          // 高敏区默认不外发外部 Embedding：仅当本地 FTS5 命中补充最多 2 条进入高门槛精排
-          if (!sensitiveAllowExternalEmbedding) {
-            const localSensitiveHits = collectFtsHits()
-              .filter(
-                (item) =>
-                  item.row.space === "sensitive" &&
-                  (!item.isCold || coldMaxCandidates > 0) &&
-                  (allActive.length < 10 || item.kwScore >= sensitiveFtsMinScore) &&
-                  !selectedPaths.has(item.row.path),
-              )
-              .slice(0, 2);
-            for (const item of localSensitiveHits) {
-              candidates.push({
-                row: item.row,
-                track: item.isCold ? "cold_direct" : "cross_vector",
-                semScore: 0,
-                kwScore: item.kwScore,
-                rerankScore: null,
-                finalScore: item.kwScore,
-                isCold: item.isCold,
-                directTitleHit: item.isCold ? isDirectTitleHit(item.row) : false,
-              });
-              selectedPaths.add(item.row.path);
-            }
           }
         }
         for (const cc of coldCandidatesAdded) {
@@ -2616,299 +2560,8 @@ export async function recallMemories(opts: {
 
     const lessonDecisionPool = buildLessonDecisionPool(candidates);
 
-    // Step 2.5: 候选池二阶段门控与精排
+    // Step 2.5: 候选池二阶段 Decision 门控与精排
     if (
-      !usedDecisionGate &&
-      rerankerActive &&
-      opts.reranker &&
-      (candidates.length > 0 || (gateEnabled && lessonDecisionPool.length > 0))
-    ) {
-      const regularForRerank =
-        useLessonHints && gateEnabled
-          ? candidates.filter((c) => c.row.space !== "lessons")
-          : candidates;
-      const poolSlice = buildPoolSlice(regularForRerank, candidatePoolLimit);
-      const docTexts: string[] = [];
-      for (const c of poolSlice) {
-        const rawBody = await readCardBody(c.row.path);
-        const chunk = resolveMatchedChunk(c, rawBody);
-        const body = rawBody
-          ? buildFocusedChunkExcerpt({
-              body: rawBody,
-              cardPath: c.row.path,
-              matchedChunk: chunk,
-              maxChars: 650,
-              mode: "gate",
-            })
-          : "";
-        const hint = c.row.when_to_recall ? `\n何时想起：${clipForGate(c.row.when_to_recall, 100)}` : "";
-        docTexts.push(`标题：${c.row.title}${hint}\n正文：${body}`);
-      }
-      const rerankQuery =
-        recentSlice.length > 0
-          ? [
-              ...recentSlice.slice(-2).map((m) => `${m.role}: ${clipForGate(m.content, 160)}`),
-              `user: ${clipForGate(query, 320)}`,
-            ].join("\n")
-          : clipForGate(query, 400);
-
-      const runGateOnly = async () => {
-        if (!(gateEnabled && !timedOut && opts.decisionClient)) return null;
-        const { promptInst, residentBlock } = await getGateBaseContext();
-        const convLines = [
-          ...recentSlice.map((m) => `${m.role}: ${clipForGate(m.content, 200)}`),
-          `user: ${clipForGate(query, 400)}`,
-        ];
-        const gateInputParts = [
-          ...(residentBlock ? [residentBlock] : []),
-          "<conversation>",
-          convLines.join("\n"),
-          "</conversation>",
-        ];
-        const questions: Record<string, DecisionQuestion> = {
-          needs_memory: buildNoulQuestion(promptInst.needsMemory),
-        };
-        if (useLessonHints && lessonDecisionPool.length > 0) {
-          const lessonLines: string[] = [];
-          for (let i = 0; i < lessonDecisionPool.length; i++) {
-            lessonLines.push(await formatLessonGateCardLine(i, lessonDecisionPool[i]!, true));
-            questions[`l${i}`] = buildNoulQuestion(promptInst.lessonRelevance, `[l${i}]`);
-          }
-          gateInputParts.push(
-            renderLessonSituationBlock(baseSituation),
-            "<lesson_candidates>",
-            lessonLines.join("\n\n"),
-            "</lesson_candidates>",
-          );
-        }
-        if ((useLessonHints && lessonDecisionPool.length > 0) || opts.detectSituationStates) {
-          appendSituationStateQuestions(questions, promptInst);
-        }
-        appendVerbatimToDecision(gateInputParts, questions, promptInst);
-        const res = await opts.decisionClient.decide({
-          input: gateInputParts.join("\n"),
-          questions,
-          signal: AbortSignal.timeout(decisionTimeoutMs),
-        });
-        return { res, promptInst, residentBlock, convLines };
-      };
-
-      const [gateOutcome, rerankOutcome] = await Promise.allSettled([
-        runGateOnly(),
-        docTexts.length > 0
-          ? opts.reranker.rerank(rerankQuery, docTexts, {
-              signal: AbortSignal.timeout(rerankTimeoutMs),
-            })
-          : Promise.resolve([]),
-      ]);
-
-      let gateFailed = false;
-      let verbatimLogEntries: RecallLogCandidate[] = [];
-      let gateLessonLogEntries: RecallLogCandidate[] = [];
-      let gateHandledLessons = false;
-      if (gateOutcome.status === "fulfilled" && gateOutcome.value) {
-        const { res: gateRes, promptInst, residentBlock, convLines } = gateOutcome.value;
-        usedDecisionGate = true;
-        const effectiveSituation = resolveEffectiveSituationFromAnswers(gateRes.answers);
-        gateScore = gateRes.answers.needs_memory?.noul ?? 0.5;
-        const allowRegular = gateScore >= gateThreshold || pastCallbackCue;
-        if (gateScore < gateThreshold && pastCallbackCue) {
-          callbackBypassedGate = true;
-        }
-        if (useLessonHints && lessonDecisionPool.length > 0) {
-          gateHandledLessons = true;
-          const scored = scoreLessonsWithEffectiveSituation(
-            lessonDecisionPool,
-            gateRes.answers,
-            effectiveSituation,
-            allowRegular,
-          );
-          let passedLessons = scored.passed;
-          gateLessonLogEntries = scored.logEntries;
-          if (activeLessonRows.length > lessonDecisionPool.length) {
-            const overflowRes = await scoreOverflowSituationLessons(
-              new Set(lessonDecisionPool.map((c) => c.row.path)),
-              effectiveSituation,
-              promptInst,
-              residentBlock,
-              convLines,
-            );
-            if (overflowRes.logEntries.length > 0) {
-              gateLessonLogEntries = [...gateLessonLogEntries, ...overflowRes.logEntries];
-            }
-            if (overflowRes.passed.length > 0) {
-              passedLessons = [...passedLessons, ...overflowRes.passed].sort(
-                (a, b) => b.finalScore - a.finalScore,
-              );
-            }
-          }
-          selectedLessons = passedLessons.slice(0, MAX_LESSON_POOL_PASSED);
-        }
-        if (!allowRegular) {
-          selectedVerbatim = [];
-          if (selectedLessons.length === 0) {
-            return {
-              skipped: true,
-              items: [],
-              verbatimItems: [],
-              ...(detectedSituationStates.mood.length > 0 || detectedSituationStates.situation.length > 0
-                ? { detectedSituationStates }
-                : {}),
-              renderedBlock: null,
-              gateScore,
-              timedOut: false,
-              usedDecisionGate: true,
-            };
-          }
-          selected = [];
-          lastTopCandidates = gateLessonLogEntries
-            .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
-            .slice(0, 8);
-          return null;
-        }
-        verbatimLogEntries = scoreVerbatimFromAnswers(gateRes.answers);
-      } else if (gateOutcome.status === "rejected") {
-        // 门控超时/异常时不绕过门控、也不回落规则/FTS5 胡塞，留空卡片（显式 activityHint 除外）与原话，由轻提醒交主模型自决
-        gateFailed = true;
-        timedOut = true;
-        decisionTimedOut = true;
-        usedDecisionGate = false;
-        selectedVerbatim = [];
-        console.warn(
-          `[psyber] recall needs_memory gate failed/timed out, skipping fallback injection:`,
-          (gateOutcome.reason as Error)?.message ?? String(gateOutcome.reason),
-        );
-        selected = selectExplicitActivityFallback();
-      }
-
-      if (!gateFailed) {
-        if (rerankOutcome.status === "fulfilled") {
-          const orderedItems = [...rerankOutcome.value].sort(
-            (a, b) => b.relevanceScore - a.relevanceScore,
-          );
-          const passed: CandidateEntry[] = [];
-          for (const item of orderedItems) {
-            const c = poolSlice[item.index];
-            if (!c) continue;
-            if (item.relevanceScore >= effectiveRerankThresholdFor(c)) {
-              if (c.row.space === "lessons" && useLessonHints) {
-                const triggers = lessonTriggersByPath.get(c.row.path);
-                // 未开启门控时无法判定 mood/situation，带手写情绪/局面槽位的经验卡不放行（除非用户直接点名标题）
-                const hasUnevaluatedManualState = Boolean(
-                  triggers?.manual?.moods?.length || triggers?.manual?.situations?.length,
-                );
-                if (!usedDecisionGate && hasUnevaluatedManualState && !c.directTitleHit) continue;
-                const match = matchLessonSituationTriggers(triggers, baseSituation, {
-                  explicitActivities,
-                  enforceMoodSituation: false,
-                });
-                if (match.manualBlocked && !c.directTitleHit) continue;
-                passed.push({
-                  ...c,
-                  rerankScore: item.relevanceScore,
-                  finalScore: item.relevanceScore,
-                  manualSlotMatched: match.manualMatched,
-                  explicitActivityMatched: match.explicitActivityMatched,
-                  situationTriggered:
-                    match.manualMatched || match.autoMatched || match.explicitActivityMatched,
-                });
-              } else {
-                passed.push({
-                  ...c,
-                  rerankScore: item.relevanceScore,
-                  finalScore: item.relevanceScore,
-                });
-              }
-            }
-          }
-          if (gateHandledLessons) {
-            selected = passed.filter((c) => c.row.space !== "lessons").slice(0, 5);
-          } else {
-            assignPassedCandidates(passed);
-          }
-          const cardLogEntries = orderedItems
-            .map((item): RecallLogCandidate | null => {
-              const c = poolSlice[item.index];
-              if (!c) return null;
-              return {
-                path: c.row.path,
-                title: c.row.title,
-                track: candidateLogTrack(c.row, c.track),
-                semScore: c.semScore,
-                kwScore: c.kwScore,
-                rerankScore: item.relevanceScore,
-              };
-            })
-            .filter((x): x is RecallLogCandidate => x !== null);
-          lastTopCandidates = [
-            ...cardLogEntries.slice(0, 6),
-            ...gateLessonLogEntries.slice(0, 4),
-            ...verbatimLogEntries.slice(0, 4),
-          ]
-            .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
-            .slice(0, 8);
-          hop0PoolAnchors = orderedItems
-            .map((item) => poolSlice[item.index])
-            .filter((c): c is CandidateEntry => Boolean(c) && !c.isCold)
-            .map((c) => c.row.path)
-            .slice(0, 2);
-        } else {
-          console.warn(
-            `[psyber] recall reranker failed/timed out:`,
-            (rerankOutcome.reason as Error)?.message ?? String(rerankOutcome.reason),
-          );
-          if (gateEnabled && opts.decisionClient) {
-            try {
-              // 若 runGateOnly 已完成原话与经验卡打分则不再重复覆盖，同时独立保留各自候选日志避免互相截断
-              await runDecisionPoolScoring(
-                poolSlice,
-                false,
-                !usedDecisionGate,
-                verbatimLogEntries,
-                gateHandledLessons ? [] : lessonDecisionPool,
-                gateLessonLogEntries,
-              );
-            } catch (decErr) {
-              timedOut = true;
-              decisionTimedOut = true;
-              usedDecisionGate = false;
-              selectedVerbatim = [];
-              console.warn(
-                `[psyber] recall decision fallback after reranker failure also failed, skipping fallback injection:`,
-                (decErr as Error).message,
-              );
-              selected = selectExplicitActivityFallback();
-            }
-          } else {
-            timedOut = true;
-            selectedVerbatim = [];
-            const fallbackRes = applyRuleFallback(candidates);
-            selected = fallbackRes.regular;
-            const filteredRuleLessons: CandidateEntry[] = [];
-            for (const l of fallbackRes.lessons) {
-              const triggers = lessonTriggersByPath.get(l.row.path);
-              const hasUnevaluatedManualState = Boolean(
-                triggers?.manual?.moods?.length || triggers?.manual?.situations?.length,
-              );
-              if (hasUnevaluatedManualState && !l.directTitleHit) continue;
-              const match = matchLessonSituationTriggers(triggers, baseSituation, {
-                explicitActivities,
-                enforceMoodSituation: false,
-              });
-              if (match.manualBlocked && !l.directTitleHit) continue;
-              filteredRuleLessons.push({
-                ...l,
-                manualSlotMatched: match.manualMatched,
-                explicitActivityMatched: match.explicitActivityMatched,
-                situationTriggered:
-                  match.manualMatched || match.autoMatched || match.explicitActivityMatched,
-              });
-            }
-            selectedLessons = filteredRuleLessons.slice(0, MAX_LESSON_HINTS);
-          }
-        }
-      }
-    } else if (
       !usedDecisionGate &&
       gateEnabled &&
       !timedOut &&
@@ -2949,6 +2602,10 @@ export async function recallMemories(opts: {
       const seenRuleLessonPaths = new Set<string>();
       for (const l of fallbackRes.lessons) {
         const triggers = lessonTriggersByPath.get(l.row.path);
+        const hasUnevaluatedManualState = Boolean(
+          triggers?.manual?.moods?.length || triggers?.manual?.situations?.length,
+        );
+        if (hasUnevaluatedManualState && !l.directTitleHit) continue;
         const match = matchLessonSituationTriggers(triggers, baseSituation, {
           explicitActivities,
           enforceMoodSituation: false,
@@ -3077,7 +2734,6 @@ export async function recallMemories(opts: {
     !blankEntityOnly &&
     entityDirectCandidates.length > 0 &&
     !usedDecisionGate &&
-    !rerankerActive &&
     !decisionTimedOut
   ) {
     // 无门控/精排的纯规则模式：专名在前，记忆在后（按 path 去重，总上限保持 5 张）；

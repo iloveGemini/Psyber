@@ -13,7 +13,7 @@
 - **`<dataDir>/config.json`**（不含明文密钥与 OAuth Token，可安全排障/导出）：存放模型槽位映射、Provider 端点、超时与降级策略。
 - **`<dataDir>/credentials.json`**（文件权限强制 `0600`，严禁写入 Git、日志或 SSE）：存放 BYOK API Key 与 `pi-ai` OAuth `access_token` / `refresh_token` / `expires_at`。
 - **对话与工具全链路源头凭证脱敏（`server/src/core/redact.ts`）**：
-  - 用户发送/编辑消息当轮在内存中向主对话模型传原文，但落盘 `events`、生成召回查询（避免写入 `recall_traces` 或外发给 Embedding/Decision/Reranker）、以及发起 `digest` 附件摘要前统一脱敏为 `[已隐藏:<类别>]`；若多步工具中途失败构造 `TurnCheckpoint` 断点快照，构造前同步清洗快照中的全部消息与思考，绝不把明文带入重试；
+  - 用户发送/编辑消息当轮在内存中向主对话模型传原文，但落盘 `events`、生成召回查询（避免写入 `recall_traces` 或外发给 Embedding/Decision）、以及发起 `digest` 附件摘要前统一脱敏为 `[已隐藏:<类别>]`；若多步工具中途失败构造 `TurnCheckpoint` 断点快照，构造前同步清洗快照中的全部消息与思考，绝不把明文带入重试；
   - 助手回复正文、`thinking`、`metadata`（含 `toolCalls`/`journalSteps`/`shares`/`attachmentDigest`）、导入回放与整理话单在入库/喂稿前统一脱敏；实时 SSE 流式分片（`turn.text`/`turn.thinking`）面向当前发消息的用户屏幕不做跨分片滑动窗口脱敏以保零首字延迟，但若当轮涉及脱敏，落盘/出错结束时自动从 `SseHub` 500 帧断线重放缓冲清除该轮流式分片（重连端直接消费已脱敏的 `message.created`）；
   - `ToolRegistry.invoke()` 对非 Tier 1 记忆读取类工具（`bash`、`fs_*`、`web_fetch`、外部 `mcp.*`、`memory_history` 等）的 `output` 以及对外 `/mcp` 的 `memory_history` 输出在返回前即时脱敏。
 
@@ -36,7 +36,6 @@ export interface LlmConfig {
     digest?: ModelRef;          // 可选附件摘要模型（后台异步归档摘要严格要求显式配置不回落 chat；前台同步代理仅在主模型不支持该模态时按 digest -> 显式 memory_task 解析，绝不回落 chat；详见 Spec 11）
     decision?: ModelRef;        // 可选门控/精排/体检雷达分类器槽位（如 gemini-decision-1）
     embedding?: ModelRef;       // 缺省启用 SQLite FTS5 2-gram 纯字面降级
-    reranker?: ModelRef;        // 可选二阶段精排；缺省跳过
     image_gen?: ModelRef;       // 可选自主生图槽位（Google 原生生图模型与中转站；严禁隐式回落 chat）
   };
   thinking: {
@@ -68,14 +67,14 @@ export interface ModelRef {
 | 槽位 / 场景 | 异常类型 | 标准错误码 / 降级行为 |
 | :--- | :--- | :--- |
 | `chat`（主对话） | OAuth 失效 / Key 无效 | SSE 推 `turn.error { code: "AUTH_EXPIRED", retryable: false }`，引导进设置更新凭证 |
-| `chat`（主对话） | 429 限流 / 5xx / 上游异常断流 | 指数退避重试 2 次（`1s`、`3s`）；若配置了 `slots.fallbacks` 则按顺序自动切换备用模型（仅在相对上一条助手回复的模型发生变化时广播 `turn.model_switched`）；全部耗尽、上游非用户中止断流或在工具步骤后空返时均不误落盘未完成步骤，先保存内存检查点再推 `turn.error { code: "RATE_LIMITED" \| "PROVIDER_ERROR", retryable: true }` 并支持客户端原地无痕重试（`POST /turns/:turnId/retry`，含 `reroll` 失败断点续跑，不重复插入用户消息；同一未编辑 `userEventId` 的重试与 `reroll` 复用首轮召回快照并克隆 `recall_traces`，不重复调用 Embedding/Reranker/Decision） |
+| `chat`（主对话） | 429 限流 / 5xx / 上游异常断流 | 指数退避重试 2 次（`1s`、`3s`）；若配置了 `slots.fallbacks` 则按顺序自动切换备用模型（仅在相对上一条助手回复的模型发生变化时广播 `turn.model_switched`）；全部耗尽、上游非用户中止断流或在工具步骤后空返时均不误落盘未完成步骤，先保存内存检查点再推 `turn.error { code: "RATE_LIMITED" \| "PROVIDER_ERROR", retryable: true }` 并支持客户端原地无痕重试（`POST /turns/:turnId/retry`，含 `reroll` 失败断点续跑，不重复插入用户消息；同一未编辑 `userEventId` 的重试与 `reroll` 复用首轮召回快照并克隆 `recall_traces`，不重复调用 Embedding/Decision） |
 | `chat`（主对话） | 上下文接近/超出上限 | **先同步执行 `daily_wrapup` 整理旧段**（期间广播 SSE `turn.rollover { phase: "wrapping", reason }` 供前端显示「正在收拢这段记忆…」），整理成功后再切新 `session_id`（持久化 `active_session`，首轮冻结注入 `<continuity>`）；遇到 `CONTEXT_OVERFLOW` 且当前段存在历史时，完成整理换段后当轮自动重试一次；仅当单轮输入本身超限或整理失败时推 `turn.error { code: "CONTEXT_OVERFLOW", retryable: true }`；75% 换段或手动换段若整理失败则保留原 `session_id` 不硬切防失忆 |
 | `chat`（主对话） | 用户点击中止 | 触发 `AbortController`，落盘已生成的前缀正文（标 `metadata.aborted = true`）并推 `turn.done` |
 | `chat`（主对话） | 输出达到上限截断（`stopReason === "length"`） | 若未产出任何正文、表达或分享（或工具步骤之后的续跑步未产出任何正文），不落盘空白/未完成步骤，保留断点检查点并推 `turn.error { code: "PROVIDER_ERROR", retryable: true }` 提示调大 `maxTokens` 或降低思考深度；若已流式输出部分正文则正常落盘并标 `metadata.truncated = true` |
 | `memory_task`（写作轮） | 写作阶段模型错误 / 超时 / 输出截断（`stopReason === "length"`）或仅输出思考无正文与工具调用 | **严格回滚本次未提交的磁盘改动，不推进 `task_cursors`**，记录告警日志，等待下次触发重试 |
 | `memory_task`（Ring 1.5 复核） | 复核/修订调用超时、报错或 JSON 不可解析 | **非阻塞降级**：仅记录告警日志，**绝不回滚阶段 A 已落盘的合法卡片**，正常提交阶段 A 改动并推进游标 |
 | `decision`（门控/精排/体检雷达） | 显式配置的 `decision` 槽位超时或接口报错（且调用方自身未中止 `signal`） | 若显式配置了不同的 `digest` 轻量槽位，自动降级至 `digest`（`digest-fallback:<provider>/<model>`）完成分类（绝不回落至昂贵 `chat` 槽位）；未配置 `digest` 或调用方自身超时中止时按各调用点平滑降级 |
-| `embedding` / `reranker` | 未配置 / 超时（`embedding > 2500ms`、`reranker > 3000ms`）/ 报错 | Ring 1 静默降级为 SQLite FTS5 2-gram 字面检索或规则/Decision 精排兜底，绝不阻塞主对话 |
+| `embedding` | 未配置 / 超时（`> 2500ms`）/ 报错 | Ring 1 静默降级为全卡目录直扫（小库 + 健康 Decision）或 SQLite FTS5 2-gram 字面检索，绝不阻塞主对话 |
 | `image_gen`（自主生图） | 未配置 / 非 Google Provider / 上游超时（`90s`）或报错 | **严格不回落 `chat` 槽位**；`generate_image` 返回 `{ ok: false, output }` 可读提示（不中断主对话），由 Psyber 自然说明或继续文字回复 |
 
 ---

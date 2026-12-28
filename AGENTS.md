@@ -44,7 +44,7 @@
   - FTS5 全文、向量、过期时间等 SQLite 派生索引必须保证随时可删掉并从 `events` + `memory/` 完整重建。
 - **服务端单向依赖与前后端分离**：严格遵守 `api -> engine -> tools -> memory -> store -> core`，绝不外圈反向污染内圈；客户端（`app/`）只管展示与交互，不复制服务端业务逻辑（如召回打分、权限校验）。
 - **不做过度设计与过早抽象**：对照 [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) §2（Non-Goals）和 Ring 0/1/2 分期，不提前做多租户鉴权中心、商业级分布式集群或未被需求证明的复杂插件框架。每个新增抽象必须能指出当前至少两个真实调用方。
-- **输入边界与容错降级**：外部输入做模式校验，模型与网络调用必须带超时控制（`AbortSignal`）与安全降级（如 `embedding`/`reranker` 不可用时自动降级为 FTS5 + 关键词打分；静默整理轮失败时回滚未提交磁盘改动且不推进游标，防止死锁或丢数据）。
+- **输入边界与容错降级**：外部输入做模式校验，模型与网络调用必须带超时控制（`AbortSignal`）与安全降级（如 `embedding` 不可用时自动降级为全卡目录直扫或 FTS5 + 关键词打分；静默整理轮失败时回滚未提交磁盘改动且不推进游标，防止死锁或丢数据）。
 - **修顺手 bug 的边界**：看到同一改动范围内的明确 bug，直接修复并补验证；超出范围且文档未定方向的内容，先暂停并给出一条首选建议，不擅自扩写。
 
 ## 面向代码小白的说明
@@ -68,7 +68,7 @@
   - `memory/`：5 记忆工具、Markdown 扫描、SQLite 向量/FTS5/过期索引、双轨召回、评测反馈
   - `tools/`：三层工具注册中心（`Registry`）、`tool_search` / `tool_call`、统一权限守卫与审批状态机
   - `expression/`：具身表达工具（`express`）与贴纸包管理（`stickers`）
-  - `llm/`：`@earendil-works/pi-ai` 协议封装、官方 OAuth/BYOK 凭证管理、多槽位模型路由、Embedding/Reranker/Decision 客户端
+  - `llm/`：`@earendil-works/pi-ai` 协议封装、官方 OAuth/BYOK 凭证管理、多槽位模型路由、Embedding/Decision 客户端
   - `engine/`：极薄 Direct Engine（三明治上下文、工具循环与审批挂起、主对话/静默整理/反思/独立梗概/MCP 搬家调度）
   - `mood/`：作息心跳（`circadian.ts`）、自主日程/条件触发器（`schedule.ts`）与周期脉冲唤醒门控（`pulse.ts`）
   - `notifications/`：离线通知 Hub（`NotificationHub` + 桌面通知/Webhook/Bark/ntfy 实现）

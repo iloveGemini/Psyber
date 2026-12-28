@@ -34,7 +34,7 @@
 
 ### Ring 1.5 · 实测驱动的体验深化与独立功能包（主体 ✅ 已落地，剩余 2 项尾项）
 - **✅ 已落地**：
-  - `gists/{days,weeks,months,years}` 四层分形 + 独立纯净梗概轮 `gist_pass`、`reranker` 二阶段精排、`access_count` 召回保活、冷热（`warmth`）与有效性（`status`）解耦、长卡 Markdown 分块检索、手动「存记忆换段」（`/chat/wrap-up`）与评测透明告知；
+  - `gists/{days,weeks,months,years}` 四层分形 + 独立纯净梗概轮 `gist_pass`、Decision 门控精排（原独立 `reranker` 与 RRF 混排已移除）、`access_count` 召回保活、冷热（`warmth`）与有效性（`status`）解耦、长卡 Markdown 分块检索、手动「存记忆换段」（`/chat/wrap-up`）与评测透明告知；
   - **C2.7 写后独立复核与冲突对账**（`server/src/engine/review.ts` + `tidy.ts` 非阻塞阶段 B/C、确定性引用/路径硬过滤、阶段 C 增量隔离回滚、Git Commit 复核后缀、`config.review` 开关与 `PATCH /api/v1/settings` 校验，配合 `memory/radar.ts` 只读雷达与 `disputed` 状态卡保护）；
   - 共享书桌与双向对称抽屉（`Spec 09` 已升级取代旧 `drawer_read`/`drawer_write` 与 `/drawer/:id/open` 强拆）、主动折叠分享卡（`share` + `ShareCard` + `/shares/:id/open`）、关门紧急通道（`urgent: true`）与双人状态签；
   - 静默修对话（`Edit`/`Reroll`/`Version` + 3 秒二步删）与双向社交撤回（`Retract` + `retract_message`）、`SilenceLine`/`FailureLine` 原地重试、手账折卡聚合、`ModelSwitchDivider`、草稿/`⌘V`/短视频 `VideoTile`；

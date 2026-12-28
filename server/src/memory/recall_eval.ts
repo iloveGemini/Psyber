@@ -15,7 +15,6 @@ import {
   type DecisionResponse,
 } from "../core/decision.ts";
 import type { EmbeddingClient, EmbeddingOptions } from "../core/embedding.ts";
-import type { RerankerClient, RerankerOptions, RerankItem } from "../core/reranker.ts";
 import { stripFrontmatter } from "../core/prompts.ts";
 import { effectiveStatus } from "./frontmatter.ts";
 import { MemoryIndex, type CardIndexRow } from "./index.ts";
@@ -99,7 +98,6 @@ export interface EvalVariantSpec {
   recallConfig?: Partial<RecallConfig>;
   useDecisionClient?: boolean;
   useEmbeddingClient?: boolean;
-  useRerankerClient?: boolean;
   /** Spec 14 Slice 3：开启后按每轮历史时间戳构造 `<situation>`（时段 + 工作日/休息日）传入 recallMemories */
   enableSituation?: boolean;
   /** 若不传则使用默认 recallMemories */
@@ -111,7 +109,6 @@ export interface EvalVariantSpec {
     record: GoldRecord;
     decisionClient?: DecisionClient;
     embeddingClient?: EmbeddingClient;
-    rerankerClient?: RerankerClient;
     promptsDir?: string;
   }) => Promise<RecallResult & { timedOut?: boolean }>;
 }
@@ -443,125 +440,6 @@ export class CachedEmbeddingClient implements EmbeddingClient {
     }
 
     return out;
-  }
-}
-
-interface RerankCacheEntry {
-  key: string;
-  results: RerankItem[];
-  cachedAt: string;
-}
-
-/**
- * 磁盘持久化精排缓存（按 modelKey + query + documents 的 SHA-256 键缓存，
- * 避免跨阈值扫描重复请求 Reranker API，自动处理 429/5xx 瞬时退避重试）。
- */
-export class CachedRerankerClient implements RerankerClient {
-  private readonly cache = new Map<string, RerankItem[]>();
-  private loadPromise: Promise<void> | null = null;
-  public hits = 0;
-  public misses = 0;
-
-  constructor(
-    private readonly inner: RerankerClient,
-    private readonly cachePath: string,
-  ) {}
-
-  get modelKey(): string {
-    return this.inner.modelKey;
-  }
-
-  isConfigured(): boolean {
-    return this.inner.isConfigured ? this.inner.isConfigured() : true;
-  }
-
-  private ensureLoaded(): Promise<void> {
-    if (!this.loadPromise) {
-      this.loadPromise = (async () => {
-        try {
-          const raw = await fs.readFile(this.cachePath, "utf8");
-          for (const line of raw.split(/\r?\n/)) {
-            if (!line.trim()) continue;
-            try {
-              const entry = JSON.parse(line) as RerankCacheEntry;
-              if (entry?.key && Array.isArray(entry.results)) {
-                this.cache.set(entry.key, entry.results);
-              }
-            } catch {
-              // 忽略损坏行
-            }
-          }
-        } catch {
-          // 首次无缓存文件
-        }
-      })();
-    }
-    return this.loadPromise;
-  }
-
-  private hashRequest(query: string, documents: string[]): string {
-    return crypto
-      .createHash("sha256")
-      .update(JSON.stringify({ modelKey: this.inner.modelKey, query, documents }))
-      .digest("hex");
-  }
-
-  async rerank(query: string, documents: string[], opts?: RerankerOptions): Promise<RerankItem[]> {
-    if (documents.length === 0) return [];
-    await this.ensureLoaded();
-    const key = this.hashRequest(query, documents);
-    const cached = this.cache.get(key);
-    if (cached) {
-      this.hits++;
-      return opts?.topN ? cached.slice(0, opts.topN) : cached;
-    }
-
-    this.misses++;
-    let results: RerankItem[] | null = null;
-    let lastErr: unknown;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (opts?.signal?.aborted) {
-        throw lastErr ?? new Error("Aborted");
-      }
-      try {
-        results = await this.inner.rerank(query, documents, { signal: opts?.signal });
-        break;
-      } catch (err) {
-        lastErr = err;
-        if (opts?.signal?.aborted) throw err;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          msg.includes("429") ||
-          msg.includes("too_many_requests") ||
-          msg.includes("HTTP 502") ||
-          msg.includes("HTTP 503") ||
-          msg.includes("HTTP 504")
-        ) {
-          const secMatch = /retry in\s+(\d+)\s*s/i.exec(msg);
-          const waitMs = (secMatch ? Number(secMatch[1]) + 2 : (attempt + 1) * 8) * 1000;
-          await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => {
-              opts?.signal?.removeEventListener("abort", onAbort);
-              resolve();
-            }, waitMs);
-            const onAbort = () => {
-              clearTimeout(timer);
-              reject(new Error("Aborted during rerank retry backoff"));
-            };
-            opts?.signal?.addEventListener("abort", onAbort, { once: true });
-          });
-          continue;
-        }
-        throw err;
-      }
-    }
-    if (!results) throw lastErr;
-
-    this.cache.set(key, results);
-    const entry: RerankCacheEntry = { key, results, cachedAt: new Date().toISOString() };
-    await fs.mkdir(path.dirname(this.cachePath), { recursive: true });
-    await fs.appendFile(this.cachePath, JSON.stringify(entry) + "\n", "utf8");
-    return opts?.topN ? results.slice(0, opts.topN) : results;
   }
 }
 
@@ -1646,7 +1524,6 @@ export async function runEvalVariant(opts: {
   gold?: GoldRecord[];
   decisionClient?: DecisionClient;
   embeddingClient?: EmbeddingClient;
-  rerankerClient?: RerankerClient;
   promptsDir?: string;
   saveReport?: boolean;
   /** 可选：判断 YYYY-MM-DD 是否为工作日（供 CLI 注入 ambient 法定节假日表，保持 memory/ 单向依赖） */
@@ -1671,7 +1548,6 @@ export async function runEvalVariant(opts: {
           record: rec,
           decisionClient: opts.variant.useDecisionClient ? opts.decisionClient : undefined,
           embeddingClient: opts.variant.useEmbeddingClient ? opts.embeddingClient : undefined,
-          rerankerClient: opts.variant.useRerankerClient ? opts.rerankerClient : undefined,
           promptsDir: opts.promptsDir,
         });
       } else {
@@ -1713,7 +1589,6 @@ export async function runEvalVariant(opts: {
           recentTurns: rec.recentTurns,
           ...(situation ? { situation } : {}),
           embedding: opts.variant.useEmbeddingClient ? opts.embeddingClient : undefined,
-          reranker: opts.variant.useRerankerClient ? opts.rerankerClient : undefined,
           decisionClient: opts.variant.useDecisionClient ? opts.decisionClient : undefined,
           promptsDir: opts.promptsDir,
           recallConfig: opts.variant.recallConfig,
@@ -1898,7 +1773,6 @@ export async function runMistakesRegression(opts: {
   recallConfig?: Partial<RecallConfig>;
   decisionClient?: DecisionClient;
   embeddingClient?: EmbeddingClient;
-  rerankerClient?: RerankerClient;
   promptsDir?: string;
 }): Promise<MistakesRegressionReport> {
   let mistakes: readonly RecallMistakeRecord[];
@@ -1986,7 +1860,6 @@ export async function runMistakesRegression(opts: {
         query: m.query,
         recentTurns: m.recentTurns,
         embedding: opts.embeddingClient,
-        reranker: opts.rerankerClient,
         decisionClient: opts.decisionClient,
         promptsDir: opts.promptsDir,
         recallConfig: opts.recallConfig,

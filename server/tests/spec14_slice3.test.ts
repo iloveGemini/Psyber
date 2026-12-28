@@ -851,55 +851,24 @@ describe("Spec 14 Slice 3 · Review P1–P3 回归修复", () => {
     );
     expect(mMorn.manualBlocked).toBe(true);
 
-    // 1) reranker 可用但 gate.enabled = false：绝不放行未判 mood 的卡，也不自动 lesson_pin
-    const resRerankOnly = await recallMemories({
+    // 1) gate.enabled = false 规则回退路径：绝不放行未判 mood 的卡或硬事实阻塞的 cowatch 卡，也不自动 lesson_pin
+    const resRuleOnly = await recallMemories({
       db: ctx.db,
       dataDir: ctx.dataDir,
       index: ctx.index,
       clock: ctx.clock,
-      sessionId: "sess-p1-rerank",
-      turnId: "t-p1-rerank-1",
-      query: "晚上心情和聊天随便说说",
-      situation: eveSit,
-      reranker: {
-        modelKey: "mock-rerank",
-        async rerank(_q, docs) {
-          return docs.map((_, index) => ({ index, relevanceScore: 0.92 }));
-        },
-      },
-      recallConfig: {
-        gate: { enabled: false, threshold: 0.35 },
-        rerank: { threshold: 0.3 },
-        lessons: { deliveryMode: "hybrid", directPinThreshold: 0.65, unreadBackoffMin: 30 },
-      },
-    });
-    expect(resRerankOnly.lessonPins).toBeUndefined();
-    expect(resRerankOnly.lessonHints).toBeUndefined();
-
-    // 2) reranker 报错且无 gate：同样过滤掉硬事实阻塞的 cowatch 卡与未判 mood 卡
-    const resRerankFail = await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-p1-fail",
-      turnId: "t-p1-fail-1",
+      sessionId: "sess-p1-rule",
+      turnId: "t-p1-rule-1",
       query: "晚上一起看电影还是心情低落",
       situation: eveSit,
-      reranker: {
-        modelKey: "mock-rerank-fail",
-        async rerank() {
-          throw new Error("rerank timeout");
-        },
-      },
       recallConfig: {
         gate: { enabled: false, threshold: 0.35 },
         rerank: { threshold: 0.3 },
         lessons: { deliveryMode: "hybrid", directPinThreshold: 0.65, unreadBackoffMin: 30 },
       },
     });
-    expect(resRerankFail.lessonPins).toBeUndefined();
-    expect(resRerankFail.lessonHints).toBeUndefined();
+    expect(resRuleOnly.lessonPins).toBeUndefined();
+    expect(resRuleOnly.lessonHints).toBeUndefined();
   });
 
   test("P1.2 默认保持 hint_only；config 白名单枚举集合与单一真相源一致且禁用全部枚举时不发情绪/局面题", async () => {

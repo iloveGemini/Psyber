@@ -51,7 +51,6 @@ import {
   type ProbeCapabilitiesReport,
   type ProbeTargetModality,
 } from "./probe.ts";
-import { buildRerankerClient, isRerankerModelId } from "./reranker.ts";
 
 export type LlmSlotName =
   | "chat"
@@ -60,7 +59,6 @@ export type LlmSlotName =
   | "cinema_digest"
   | "decision"
   | "embedding"
-  | "reranker"
   | "image_gen";
 
 export type ProviderKind = "anthropic" | "openai" | "google" | "google-vertex" | "openrouter" | "openai-compat";
@@ -294,12 +292,6 @@ export function resolveByokSlot(
       return { ok: false, reason: "尚未配置 embedding 向量模型槽位" };
     }
     return resolveModelRef(config, creds, slots.embedding);
-  }
-  if (slot === "reranker") {
-    if (!slots?.reranker?.provider?.trim() || !slots?.reranker?.model?.trim()) {
-      return { ok: false, reason: "尚未配置 reranker 精排模型槽位" };
-    }
-    return resolveModelRef(config, creds, slots.reranker);
   }
   if (slot === "image_gen") {
     if (!slots?.image_gen?.provider?.trim() || !slots?.image_gen?.model?.trim()) {
@@ -951,7 +943,6 @@ export async function discoverProviderModels(
     ...(slots?.cinema_digest ? [slots.cinema_digest] : []),
     ...(slots?.decision ? [slots.decision] : []),
     ...(slots?.embedding ? [slots.embedding] : []),
-    ...(slots?.reranker ? [slots.reranker] : []),
     ...(slots?.image_gen ? [slots.image_gen] : []),
   ];
   for (const ref of configuredRefs) {
@@ -1047,22 +1038,6 @@ export async function testModelConnection(opts: {
         ok: false,
         latencyMs: Date.now() - start,
         error: err instanceof Error ? err.message : "Embedding API 连通测试失败",
-      };
-    }
-  }
-  if (isRerankerModelId(activeSlot.modelId)) {
-    const rerankerClient = buildRerankerClient(activeSlot, opts.fetchImpl);
-    try {
-      const items = await rerankerClient.rerank("ping", ["pong"]);
-      if (items.length === 0) {
-        return { ok: false, latencyMs: Date.now() - start, error: "Reranker 模型返回空结果" };
-      }
-      return { ok: true, latencyMs: Date.now() - start };
-    } catch (err) {
-      return {
-        ok: false,
-        latencyMs: Date.now() - start,
-        error: err instanceof Error ? err.message : "Rerank API 连通测试失败",
       };
     }
   }

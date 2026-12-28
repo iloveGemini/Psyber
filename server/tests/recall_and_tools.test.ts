@@ -565,7 +565,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(legacyParsed.cardRelevance.instructions).toBe("旧版单段卡片 {{card_id}} 指令。");
     expect(legacyParsed.cardRelevance.criteria).toBeUndefined();
 
-    // 6) 批量向量嵌入 + RRF 混合粗筛（纯语义零字面重叠卡与 FTS 字面卡同时进入候选池）
+    // 6) 批量向量嵌入纯向量粗筛（纯语义零字面重叠卡进入候选池）
     await ctx.tools.write(
       "episodes/2026/11/19/ep-semantic.md",
       "---\ntitle: 深夜情绪记录\nkind: episode\ncreated: 2026-11-19\n---\n那天加班到凌晨两点，整个人特别崩溃。\n",
@@ -582,66 +582,23 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
         return texts.map((t) => (t.includes("崩溃") ? new Float32Array([1, 0]) : new Float32Array([0, 1])));
       },
     };
-    const hybridRes = await recallMemories({
+    const embedRes = await recallMemories({
       db: ctx.db,
       dataDir: ctx.dataDir,
       index: ctx.index,
       clock: ctx.clock,
-      sessionId: "sess-hybrid",
-      turnId: "t-hybrid-1",
+      sessionId: "sess-embed-only",
+      turnId: "t-embed-1",
       query: "最近加班快撑不住了",
       embedding: semanticEmbed,
       recallConfig: {
         gate: { enabled: false, threshold: 0.5 },
         catalogScanMaxCards: 0,
         embedMinScore: 0.35,
-        hybridFtsWithEmbedding: true,
       },
     });
     expect(batchCalls).toBe(1);
-    expect(hybridRes.items.some((i) => i.path === "episodes/2026/11/19/ep-semantic.md")).toBe(true);
-
-    // 7) 独立 Reranker 与 Decision needs_memory 门控并行：门控只发 needs_memory 一题，Reranker 精准打分过滤
-    let gateQuestionKeys: string[] = [];
-    const gateOnlyDecision = {
-      async decide(req: { input: string; questions: Record<string, DecisionQuestion> }) {
-        gateQuestionKeys = Object.keys(req.questions);
-        return { answers: { needs_memory: { noul: 0.88 } }, backend: "mock-gate" };
-      },
-    };
-    const mockReranker = {
-      modelKey: "mock:qwen3-reranker",
-      async rerank(_q: string, docs: string[]) {
-        return docs.map((d, index) => ({
-          index,
-          relevanceScore: d.includes("深夜情绪记录") ? 0.94 : 0.05,
-        }));
-      },
-    };
-    const rerankedRes = await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-rerank-parallel",
-      turnId: "t-rerank-1",
-      query: "最近加班快撑不住了",
-      embedding: semanticEmbed,
-      reranker: mockReranker,
-      decisionClient: gateOnlyDecision,
-      promptsDir: PROMPTS_DIR,
-      recallConfig: {
-        gate: { enabled: true, threshold: 0.3 },
-        rerank: { threshold: 0.4 },
-        catalogScanMaxCards: 0,
-        embedMinScore: 0.25,
-        hybridFtsWithEmbedding: false,
-      },
-    });
-    expect(gateQuestionKeys).toEqual(["needs_memory"]);
-    expect(rerankedRes.usedDecisionGate).toBe(true);
-    expect(rerankedRes.items.map((i) => i.path)).toEqual(["episodes/2026/11/19/ep-semantic.md"]);
-    expect(rerankedRes.items[0]?.rerankScore).toBeCloseTo(0.94, 4);
+    expect(embedRes.items.some((i) => i.path === "episodes/2026/11/19/ep-semantic.md")).toBe(true);
 
     // 8) 配置了 embedding 时，即使 catalogScanMaxCards=250 也自动走「纯向量粗筛 + <candidates> 正文摘要联合精排」而非全卡目录直扫
     let vectorGateInput = "";
@@ -859,9 +816,24 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
         authorization: `Bearer ${ctx.authToken}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ recall: { rerankTimeoutMs: -1 } }),
+      body: JSON.stringify({ recall: { decisionTimeoutMs: -1 } }),
     });
     expect(badPatchRes.status).toBe(400);
+
+    // 历史废弃字段（rerankTimeoutMs / hybridFtsWithEmbedding / llm.slots.reranker）静默忽略不报 400
+    const legacyPatchRes = await app.request("/api/v1/settings", {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${ctx.authToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        recall: { rerankTimeoutMs: -1, hybridFtsWithEmbedding: true },
+        llm: { slots: { reranker: { provider: "sf", model: "Qwen/Qwen3-Reranker-8B" } } },
+      }),
+    });
+    expect(legacyPatchRes.status).toBe(200);
+    expect((ctx.config.llm?.slots as Record<string, unknown> | undefined)?.reranker).toBeUndefined();
 
     const okPatchRes = await app.request("/api/v1/settings", {
       method: "PATCH",
@@ -914,42 +886,6 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
       .query("SELECT target_ref FROM card_links WHERE src_path = ?")
       .all("episodes/2026/11/19/ep-v1-old.md") as Array<{ target_ref: string }>;
     expect(oldLinks.map((l) => l.target_ref)).toEqual(["约定原话"]);
-
-    // 4) 未配 embedding 但配了 reranker 且活跃卡 <= 250 时，shouldCatalogScan 不应截胡绕过 reranker
-    let rerankCalled = 0;
-    const gatePassDecision = {
-      async decide(req: { input: string; questions: Record<string, DecisionQuestion> }) {
-        const answers: Record<string, { noul: number }> = {};
-        if ("needs_memory" in req.questions) answers.needs_memory = { noul: 0.9 };
-        for (const k of Object.keys(req.questions)) {
-          if (k === "needs_memory") continue;
-          answers[k] = { noul: k === "c0" ? 0.25 : 0.1 };
-        }
-        return { answers, backend: "mock" };
-      },
-    };
-    const rerankerSpy = {
-      modelKey: "mock:rr",
-      async rerank(_q: string, docs: string[]) {
-        rerankCalled++;
-        return docs.map((_, index) => ({ index, relevanceScore: index === 0 ? 0.85 : 0.1 }));
-      },
-    };
-    const rerankWithoutEmbed = await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-rr-no-emb",
-      turnId: "t-rr-no-emb",
-      query: "约定原话",
-      reranker: rerankerSpy,
-      decisionClient: gatePassDecision,
-      promptsDir: PROMPTS_DIR,
-      recallConfig: { catalogScanMaxCards: 250, multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 } },
-    });
-    expect(rerankCalled).toBe(1);
-    expect(rerankWithoutEmbed.items.length).toBeGreaterThan(0);
 
     // 5) embedding 超时时（<= 250 卡 + 健康 decisionClient）优先回落 catalogScan，且缺文件不拖垮其余卡片、分块落库有检查点
     let missingFileHandled = false;
@@ -1032,7 +968,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     missingFileHandled = savedEmbCount === 16;
     expect(missingFileHandled).toBe(true);
 
-    // 6) candidatePoolLimit 不得挤掉 daily_recent；且 reranker/gate 失败时 applyRuleFallback 守住 0.35 向量门槛
+    // 6) candidatePoolLimit 不得挤掉 daily_recent
     const unitEmbed: EmbeddingClient = {
       modelKey: "mock:unit-vec",
       async embed() {
@@ -1074,37 +1010,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     });
     expect(sawRecentDailyInGate).toBe(true);
 
-    // 7) reranker 门控失败绝不绕过 needs_memory 放行、也不回落规则胡塞（留空卡片+轻提醒）；reranker 失败则回退到 decisionClient 评分与 1 跳
-    const gateRejectFallback = await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-gate-fail",
-      turnId: "t-gate-fail",
-      query: "弱相关测试",
-      embedding: unitEmbed,
-      reranker: {
-        modelKey: "mock:rr-high",
-        async rerank(_q, docs) {
-          return docs.map((_, index) => ({ index, relevanceScore: 0.99 }));
-        },
-      },
-      decisionClient: {
-        async decide() {
-          throw new Error("needs_memory gate timed out");
-        },
-      },
-      promptsDir: PROMPTS_DIR,
-      recallConfig: { catalogScanMaxCards: 0, candidatePool: 30 },
-    });
-    expect(gateRejectFallback.timedOut).toBe(true);
-    expect(gateRejectFallback.usedDecisionGate).toBe(false);
-    expect(gateRejectFallback.items).toEqual([]);
-    expect(gateRejectFallback.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
-    expect(getTurnRecallLog(ctx.db, "t-gate-fail")?.outcome).toBe("decision_timeout");
-
-    // 7b) 有 embedding 粗筛但无独立 reranker 时，候选池 decision 精排超时同样不回退规则塞卡，改为轻提醒
+    // 7b) 有 embedding 粗筛时，候选池 decision 精排超时不回退规则塞卡，改为轻提醒
     const poolDecisionTimeout = await recallMemories({
       db: ctx.db,
       dataDir: ctx.dataDir,
@@ -1154,42 +1060,6 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(embFailThenDecTimeout.items).toEqual([]);
     expect(embFailThenDecTimeout.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
     expect(getTurnRecallLog(ctx.db, "t-emb-cat-dec-timeout")?.outcome).toBe("decision_timeout");
-
-    // 7d) reranker 失败后二次 decision 兜底也失败：同样返回空卡片与轻提醒，且 usedDecisionGate=false
-    const rerankAndDecBothFail = await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-rr-dec-both-fail",
-      turnId: "t-rr-dec-both-fail",
-      query: "旧日记录",
-      embedding: unitEmbed,
-      reranker: {
-        modelKey: "mock:rr-down-2",
-        async rerank() {
-          throw new Error("reranker down");
-        },
-      },
-      decisionClient: {
-        async decide(req) {
-          if (Object.keys(req.questions).some((k) => k.startsWith("c"))) {
-            throw new Error("decision fallback scoring timed out");
-          }
-          return { answers: { needs_memory: { noul: 0.9 } }, backend: "mock" };
-        },
-      },
-      promptsDir: PROMPTS_DIR,
-      recallConfig: {
-        candidatePool: 30,
-        multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
-      },
-    });
-    expect(rerankAndDecBothFail.timedOut).toBe(true);
-    expect(rerankAndDecBothFail.usedDecisionGate).toBe(false);
-    expect(rerankAndDecBothFail.items).toEqual([]);
-    expect(rerankAndDecBothFail.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
-    expect(getTurnRecallLog(ctx.db, "t-rr-dec-both-fail")?.outcome).toBe("decision_timeout");
 
     // 7e) 时间过滤 scoped pass 命中 decision 超时：不得二次请求全量池，fallbackToFull=false
     let scopedDecTimeoutCalls = 0;
@@ -1282,48 +1152,6 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(activityHintTimeout.renderedBlock).toContain(DECISION_TIMEOUT_RECALL_NOTICE);
     expect(getTurnRecallLog(ctx.db, "t-act-dec-timeout")?.outcome).toBe("recalled");
     expect(getTurnRecallLog(ctx.db, "t-act-dec-timeout")?.timedOut).toBe(true);
-
-    let decFallbackSawCardRelevance = false;
-    const rerankFailUsesDecision = await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-rr-fail",
-      turnId: "t-rr-fail",
-      query: "旧日记录",
-      embedding: unitEmbed,
-      reranker: {
-        modelKey: "mock:rr-down",
-        async rerank() {
-          throw new Error("reranker down");
-        },
-      },
-      decisionClient: {
-        async decide(req) {
-          if (Object.keys(req.questions).some((k) => k.startsWith("c"))) {
-            decFallbackSawCardRelevance = true;
-          }
-          const answers: Record<string, { noul: number }> = { needs_memory: { noul: 0.9 } };
-          for (const k of Object.keys(req.questions)) {
-            if (k === "needs_memory") continue;
-            const block = req.input.split("\n\n").find((b) => b.includes(`[${k}]`));
-            answers[k] = { noul: block?.includes("ep-v1-old.md") ? 0.92 : 0.05 };
-          }
-          return { answers, backend: "mock" };
-        },
-      },
-      promptsDir: PROMPTS_DIR,
-      recallConfig: {
-        candidatePool: 30,
-        multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
-      },
-    });
-    expect(decFallbackSawCardRelevance).toBe(true);
-    expect(rerankFailUsesDecision.timedOut).toBe(false);
-    expect(rerankFailUsesDecision.items.map((i) => i.path)).toEqual([
-      "episodes/2026/11/19/ep-v1-old.md",
-    ]);
 
     // 8) hop0PoolAnchors 按首跳分数选锚点并注入 <selected_evidence>；预算已满时早停跳过 1 跳 LLM 调用
     let anchorSawSelectedEvidence = false;

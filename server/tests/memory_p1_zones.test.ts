@@ -272,22 +272,6 @@ describe("P1 · memory/sensitive/ 高敏隔离区（外部向量/雷达/1跳/MCP
       expect(resB.renderedBlock).toContain("[敏感记录·按需轻声对待]");
       expect(embeddedDocTexts.some((t) => t.includes("氯雷他定"))).toBe(false);
 
-      // Case C: 开启 hybridFtsWithEmbedding=true 时，小语料库（<10 张卡）高敏卡依然能进候选池并过 0.55 门槛
-      const resHybrid = await recallMemories({
-        db: ctx.db,
-        dataDir: ctx.dataDir,
-        index: ctx.index,
-        clock: ctx.clock,
-        sessionId: "s-3",
-        turnId: "t-3",
-        query: "春天柏树花粉过敏吃氯雷他定",
-        embedding: mockEmbedding,
-        decisionClient: decisionStrong,
-        promptsDir: PROMPTS_DIR,
-        recallConfig: mergeRecallConfig(undefined, { hybridFtsWithEmbedding: true }),
-      });
-      expect(resHybrid.items.some((i) => i.path === "sensitive/health-allergy.md")).toBe(true);
-
       // Case D: 未配置 Embedding 走全卡直扫（runCatalogScan）时，无关闲聊绝不把未命中高敏卡标题/触发词外发给云端 decisionClient
       const catalogInputs: string[] = [];
       const decisionSpy: DecisionClient = {

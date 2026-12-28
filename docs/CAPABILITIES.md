@@ -98,7 +98,7 @@
 │   · Flutter 记忆星图视图 / [已落地] 历史记忆搬家（replay + memory_replay） │
 │ ┌─────────────────────────────────────────────────────────────────────┐ │
 │ │ Ring 1.5 · 实测驱动的深化与独立功能包（攒够首批真实标注后按需启用）  │ │
-│ │   · [已落Reranker/保活/四层gists] 召回进阶与 [已落] C2.7 复核       │ │
+│ │   · [已落保活/四层gists/Decision精排] 召回进阶与 [已落] C2.7 复核     │ │
 │ │   · [已落地] 上锁抽屉 / 折叠分享卡 / 观影伴看（专题整理待补）/ MCP  │ │
 │ │   · [已落地] Edit/Reroll/Version/Retract / SilenceLine/FailureLine  │ │
 │ │   · [已落地] 紧急通道 / 手动换段 / 草稿/粘图/VideoTile / 双人状态签 │ │
@@ -135,7 +135,7 @@
 | C1.4, C6.2 | `events` 只追加表 + `group_id/version/status`（区分静默修对话 `deleted`/`discarded` 与双向社交撤回 `retracted`）+ `clientMessageId` 幂等 + 原地重试 + 手动换段 + 短视频前端抽帧渲染 + Ring 2 异步语音条 | `MEMORY.md`, `API.md`, `Spec 04` |
 | C1.5 | 声明式 `express` 常驻工具 + `turn.expression` SSE + 共享书桌 `DeskCard`（`turn.desk_card`）+ 抽屉一次性 `ShareCard`（折叠分享与 `share.opened` 拆阅回执）+ Flutter Expression Renderer + `/api/v1/stickers` | `ARCHITECTURE.md`, `API.md`, `Spec 03`, `Spec 09` |
 | C1.6, C6.3 | `door_state` 状态机（5 态 + 门缝留言 + `closed` 态一次性紧急通道）+ 用户双人状态签（心绪与勿扰）+ 双向对称抽屉（`<dataDir>/private/` & `<dataDir>/user_drawer/` + `drawer_access_requests` 查阅请求）+ `DEPARTED.md` | `ARCHITECTURE.md`, `MEMORY.md`, `API.md`, `Spec 03`, `Spec 09` |
-| C2.1–C2.5 | `memory/` Markdown 唯一真相 + 原生 5 文件工具 + `threads`/`entities`/`lessons/REGISTRY.yaml` + 独立静默整理轮 & 独立 `gist_pass` + 双轨/Reranker 召回与降级 + `episodes/` 软淡出与 `core/state.md` `resolved` | `MEMORY.md`, `Spec 02` |
+| C2.1–C2.5 | `memory/` Markdown 唯一真相 + 原生 5 文件工具 + `threads`/`entities`/`lessons/REGISTRY.yaml` + 独立静默整理轮 & 独立 `gist_pass` + 纯向量 + Decision 联合门控召回与降级 + `episodes/` 软淡出与 `core/state.md` `resolved` | `MEMORY.md`, `Spec 02` |
 | C2.6 | `recall_traces` + `recall_feedback` SQLite 表 + 可开关评测浮条（可选透明告知）+ `eval:recall-replay` 离线回放评测 | `MEMORY.md`, `API.md` |
 | C2.7 | `disputed` 状态 + state 卡 tag 重叠机械标记 + 整理轮对账规则 + 独立复核轮（只读、带出处、Psyber自改、非阻塞） | `MEMORY.md`, `Spec 02` |
 | C3.1–C3.7 | 三层工具治理（Tier 1 常驻工具分组冻结 12 基线 / 启用原生联网搜索 13 工具 + `tool_search`/`tool_call` 保 Prompt Cache 零失效）+ `ActivityPlugin`（观影四宫格/角色定妆小抄/分屏网页、RP 同窗舞台、音乐悬浮胶囊）+ MCP 预设 + `media/` 内容寻址仓 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |

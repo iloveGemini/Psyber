@@ -9,7 +9,7 @@
 ## 0. 测试与运维四条铁律
 
 1. **测试 100% 离线，零外部 API 依赖（遵守 `AGENTS.md` 红线）**：
-   - 自动化单测、集成测试与 CI 流程**严禁发起任何外部网络请求**（包括 OpenAI、Anthropic、Google、Embedding / Reranker 服务或外部 Webhook）；
+   - 自动化单测、集成测试与 CI 流程**严禁发起任何外部网络请求**（包括 OpenAI、Anthropic、Google、Embedding / Decision 服务或外部 Webhook）；
    - 所有模型交互均通过确定性内存 Mock 驱动，确保毫秒级极速执行与零 Token 成本，任何网络波动不得造成测试挂起或误报；
    - 试跑与手工集成测试一律使用 `PSYBER_DATA_DIR=~/.psyber/test`，严禁读取正式库作为样本。
 2. **时间判定必须可注入、可快进（时间确定性）**：
@@ -132,21 +132,7 @@ export class MockEmbeddingModel implements EmbeddingClient {
   }
 }
 
-// 3. MockRerankerClient（支持确定性打分与 2500ms 超时降级测试）
-export class MockRerankerClient implements RerankerClient {
-  public failWith?: Error;
-  public customScores?: Record<string, number>;
-
-  async rerank(query: string, docs: Array<{ id: string; text: string }>): Promise<Array<{ id: string; score: number }>> {
-    if (this.failWith) throw this.failWith;
-    return docs.map((d) => ({
-      id: d.id,
-      score: this.customScores?.[d.id] ?? deterministicOverlapScore(query, d.text),
-    }));
-  }
-}
-
-// 4. MockNotificationProvider（通知留痕）
+// 3. MockNotificationProvider（通知留痕）
 export class MockNotificationProvider implements NotificationProvider {
   readonly channel = "mock";
   public readonly sent: Array<{ kind: string; title: string; body: string; turnId?: string }> = [];
@@ -168,7 +154,6 @@ export interface TestContext {
   clock: VirtualClock;
   mockChat: MockChatModel;
   mockEmbedding: MockEmbeddingModel;
-  mockReranker: MockRerankerClient;
   mockNotify: MockNotificationProvider;
   cleanup: () => Promise<void>;
 }
@@ -190,7 +175,6 @@ export async function createTestContext(opts: { timeZone?: string; initialTimeMs
     clock,
     mockChat: new MockChatModel(),
     mockEmbedding: new MockEmbeddingModel(),
-    mockReranker: new MockRerankerClient(),
     mockNotify: new MockNotificationProvider(),
     cleanup: async () => {
       db.close();

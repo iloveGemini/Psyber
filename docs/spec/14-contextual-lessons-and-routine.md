@@ -124,7 +124,7 @@
      ```
    - 若 Psyber 主动调 `read` 读取该卡，工具结果自然进入 Segment 2 历史并常驻整场会话。
 2. **Slice 3 接通 `<situation>` 与槽位后，启用 `hybrid`（高置信静默固化 + 边界 `<lesson_hints>`）**：
-   - **高置信静默固化（`lesson_pin`）触发条件**：当前会话尚未固化该卡，且满足「结构化槽位命中（或显式活动命中）+ `recall-gate` / `reranker` 高分通过（`>= recall.lessons.directPinThreshold`，默认 `0.65`）」，每轮最多静默固化 `2` 张；中置信命中（`[rerankThreshold, directPinThreshold)`）仍走 `<lesson_hints>`；
+   - **高置信静默固化（`lesson_pin`）触发条件**：当前会话尚未固化该卡，且满足「结构化槽位命中（或显式活动命中）+ `recall-gate` 高分通过（`>= recall.lessons.directPinThreshold`，默认 `0.65`）」，每轮最多静默固化 `2` 张；中置信命中（`[rerankThreshold, directPinThreshold)`）仍走 `<lesson_hints>`；
    - **落盘与上下文拼装规则（严防 API 报错与 UI 泄露）**：
      - 写入 `events` 表时使用独立内部 `kind = "lesson_pin"`；
      - **多厂商 API 角色交替安全**：回放组装 Segment 2 时，严禁产生连续两条同 role 消息或非法的中间 `system` 消息——统一合并渲染为**紧邻该轮 `user` 消息的受保护内部前缀块**（`<pinned_lesson path="lessons/...">...</pinned_lesson>`），在 Anthropic / OpenAI / Gemini 所有协议下 100% 合法且保 Append-Only 前缀缓存稳定；

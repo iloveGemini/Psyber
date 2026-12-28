@@ -11,7 +11,7 @@
 `server/src/memory/` 只允许依赖 `server/src/store/` 与 `server/src/core/`，**严禁直接 import `tools/`、`engine/`、`mood/`、`expression/`、`extensions/` 或 `api/`**：
 
 - 原生 5 工具仅从 `memory/tools.ts` 导出纯执行逻辑与参数校验，由 `server/src/tools/` 适配挂载为 `RegisteredTool`；
-- 向量化与精排通过极薄依赖注入接口（`EmbeddingClient`、`RerankerClient`）传入，避免反向依赖 `llm/`；
+- 向量化与决策门控通过极薄依赖注入接口（`EmbeddingClient`、`DecisionClient`）传入，避免反向依赖 `llm/`；
 - 当前时间全部通过 `Clock.now()` 注入，保证虚拟时钟与三时区确定性测试；
 - 活动上下文仅以纯字符串 `{ activityHint?: string; topicHint?: string }` 传入，不感知任何具体 `ActivityPlugin` 实现。
 
@@ -422,7 +422,7 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
 ## 7. 召回管线（Ring 1 极简 3 步召回；Ring 1.5 按真实标注启用进阶公式）
 
 > **Ring 1 极简实现口径（2026-12-27 升级）**：先调用 `expireOverdueStateCards(Clock.now())` 处理历史到期 `state` 卡，过 §7.1 空档短路后执行：① 拼装查询窗口（当前用户消息 + 最近 `queryWindowTurns` 轮对话截断）与常驻核心摘要 `<resident_context>`（`core/{open,state,user,self,glossary}.md` 精简 ≤ 1500 字）；② **端到端长卡 Chunk 分块 + 冷热双轨**：`status: obsolete` 彻底排除出所有自动召回；有效冷卡（显式 `warmth: cold`、历史 `faded`/`resolved`/`archived` 及 >90 天未活跃无保护入链 `episodes/`）跳过 `same_activity`、`daily_recent` 与 1 跳联想，仅当本轮触发**标题直呼**或跨过 `recall.cold` 高门槛语义/FTS 匹配时进入独立点名通道（附 `[冷记忆]` 提示交裁判确认）。向量化与检索按 `server/src/memory/chunks.ts` 切分（正文 ≤ 1000 字单块零膨胀；> 1000 字按 Markdown `##`/`###` 小节与段落分块，约 700 字/块、重叠 ~100 字，按 `chunk_hash` 增量缓存至 `card_embeddings(path, model_key, chunk_index)`），粗筛按卡归并取最高分块，精排喂入「导语 + 命中片段」，注入超预算时聚焦输出「导语 + 命中片段（及读全文提示）」；③ **原话证据补充轨（`server/src/memory/verbatim.ts` + `recall.verbatim`）**：针对记忆卡有损压缩漏记的细粒度原话与归属，基于 `event_fts` 排除当前会话、仅查 `status='active'` 对话并脱敏；采用三层取词（当前 `user` 词优先，借词时优先取紧邻上轮与本会话 `user` 共现词及近 2 轮 `user` 词，防 `assistant` 单方面低频比喻词误触发），执行全库低 DF + 近 14 天局部低 DF 复查与近 7 天保底 2 坑位，按命中发言方动态打包同会话 ≤ 30 分钟的「一问一答」微切片（命中 `assistant` 拼前 1 条 `user`，命中 `user` 拼后 1 条 `assistant`），零额外往返并入当轮 `Decision` 联合精排（独立高门槛 `0.55`、高敏伤痛未主动提及一律判 `false`、无 `Decision` 或超时严格不降级直塞，单轮最多 2 条 / 独立 450 字预算，按 `verbatim:#<seq>` 走 2h 去重与 `recall_traces` 留痕）；④ **轻量 1 跳双链扩展与早停（`recall.multiHop`）**：若门控放行且选卡未满 5 张，查 `card_links` 获取锚点卡的双向热态邻卡（排除冷卡、`obsolete` 与 `sensitive/`；上限 `maxNeighbors=6`）；⑤ 按 `3200` 字符预算截断卡片（原话切片用独立 450 字预算）并写入 `recall_traces`（命中卡片同步刷新 `access_count`/`last_accessed`，使被点名的 90 天旧 `episodes/` 自动回温）。
-> **注**：当前代码（`server/src/memory/chunks.ts`、`embeddings.ts` 与 `recall.ts`）已落地上述主链路；轨道 1 仅按 `activityHint` 或 `threads/REGISTRY.yaml` `triggers` 子串命中热态 `space === thread:<slug>` 直取前 3/4 张；默认 `hybridFtsWithEmbedding: false`；FTS `kwScore` 为 `-rank / (-rank + 1.2)`；Reranker 启用时直接取 `relevanceScore`；`daily_recent` 仅在无门控且轨道 1 未命中时查近 72h 热态 `episodes/`；**下文 §7.2–§7.4 中的 `decayFactor`、IDF 覆盖率、`titleTriggerBonus`、空间描述向量相似度与 `topicHint` 锁定仍属于按需启用的远期进阶公式**。
+> **注**：当前代码（`server/src/memory/chunks.ts`、`embeddings.ts` 与 `recall.ts`）已落地上述主链路；轨道 1 仅按 `activityHint` 或 `threads/REGISTRY.yaml` `triggers` 子串命中热态 `space === thread:<slug>` 直取前 3/4 张；向量可用时固定走纯 Embedding 粗筛 + Decision 门控/联合精排（原 RRF 混排与独立 Reranker 链路经回放评测效果弱于纯向量 + Decision，已移除）；FTS `kwScore` 为 `-rank / (-rank + 1.2)`（仅用于向量不可用降级、高敏区本地匹配、冷卡点名与原话 `event_fts`）；`daily_recent` 仅在无门控且轨道 1 未命中时查近 72h 热态 `episodes/`；**下文 §7.2–§7.4 中的 `decayFactor`、IDF 覆盖率、`titleTriggerBonus`、空间描述向量相似度与 `topicHint` 锁定仍属于按需启用的远期进阶公式**。
 
 ### 7.1 空档短路检测（Blank-Turn Short-Circuit）
 
@@ -470,27 +470,16 @@ const FILLER_EXACT = new Set([
 
 ### 7.4 轨道 2 · 跨活动语义互文（Cross-Activity Vector Resonance）
 
-在剩余全部活跃候选卡（含 `active` 与 `disputed`，排除轨道 1 已选）上执行两阶段检索：
+在剩余全部活跃候选卡（含 `active` 与 `disputed`，排除轨道 1 已选）上执行检索与联合精排（原 RRF 双路混排与独立 `reranker` 链路经回放评测弱于纯向量 + Decision，已移除）：
 
-1. **一阶段双路融合（RRF）**：
-   - 语义路 `sem_score`：L2 归一化向量的点积（即余弦相似度 $\in [-1, 1]$，负值截断为 `0`），按降序取 Top-30 得 `rank_sem`（1-based）；
-   - 字面路 `kw_score`：对 FTS5 `bm25(card_fts, 0, 2.0, 2.0, 1.0)` 取负值与全库逆文档频率加权融合（保证在 `< 20` 卡的小语料夹具与大库中均能稳定区分强专名命中）：
-     - $\text{bm25Norm}(c) = \frac{-\text{bm25}(c)}{-\text{bm25}(c) + 1.2} \in [0, 1)$；
-     - $\text{idfCoverage}(c) = \frac{\sum_{t \in T_Q \cap T_c} \text{idf}(t)}{\sum_{t \in T_Q} \text{idf}(t)}$，其中 $\text{idf}(t) = \ln\left(1 + \frac{N + 1}{\text{df}(t) + 0.5}\right)$；
-     - $\text{titleTriggerBonus}(c) = 0.15$（若至少 1 个去停用词查询词元命中 `title_tokens` 或 `trigger_tokens`，否则 `0`）；
-     - $\text{kw\_score}(c) = \min\left(1.0,\ 0.60 \times \text{bm25Norm}(c) + 0.40 \times \text{idfCoverage}(c) + \text{titleTriggerBonus}(c)\right)$（单字 `LIKE` 兜底候选命中标题记 `0.60`，命中正文记 `0.45`）；取 Top-30 得 `rank_kw`（1-based）；
-     - $N$ 与 $\text{df}(t)$ 的来源（无独立词频表，实时查 FTS5）：$N$ = `SELECT COUNT(*) FROM card_index` 的总行数；$\text{df}(t)$ = `SELECT COUNT(*) FROM card_fts WHERE card_fts MATCH '"t"'` 的命中卡片数，每查询词一次；查询词数少、语料为个人记忆库量级，开销可忽略。单字 `LIKE` 兜底候选不参与 IDF 计算。
-   - RRF 融合（$k = 60$，未进入某路 Top-30 的该路贡献项取 `0`）：
-     $$\text{rrf}(c) = \left(\frac{w_{\text{sem}}}{60 + \text{rank}_{\text{sem}}(c)} + \frac{w_{\text{kw}}}{60 + \text{rank}_{\text{kw}}(c)}\right) \times \text{decay}(c)$$
-     - 正常模式：$w_{\text{sem}} = 0.65,\ w_{\text{kw}} = 0.35$；
-     - **离线/超时降级模式**（`embedding` 未配置、报错或超时 `> 2500ms`）：$w_{\text{sem}} = 0,\ w_{\text{kw}} = 1.0$；
-   - 取一阶段 Top-12，按当前批最大值归一化为 `rrf_norm ∈ [0, 1]`。
-2. **二阶段可选 Reranker 精排**：
-   - 若 `slots.reranker` 已配置，以 `rerankTimeoutMs`（默认 `3000ms`）超时并发调用 Reranker（输入 `query` + 每张候选卡的 `标题 + 召回提示 + 正文前 600 字`），得 `rerank_score ∈ [0, 1]`，综合分 `final = 0.70 * rerank_score + 0.30 * rrf_norm`；
-   - 未配置、报错或超时 → 静默降级 `final = rrf_norm`，绝不阻塞主对话。
-3. **跨目录高门槛与去重排序（防无关串场，最多选 2 张）**：
-   - 先过滤通过以下任一门槛的候选：① 正常模式 `sem_score >= 0.65`（配置了 Reranker 且可用时亦满足 `rerank_score >= 0.60`）；② 降级模式或强专名命中 `kw_score >= 0.55`；
-   - 再过滤掉 §7.5 2 小时会话去重命中的卡片，最后按 `final` 降序取 **Top-2**（`track = 'cross_vector'`）。
+1. **一阶段粗筛（纯 Embedding 优先，降级 FTS5 / 目录直扫）**：
+   - 语义路 `sem_score`：L2 归一化向量的点积（即余弦相似度 $\in [-1, 1]$，负值截断为 `0`），按 `embedMinScore`（开启精排默认 `0.25`，单阶段默认 `0.35`）筛选候选池；高敏区默认不外发外部 Embedding，仅通过本地 FTS5 补充少量候选；
+   - **离线/超时降级模式**（`embedding` 未配置、报错或超时 `> 2500ms`）：有健康 `decisionClient` 且热卡 `≤ catalogScanMaxCards` 时优先走全卡目录直扫，否则降级至 FTS5 2-gram（`kwScore = -rank / (-rank + 1.2)`）。
+2. **二阶段 Decision 门控与联合精排**：
+   - 开启 `recall.gate.enabled` 且 `decisionClient` 可用时，单次往返并行评估 `needs_memory` 与候选卡相关性（及可选经验卡与原话切片），按 `rerank.threshold`（高敏区/冷卡/原话/直钉各有更高门槛）过滤放行；
+   - 无 `Decision` 或超时时不绕过门控塞卡，仅保留显式活动回退与轻提醒。
+3. **跨目录高门槛与去重排序**：
+   - 过滤掉 §7.5 2 小时会话去重命中的卡片，按精排分或粗筛分降序装填（`track = 'cross_vector'`）。
 
 ### 7.5 日常近因兜底、会话去重与字符预算裁剪
 
@@ -599,7 +588,7 @@ bun run eval:recall --data-dir ~/.psyber/test --offline --top-k 5
 
 - **成本与隔离护栏（遵守 `AGENTS.md` 红线）**：
   - CI 与自动化测试**强制使用 `--offline` 模式**（Ring 1 为纯 FTS5 2-gram + 模拟固定向量夹具，Ring 1.5 按需叠加 IDF/单字 `LIKE`，阻断一切外部 LLM / Embedding 网络调用）且仅读取合成夹具库（`~/.psyber/test`），严禁将真实用户标注库提交进仓库；
-  - 开发者手动调优真实效果时，可显式传 `--with-embedding`（优先复用 `card_embeddings` 缓存）或 `--with-reranker`。
+  - 开发者手动调优真实效果时，可显式传 `--with-embedding`（优先复用 `card_embeddings` 缓存）。
 - **回放算法与输出指标**：
   - 按时间顺序回放 `recall_feedback` 涉及的每个历史 `turn_id`：优先从 `recall_traces` 取 `query`、`activity_hint`、`session_id`、`created_at`；若该轮当年 0 命中（导致 `recall_traces` 无记录但被标了 `missed`），自动回落查询 `events WHERE turn_id = ? AND role = 'user' AND status = 'active'` 恢复 `content`、`activity`、`session_id` 与 `created_at`（可选从 `events.metadata.topicHint` 恢复活动主题）后重新运行当前召回引擎，对比新旧结果输出 JSON + 终端摘要表：
     - **Precision@K** $= \frac{\text{重放命中的 } useful \text{ 数}}{\text{重放命中的 } (useful + noisy) \text{ 数}}$；
@@ -644,4 +633,4 @@ bun run eval:recall-replay --data-dir ~/.psyber/test-replay <prepare|grade|apply
 - [x] `private/` 隔离与迁移（已由 `Spec 09` 升级取代：历史 `.sealed` 自动平滑迁移为普通文件，统一收拢至 `fs_*` `space="private"` 并保持手账脱敏与 `memory/.git`/SQLite 零记录；旧 `drawer_read`/`drawer_write` 与 `/drawer/:id/open` 强拆已退役）；
 - [x] C2.7 冲突对账（只读体检雷达 `memory/radar.ts` + `core/state.md` 注入 + `disputed` 免 TTL 过期）与非阻塞独立复核（`engine/review.ts` 新建全审/旧卡 diff 审、引用/路径硬过滤、阶段 B/C 异常绝不回滚阶段 A）全绿（`tidy_review_and_reconcile.test.ts` + `memory_radar.test.ts`）；
 - [x] 引用感知 `media/` 分级自动清理（`core/media_cleanup.ts` + `config.mediaCleanup` + 睡前自动触发 + 重传复活 + `410 MEDIA_EXPIRED`）全绿（`media_cleanup.test.ts`）；原 `digested_activity_spans` 与 `activity:cinema` 专题整理轮已确认退役；
-- [ ] 进阶召回（IDF + 单字 `LIKE` + `access_count` 延寿 + `Reranker` 2.5s 降级）、`gist/months` & `years` 与 `eval:recall --baseline` 全绿。
+- [ ] 进阶召回（IDF + 单字 `LIKE` + `access_count` 延寿）、`gist/months` & `years` 与 `eval:recall --baseline` 全绿（原独立 `Reranker` 与 RRF 混排已移除）。

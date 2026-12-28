@@ -201,7 +201,7 @@ export interface ProbeModalityRecord {
 - `probe?: ("text" | "image" | "audio" | "video")[]`：要实测的模态列表；
 - `force?: boolean`（默认 `false`）：`true` 时跳过 `model_probe_cache.json` 中仍在 TTL 内的结果强制重测并覆盖写回；`false` 时命中有效缓存的模态直接返回缓存（`source: "probe"`，附 `probedAt`），不发网络请求。
 
-- **默认调用（不传 `probe`）**：仅跑 `text`（或专用 `decision/embedding/reranker/image_gen` 探活），保持 100% 向下兼容，速度最快。
+- **默认调用（不传 `probe`）**：仅跑 `text`（或专用 `decision/embedding/image_gen` 探活），保持 100% 向下兼容，速度最快。
 - **能力探测调用（传入 `probe: ["text", "image", "audio"]`）**：
   1. 先跑 `text`，若连通失败直接短路返回，不浪费后续请求；
   2. 对剩余模态先查 `CodeRouteMatrix`：代码不支持的直接返回 `{ status: "unsupported", source: "code_limit" }`，不发网络请求；

@@ -14,13 +14,11 @@ import { loadOrCreateConfig } from "../src/core/config.ts";
 import { isAmbientWorkday, loadCalendarOverridesSync } from "../src/perception/ambient.ts";
 import { DynamicDecisionClient } from "../src/llm/decision.ts";
 import { DynamicEmbeddingClient } from "../src/llm/embedding.ts";
-import { DynamicRerankerClient } from "../src/llm/reranker.ts";
 import {
   applyReviewMarkdown,
   buildAndGradeGold,
   CachedDecisionClient,
   CachedEmbeddingClient,
-  CachedRerankerClient,
   formatComparisonTable,
   prepareMoments,
   runEvalVariant,
@@ -45,8 +43,6 @@ function parseArgs(argv: string[]) {
   let decisionProvider = "";
   let embeddingProvider = "";
   let embeddingModel = "";
-  let rerankerProvider = "";
-  let rerankerModel = "";
   const variants: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -60,15 +56,13 @@ function parseArgs(argv: string[]) {
     else if (a === "--decision-provider") decisionProvider = argv[++i] ?? "";
     else if (a === "--embedding-provider") embeddingProvider = argv[++i] ?? "";
     else if (a === "--embedding-model") embeddingModel = argv[++i] ?? "";
-    else if (a === "--reranker-provider") rerankerProvider = argv[++i] ?? "";
-    else if (a === "--reranker-model") rerankerModel = argv[++i] ?? "";
     else if (a === "--variant") variants.push(argv[++i] ?? "");
     else if (!a.startsWith("-") && !command) command = a;
   }
 
   if (!dataDir || !command) {
     console.error(
-      "Usage: bun run eval:recall-replay --data-dir <dir> <prepare|grade|apply-review|run> [--since YYYY-MM-DD] [--max-turns N] [--sample 180] [--review 50] [--variant baseline] [--decision-provider <name>] [--embedding-provider <name> --embedding-model <id>] [--reranker-provider <name> --reranker-model <id>]",
+      "Usage: bun run eval:recall-replay --data-dir <dir> <prepare|grade|apply-review|run> [--since YYYY-MM-DD] [--max-turns N] [--sample 180] [--review 50] [--variant baseline] [--decision-provider <name>] [--embedding-provider <name> --embedding-model <id>]",
     );
     process.exit(1);
   }
@@ -83,8 +77,6 @@ function parseArgs(argv: string[]) {
     decisionProvider,
     embeddingProvider,
     embeddingModel,
-    rerankerProvider,
-    rerankerModel,
     variants,
   };
 }
@@ -105,13 +97,6 @@ async function main() {
       model: args.embeddingModel,
     };
   }
-  if (args.rerankerProvider && args.rerankerModel) {
-    cfg.llm ??= { providers: {}, slots: {}, thinking: { enabled: false } };
-    cfg.llm.slots.reranker = {
-      provider: args.rerankerProvider,
-      model: args.rerankerModel,
-    };
-  }
   const cachePath = path.join(args.dataDir, "eval", "decision_cache.jsonl");
   const rawDecision = new DynamicDecisionClient({
     dataDir: args.dataDir,
@@ -129,15 +114,6 @@ async function main() {
   });
   const embeddingClient = rawEmbedding.isConfigured()
     ? new CachedEmbeddingClient(rawEmbedding, embedCachePath)
-    : undefined;
-
-  const rerankCachePath = path.join(args.dataDir, "eval", "rerank_cache.jsonl");
-  const rawReranker = new DynamicRerankerClient({
-    dataDir: args.dataDir,
-    getConfig: () => cfg,
-  });
-  const rerankerClient = rawReranker.isConfigured()
-    ? new CachedRerankerClient(rawReranker, rerankCachePath)
     : undefined;
 
   if (args.command === "prepare") {
@@ -307,7 +283,6 @@ async function main() {
               queryWindowTurns: 4,
               catalogScanMaxCards: 0,
               embedMinScore: 0.35,
-              hybridFtsWithEmbedding: false,
             },
           };
         case "embed_gate":
@@ -324,7 +299,6 @@ async function main() {
               candidatePool: 15,
               catalogScanMaxCards: 0,
               embedMinScore: 0.25,
-              hybridFtsWithEmbedding: false,
               decisionTimeoutMs: 10_000,
               multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
             },
@@ -343,86 +317,7 @@ async function main() {
               candidatePool: 15,
               catalogScanMaxCards: 0,
               embedMinScore: 0.25,
-              hybridFtsWithEmbedding: false,
               decisionTimeoutMs: 10_000,
-              multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
-            },
-          };
-        case "hybrid_gate":
-          return {
-            name,
-            useDecisionClient: true,
-            useEmbeddingClient: true,
-            recallConfig: {
-              ...baseCfg,
-              embedTimeoutMs: 15_000,
-              gate: { enabled: true, threshold: 0.25 },
-              rerank: { threshold: 0.25 },
-              queryWindowTurns: 4,
-              candidatePool: 15,
-              catalogScanMaxCards: 0,
-              embedMinScore: 0.25,
-              hybridFtsWithEmbedding: true,
-              decisionTimeoutMs: 10_000,
-              multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
-            },
-          };
-        case "hybrid_gate_strict":
-          return {
-            name,
-            useDecisionClient: true,
-            useEmbeddingClient: true,
-            recallConfig: {
-              ...baseCfg,
-              embedTimeoutMs: 15_000,
-              gate: { enabled: true, threshold: 0.45 },
-              rerank: { threshold: 0.4 },
-              queryWindowTurns: 4,
-              candidatePool: 15,
-              catalogScanMaxCards: 0,
-              embedMinScore: 0.25,
-              hybridFtsWithEmbedding: true,
-              decisionTimeoutMs: 10_000,
-              multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
-            },
-          };
-        case "embed_rerank":
-          return {
-            name,
-            useDecisionClient: false,
-            useEmbeddingClient: true,
-            useRerankerClient: true,
-            recallConfig: {
-              ...baseCfg,
-              embedTimeoutMs: 15_000,
-              rerankTimeoutMs: 15_000,
-              gate: { enabled: false, threshold: 0.55 },
-              rerank: { threshold: 0.5 },
-              queryWindowTurns: 4,
-              candidatePool: 15,
-              catalogScanMaxCards: 0,
-              embedMinScore: 0.25,
-              hybridFtsWithEmbedding: false,
-            },
-          };
-        case "embed_gate_rerank":
-          return {
-            name,
-            useDecisionClient: true,
-            useEmbeddingClient: true,
-            useRerankerClient: true,
-            recallConfig: {
-              ...baseCfg,
-              embedTimeoutMs: 15_000,
-              rerankTimeoutMs: 15_000,
-              decisionTimeoutMs: 10_000,
-              gate: { enabled: true, threshold: 0.3 },
-              rerank: { threshold: 0.35 },
-              queryWindowTurns: 4,
-              candidatePool: 15,
-              catalogScanMaxCards: 0,
-              embedMinScore: 0.25,
-              hybridFtsWithEmbedding: false,
               multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
             },
           };
@@ -441,7 +336,6 @@ async function main() {
               candidatePool: 15,
               catalogScanMaxCards: 0,
               embedMinScore: 0.25,
-              hybridFtsWithEmbedding: false,
               multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
             },
           };
@@ -460,7 +354,6 @@ async function main() {
               candidatePool: 15,
               catalogScanMaxCards: 0,
               embedMinScore: 0.25,
-              hybridFtsWithEmbedding: false,
               multiHop: {
                 enabled: true,
                 maxNeighbors: 6,
@@ -485,7 +378,6 @@ async function main() {
               candidatePool: 15,
               catalogScanMaxCards: embeddingClient ? 0 : 250,
               embedMinScore: 0.25,
-              hybridFtsWithEmbedding: false,
               lessons: {
                 deliveryMode: "hint_only",
                 directPinThreshold: 0.65,
@@ -515,7 +407,6 @@ async function main() {
               candidatePool: 15,
               catalogScanMaxCards: embeddingClient ? 0 : 250,
               embedMinScore: 0.25,
-              hybridFtsWithEmbedding: false,
               lessons: {
                 deliveryMode: "hybrid",
                 directPinThreshold: 0.65,
@@ -533,8 +424,7 @@ async function main() {
           return {
             name,
             useDecisionClient: name.includes("gate"),
-            useEmbeddingClient: name.includes("embed") || name.includes("hybrid"),
-            useRerankerClient: name.includes("rerank"),
+            useEmbeddingClient: name.includes("embed"),
           };
       }
     };
@@ -547,14 +437,8 @@ async function main() {
           `Variant "${spec.name}" requires an embedding model. Configure llm.slots.embedding or pass --embedding-provider and --embedding-model.`,
         );
       }
-      if (spec.useRerankerClient && !rerankerClient) {
-        throw new Error(
-          `Variant "${spec.name}" requires a reranker model. Configure llm.slots.reranker or pass --reranker-provider and --reranker-model.`,
-        );
-      }
       const tags: string[] = [];
       if (spec.useEmbeddingClient && embeddingClient) tags.push(`emb=${embeddingClient.modelKey}`);
-      if (spec.useRerankerClient && rerankerClient) tags.push(`rerank=${rerankerClient.modelKey}`);
       console.log(`[eval] 运行变体：${spec.name}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}...`);
       const ambientRegion = cfg.perception?.ambient?.region ?? "CN";
       const calendarOverrides = loadCalendarOverridesSync(args.dataDir);
@@ -564,7 +448,6 @@ async function main() {
         variant: spec,
         decisionClient,
         embeddingClient,
-        rerankerClient,
         promptsDir: PROMPTS_DIR,
         resolveDayType: (dayStr) =>
           isAmbientWorkday(dayStr, ambientRegion, calendarOverrides) ? "workday" : "offday",
@@ -574,11 +457,6 @@ async function main() {
     if (embeddingClient) {
       console.log(
         `[eval] embedding cache: hits=${embeddingClient.hits}, misses=${embeddingClient.misses} (${embeddingClient.modelKey})`,
-      );
-    }
-    if (rerankerClient) {
-      console.log(
-        `[eval] reranker cache: hits=${rerankerClient.hits}, misses=${rerankerClient.misses} (${rerankerClient.modelKey})`,
       );
     }
     console.log("\n" + formatComparisonTable(reports));

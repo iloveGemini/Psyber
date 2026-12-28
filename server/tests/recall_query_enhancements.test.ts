@@ -3,7 +3,6 @@ import path from "node:path";
 import type { DecisionQuestion } from "../src/core/decision.ts";
 import { buildSafeFtsQuery } from "../src/core/fts.ts";
 import {
-  fuseRankListsRrf,
   getTurnRecallLog,
   hasPastCallbackCue,
   isBlankTurn,
@@ -249,33 +248,6 @@ describe("召回查询增强：时间结构化过滤、三层停用词与回指�
     expect(callbackRes.callbackBypassedGate).toBe(true);
     expect(callbackRes.gateScore).toBeCloseTo(0.12, 2);
     expect(callbackRes.items.map((i) => i.path)).toEqual(["threads/stories/lighthouse.md"]);
-
-    // 3) 独立 Reranker + runGateOnly 路径同样受回指兜底保护
-    const mockReranker = {
-      modelKey: "mock:rr-cb",
-      async rerank(_q: string, docs: string[]) {
-        return docs.map((d, index) => ({
-          index,
-          relevanceScore: d.includes("守灯人") ? 0.91 : 0.04,
-        }));
-      },
-    };
-    const rerankCallbackRes = await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-cb-3",
-      turnId: "t-cb-rerank",
-      query: "之前说过那个灯塔回廊怎么回事来着",
-      reranker: mockReranker,
-      decisionClient: lowGateDecision,
-      promptsDir: PROMPTS_DIR,
-      recallConfig: { catalogScanMaxCards: 0 },
-    });
-    expect(rerankCallbackRes.skipped).toBe(false);
-    expect(rerankCallbackRes.callbackBypassedGate).toBe(true);
-    expect(rerankCallbackRes.items.map((i) => i.path)).toEqual(["threads/stories/lighthouse.md"]);
   });
 
   test("专名直通（Item 4）：本名/别名/emoji 绕过空档与低分门控、单字忽略，且专名排在记忆前", async () => {
@@ -368,23 +340,6 @@ describe("召回查询增强：时间结构化过滤、三层停用词与回指�
     expect(bothRes.items[0]?.path).toBe("entities/pets/orange_cat.md");
     expect(bothRes.items[0]?.track).toBe("entity_direct");
     expect(bothRes.items.slice(1).some((i) => i.path === "episodes/2026/11/18/ep-cat-food.md")).toBe(true);
-  });
-
-  test("纯函数 RRF 融合（Item 5C）：双榜共现优先、权重生效且榜内去重", () => {
-    const sem = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "a" }];
-    const kw = [{ id: "c" }, { id: "d" }, { id: "b" }];
-    const fused = fuseRankListsRrf(
-      [
-        { items: sem, weight: 1.15 },
-        { items: kw, weight: 1.0 },
-      ],
-      (x) => x.id,
-      { k: 60 },
-    );
-    expect(fused.map((x) => x.id)).toEqual(["c", "b", "a", "d"]);
-    expect(fused[0]?.ranks).toEqual([3, 1]);
-    expect(fused[2]?.ranks).toEqual([1, null]);
-    expect(fused[3]?.ranks).toEqual([null, 2]);
   });
 
   test("全量路由日志与错题快照闭环（Item 5A+5B）：记录跳过原因、冻结不可变错题快照并可回归重跑", async () => {
@@ -614,7 +569,7 @@ describe("召回查询增强：时间结构化过滤、三层停用词与回指�
     expect(emojiFast.items.map((i) => i.path)).toEqual(["entities/pets/orange_cat.md"]);
     expect(gateCalls).toBe(0);
 
-    // 5) recall_logs 观测完整性：scoped 时间窗被门控拦截时保留 timeFilterApplied；reranker 路径记录 rerankScore
+    // 5) recall_logs 观测完整性：scoped 时间窗被门控拦截时保留 timeFilterApplied
     await ctx.tools.write(
       "episodes/2026/11/18/ep-tea.md",
       "---\ntitle: 乌龙冷泡茶\nkind: episode\ncreated: 2026-11-18\n---\n昨天下午泡了蜜兰香单丛冷泡茶，回甘很甜。\n",
@@ -643,33 +598,6 @@ describe("召回查询增强：时间结构化过滤、三层停用词与回指�
       endDay: "2026-11-18",
       fallbackToFull: false,
     });
-
-    const mockReranker = {
-      modelKey: "mock:rr-obs",
-      async rerank(_q: string, docs: string[]) {
-        return docs.map((d, index) => ({
-          index,
-          relevanceScore: d.includes("乌龙冷泡茶") ? 0.88 : 0.05,
-        }));
-      },
-    };
-    await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-reg",
-      turnId: "t-rerank-log",
-      query: "乌龙冷泡茶好喝吗",
-      reranker: mockReranker,
-      recallConfig: {
-        gate: { enabled: false, threshold: 0.5 },
-        catalogScanMaxCards: 0,
-      },
-    });
-    const rerankLog = getTurnRecallLog(ctx.db, "t-rerank-log");
-    expect(rerankLog?.topCandidates[0]?.path).toBe("episodes/2026/11/18/ep-tea.md");
-    expect(rerankLog?.topCandidates[0]?.rerankScore).toBeCloseTo(0.88, 2);
 
     // 6) 错题回归按原轮次 turn_created_at 回放：5 天后才点错题标记，“昨天”仍按原对话当天解析
     const turnMs = Date.parse("2026-11-19T18:00:00+08:00");

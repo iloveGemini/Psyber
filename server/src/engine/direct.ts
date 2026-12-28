@@ -56,7 +56,6 @@ import {
 import { buildContinuityBlock } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import type { DecisionClient } from "../core/decision.ts";
-import type { RerankerClient } from "../core/reranker.ts";
 import {
   cloneTurnRecallTraces,
   recallMemories,
@@ -975,8 +974,6 @@ export interface DirectEngineDeps {
   media?: MediaStore;
   /** 可选 Embedding 客户端（缺省或超时自动降级 FTS5 2-gram） */
   embedding?: EmbeddingClient;
-  /** 可选二阶段精排客户端（如 Qwen3-Reranker-8B；缺省或超时平滑降级） */
-  reranker?: RerankerClient;
   /** 可选决策模型客户端（用于每轮召回门控与候选精排；缺省或超时平滑降级） */
   decisionClient?: DecisionClient;
   /** 可选附件摘要模型客户端（仅当配置了 llm.slots.digest 或 forceDigestModel=true 时并行触发） */
@@ -1134,7 +1131,7 @@ export class DirectEngine {
   private readonly historyUserContentCache = new Map<string, string>();
   /** 当前会话已渲染过的历史工具返回前缀锁（防盘中热改折叠配置中途改写历史击穿 Prompt Cache） */
   private readonly historyToolResultCache = new Map<string, string>();
-  /** 未编辑用户消息的召回结果缓存（API 报错重试 / reroll 复用，避免重复调用 Embedding/Reranker/Decision） */
+  /** 未编辑用户消息的召回结果缓存（API 报错重试 / reroll 复用，避免重复调用 Embedding/Decision） */
   private readonly turnRecallCache = new Map<
     string,
     {
@@ -2605,7 +2602,7 @@ export class DirectEngine {
     const effectiveActivityHint = opts.activityHint ?? activeActivityCtx?.activityHint;
 
     // Ring 1 极简 3 步召回注入（chat 模式且非空文本输入；查询先脱敏，绝不把明文凭证写入 recall_traces 或发往外部向量/决策接口）
-    // 同一未编辑用户消息在 API 报错重试或 reroll 时直接复用首轮召回结果，避免重复调用 Embedding / Reranker / Decision
+    // 同一未编辑用户消息在 API 报错重试或 reroll 时直接复用首轮召回结果，避免重复调用 Embedding / Decision
     const recallQuery = redactSecrets(opts.userText).text.trim();
     let recallCount = 0;
     let lessonPins: RecalledLessonPin[] = [];
@@ -2697,7 +2694,6 @@ export class DirectEngine {
             ? { enabledLessonSituations: new Set(enabledSituationsList as LessonSituation[]) }
             : {}),
           embedding: this.deps.embedding,
-          reranker: this.deps.reranker,
           decisionClient: this.deps.decisionClient,
           promptsDir: this.deps.promptsDir,
           recallConfig: cfg.recall,

@@ -39,12 +39,6 @@ import {
   normalizeL2,
   OpenAiEmbeddingClient,
 } from "../src/llm/embedding.ts";
-import {
-  buildRerankerClient,
-  DynamicRerankerClient,
-  HttpRerankerClient,
-  isRerankerModelId,
-} from "../src/llm/reranker.ts";
 import { discoverProviderModels, resolveByokSlot, testModelConnection } from "../src/llm/router.ts";
 import { checkTidyStageWritePath, runMemoryTidyTask } from "../src/engine/tidy.ts";
 import { MemoryIndex } from "../src/memory/index.ts";
@@ -1119,56 +1113,6 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
       fetchImpl: openAiFetch,
     });
     expect(pingRes.ok).toBe(true);
-
-    // Reranker client & slot connectivity test
-    expect(isRerankerModelId("Qwen/Qwen3-Reranker-8B")).toBe(true);
-    expect(isRerankerModelId("Qwen/Qwen3-Embedding-8B")).toBe(false);
-    expect(resolveByokSlot(cfg, { apiKeys: { sf: "sf-key" }, channelTokens: {} }, "reranker").ok).toBe(false);
-
-    let rerankUrl = "";
-    const rerankFetch = (async (input: RequestInfo | URL) => {
-      rerankUrl = String(input);
-      return new Response(
-        JSON.stringify({
-          results: [
-            { index: 1, relevance_score: 0.91 },
-            { index: 0, relevance_score: 0.14 },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
-
-    const rr = new HttpRerankerClient({
-      apiKey: "sf-key",
-      providerId: "sf",
-      baseUrl: "https://api.siliconflow.cn/v1",
-      modelId: "Qwen/Qwen3-Reranker-8B",
-      fetchImpl: rerankFetch,
-    });
-    const ranked = await rr.rerank("加班崩溃", ["买菜清单", "深夜加班记录"]);
-    expect(rerankUrl).toBe("https://api.siliconflow.cn/v1/rerank");
-    expect(ranked[0]?.index).toBe(1);
-    expect(ranked[0]?.relevanceScore).toBeCloseTo(0.91, 4);
-
-    const dynRerank = new DynamicRerankerClient({
-      dataDir,
-      getConfig: () => cfg,
-      fetchImpl: rerankFetch,
-    });
-    expect(dynRerank.isConfigured()).toBe(false);
-    cfg.llm.slots.reranker = { provider: "sf", model: "Qwen/Qwen3-Reranker-8B" };
-    await saveConfig(dataDir, cfg);
-    expect(dynRerank.isConfigured()).toBe(true);
-    expect(dynRerank.modelKey).toBe("sf:Qwen/Qwen3-Reranker-8B");
-    const rrPing = await testModelConnection({
-      config: cfg,
-      creds: { apiKeys: { sf: "sf-key" }, channelTokens: {} },
-      providerId: "sf",
-      modelId: "Qwen/Qwen3-Reranker-8B",
-      fetchImpl: rerankFetch,
-    });
-    expect(rrPing.ok).toBe(true);
   });
 
   test("Review regression: protocol routing, pre-aborted signals, Unicode/NaN guards, dangling slots, and LlmFallbackDecisionClient template dedup", async () => {
@@ -1199,30 +1143,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     expect(isEmbeddingModelId("jinaai/jina-embeddings-v3")).toBe(true);
     expect(isEmbeddingModelId("embeddinggemma")).toBe(true);
 
-    // 3. HttpRerankerClient rejects missing baseUrl on non-SiliconFlow providers & malformed empty results
-    expect(() =>
-      buildRerankerClient({
-        providerId: "openai",
-        kind: "openai",
-        modelId: "rerank-test",
-        apiKey: "sk-openai",
-      }),
-    ).toThrow();
-
-    const badResultsRr = new HttpRerankerClient({
-      apiKey: "sf-key",
-      providerId: "sf",
-      baseUrl: "https://api.siliconflow.cn/v1",
-      modelId: "Qwen/Qwen3-Reranker-8B",
-      fetchImpl: (async () =>
-        new Response(
-          JSON.stringify({ results: [{ index: "0", relevance_score: null }] }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        )) as unknown as typeof fetch,
-    });
-    await expect(badResultsRr.rerank("q", ["doc"])).rejects.toThrow("no valid index/score");
-
-    // 4. Pre-aborted AbortSignal makes 0 HTTP calls in embedding, reranker, and decision clients
+    // 3. Pre-aborted AbortSignal makes 0 HTTP calls in embedding and decision clients
     let abortedFetchCalls = 0;
     const countingFetch = (async () => {
       abortedFetchCalls++;
@@ -1242,15 +1163,6 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
         modelId: "text-embedding-3-small",
         fetchImpl: countingFetch,
       }).embed("hi", { signal: preAborted }),
-    ).rejects.toThrow();
-    await expect(
-      new HttpRerankerClient({
-        apiKey: "k",
-        providerId: "sf",
-        baseUrl: "https://api.siliconflow.cn/v1",
-        modelId: "Qwen/Qwen3-Reranker-8B",
-        fetchImpl: countingFetch,
-      }).rerank("q", ["d"], { signal: preAborted }),
     ).rejects.toThrow();
     await expect(
       new GeminiDecisionClient({ apiKey: "k", fetchImpl: countingFetch }).decide({
@@ -1279,7 +1191,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     expect(() => normalizeL2([Number.NaN, 1])).toThrow();
     expect(() => normalizeL2([1e40, 1])).toThrow();
 
-    // 6. DynamicEmbeddingClient / DynamicRerankerClient reject dangling provider & normalize google models/ prefix
+    // 6. DynamicEmbeddingClient rejects dangling provider & normalizes google models/ prefix
     const cfgDir = await makeTempDir("psyber-dyn-check-");
     await initDataDir(cfgDir);
     const cfg = await loadOrCreateConfig(cfgDir, Date.now());
@@ -1289,14 +1201,11 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
       },
       slots: {
         embedding: { provider: "deleted-provider", model: "models/gemini-embedding-001" },
-        reranker: { provider: "google", model: "rerank-1" },
       },
       thinking: { enabled: false },
     };
     const dynEmb = new DynamicEmbeddingClient({ dataDir: cfgDir, getConfig: () => cfg });
-    const dynRr = new DynamicRerankerClient({ dataDir: cfgDir, getConfig: () => cfg });
     expect(dynEmb.isConfigured()).toBe(false);
-    expect(dynRr.isConfigured()).toBe(false);
     cfg.llm.slots.embedding = { provider: "google", model: "models/gemini-embedding-001" };
     expect(dynEmb.isConfigured()).toBe(true);
     expect(dynEmb.modelKey).toBe("google:gemini-embedding-001");
