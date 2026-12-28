@@ -1472,5 +1472,31 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
       }),
     ).rejects.toThrow("down");
     expect(sameSlotAttempts).toBe(1);
+
+    // 6. disableDigestFallback stops silent fallback to digest on runtime failure
+    config.llm.slots.decision = { provider: "google", model: "gemini-decision-1" };
+    config.llm.slots.digest = { provider: "proxy", model: "gemini-flash-lite" };
+    let disabledFallbackCalls = 0;
+    const strictDynamic = new DynamicDecisionClient({
+      dataDir,
+      getConfig: () => config,
+      disableDigestFallback: true,
+      fetchImpl: (async () => {
+        throw new Error("primary 429");
+      }) as unknown as typeof fetch,
+      chatClientFactory: () => {
+        disabledFallbackCalls++;
+        return new ScriptedChatModel(() => [
+          { type: "text_delta", delta: '{"answers":{"has_pattern":{"noul":0.9}}}' },
+        ]);
+      },
+    });
+    await expect(
+      strictDynamic.decide({
+        input: "weekly changes",
+        questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
+      }),
+    ).rejects.toThrow("primary 429");
+    expect(disabledFallbackCalls).toBe(0);
   });
 });

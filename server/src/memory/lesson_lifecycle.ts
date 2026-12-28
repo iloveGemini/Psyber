@@ -1,6 +1,7 @@
 import fsSync from "node:fs";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
+import { normalizeLessonActivity } from "./lesson_slots.ts";
 
 /**
  * `lessons/` 路径归一化、会话级已读/已固化追踪、同情境未读退避与行为统计的单一真相源（Spec 14 §4.2）。
@@ -166,7 +167,7 @@ export function computeSituationTimeSlot(epochMs: number, timeZone: string): Sit
   return "evening";
 }
 
-/** 归一化当前活跃活动列表（去空白、小写、去重并字典序排列） */
+/** 归一化当前活跃活动列表（去空白、小写、活动别名如 cinema -> cowatch 归一化、去重并字典序排列） */
 export function normalizeSituationActivities(
   activities?: readonly string[] | null,
   activityHint?: string | null,
@@ -174,13 +175,13 @@ export function normalizeSituationActivities(
   const set = new Set<string>();
   if (activities) {
     for (const item of activities) {
-      const cleaned = item.trim().toLowerCase();
+      const cleaned = normalizeLessonActivity(item);
       if (cleaned) set.add(cleaned);
     }
   }
   if (activityHint) {
     for (const part of activityHint.split(",")) {
-      const cleaned = part.trim().toLowerCase();
+      const cleaned = normalizeLessonActivity(part);
       if (cleaned) set.add(cleaned);
     }
   }

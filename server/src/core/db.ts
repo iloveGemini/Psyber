@@ -685,4 +685,28 @@ export function runMigrations(db: Database, nowMs: number): void {
   if (!hasRecallTraceExcerpt) {
     db.exec("ALTER TABLE recall_traces ADD COLUMN excerpt TEXT;");
   }
+
+  const v19 = db.query("SELECT 1 FROM _migrations WHERE version = 19").get();
+  if (!v19) {
+    // Spec 14 Slice 3：可重建派生列 situation_triggers + 当轮枚举态留痕列（供评测与回放，不进对话流与 UI）
+    const hasSituationTriggers = db
+      .query("SELECT 1 FROM pragma_table_info('card_index') WHERE name = 'situation_triggers'")
+      .get();
+    if (!hasSituationTriggers) {
+      db.exec("ALTER TABLE card_index ADD COLUMN situation_triggers TEXT;");
+    }
+    const hasTraceSituationStates = db
+      .query("SELECT 1 FROM pragma_table_info('recall_traces') WHERE name = 'situation_states'")
+      .get();
+    if (!hasTraceSituationStates) {
+      db.exec("ALTER TABLE recall_traces ADD COLUMN situation_states TEXT;");
+    }
+    const hasLogSituationStates = db
+      .query("SELECT 1 FROM pragma_table_info('recall_logs') WHERE name = 'situation_states_json'")
+      .get();
+    if (!hasLogSituationStates) {
+      db.exec("ALTER TABLE recall_logs ADD COLUMN situation_states_json TEXT;");
+    }
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (19, ?)").run(nowMs);
+  }
 }

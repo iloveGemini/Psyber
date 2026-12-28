@@ -57,7 +57,20 @@ import { buildContinuityBlock } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import type { DecisionClient } from "../core/decision.ts";
 import type { RerankerClient } from "../core/reranker.ts";
-import { cloneTurnRecallTraces, recallMemories, type EmbeddingClient } from "../memory/recall.ts";
+import {
+  cloneTurnRecallTraces,
+  recallMemories,
+  type EmbeddingClient,
+  type RecalledLessonPin,
+} from "../memory/recall.ts";
+import { computeSituationTimeSlot } from "../memory/lesson_lifecycle.ts";
+import {
+  normalizeLessonActivity,
+  type LessonMood,
+  type LessonSituation,
+  type RecallSituationContext,
+} from "../memory/lesson_slots.ts";
+import { isAmbientWorkday, loadCalendarOverridesSync } from "../perception/ambient.ts";
 import { renderCircadianState } from "../mood/circadian.ts";
 import type {
   ActiveSessionRecord,
@@ -704,12 +717,35 @@ function formatShortTermStateInline(md: string): string {
     .trim();
 }
 
-/** 传给记忆召回 recentTurns 前剥离历史用户消息头部的 <turn_event> 信封，避免系统标签与进度噪音挤占召回词窗 */
+/** 渲染固化进 Segment 2 用户消息前缀的受保护经验卡块（首轮与历史回放共用，保多厂商角色交替合法与 KV Cache 字节一致） */
+export function renderPinnedLessonsBlock(
+  pins: ReadonlyArray<{ path: string; title: string; body: string }>,
+): string {
+  if (pins.length === 0) return "";
+  const escAttr = (s: string) =>
+    s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return pins
+    .map((p) => {
+      const safeBody = p.body.replace(/<\/?pinned_lesson\b[^>]*>/gi, (m) =>
+        m.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+      );
+      return `<pinned_lesson path="${escAttr(p.path)}" title="${escAttr(p.title)}">\n${safeBody}\n</pinned_lesson>`;
+    })
+    .join("\n");
+}
+
+/** 传给记忆召回 recentTurns 前剥离历史用户消息头部任意顺序的 <turn_event> 信封与 <pinned_lesson> 固化块，避免系统标签与经验正文挤占召回词窗 */
 export function stripTurnEnvelopeForRecall(content: string): string {
-  return content
-    .replace(/^\s*<turn_event\b[^>]*\/>\s*/i, "")
-    .replace(/^\s*<turn_event\b[^>]*>[\s\S]*?<\/turn_event>\s*/i, "")
-    .trim();
+  let out = content;
+  while (true) {
+    const next = out
+      .replace(/^\s*<turn_event\b[^>]*\/>\s*/i, "")
+      .replace(/^\s*<turn_event\b[^>]*>[\s\S]*?<\/turn_event>\s*/i, "")
+      .replace(/^\s*<pinned_lesson\b[^>]*>[\s\S]*?<\/pinned_lesson>\s*/i, "");
+    if (next === out) break;
+    out = next;
+  }
+  return out.trim();
 }
 
 const LIST_TEMPLATE_PREFIX_RE = /^(?:[-*•]|\d+\.)\s*(?:\[[ xX]\]\s*)?(?:\[[^\]]+\]\s*)?/;
@@ -837,6 +873,12 @@ export interface TurnCheckpoint {
   consumedPrefixDeltaEntries?: Array<[string, string]>;
   pendingAnnouncedStateLongTerm?: { set: true; value: string | null } | null;
   pendingTurnEnvelope?: TurnEnvelope | null;
+  pendingLessonPins?: Array<{
+    path: string;
+    title: string;
+    body: string;
+    updatedAt: number;
+  }>;
   recallCount: number;
   completedToolSteps: number;
   rolledOver: boolean;
@@ -946,6 +988,11 @@ export interface DirectEngineDeps {
   /** 可选伴生余光感知提供者（Dynamic Tail 注入防抖客观余光单行摘要，绝不带浮点数或管家指令） */
   perceptionProvider?: {
     getContextLine: (opts: { activeChatRecent: boolean }) => string | null;
+    getSituationSignals?: (opts: { activeChatRecent: boolean }) => {
+      activities: string[];
+      perceptionTags: string[];
+      perceptionSummary: string | null;
+    };
   };
   /** 可选「同屋在场感」提供者（独立纯可选开关，仅限 Psyber 屋内书架/唱片机/书桌近况） */
   housePresenceProvider?: {
@@ -1083,6 +1130,7 @@ export class DirectEngine {
       sourceTurnId: string;
       recallCount: number;
       renderedBlock: string | null;
+      lessonPins?: RecalledLessonPin[];
     }
   >();
   /** 已落盘但仍在等待 turnMutex 的排队用户消息 ID（防止正在执行的早先轮次或相邻轮次提前读到未开跑的消息） */
@@ -2067,6 +2115,64 @@ export class DirectEngine {
       beforeSeq,
     });
     const pendingToolCalls = new Map<string, ChatToolCall>();
+    // 先索引当前会话中的内部 lesson_pin 事件，按关联 userEventId 或 turnId 合并渲染至对应 user 消息前缀，
+    // 绝不产生连续同 role 或非法中间 system 消息（Spec 14 §4.1）。
+    const pinsByUserEventId = new Map<string, StoredEvent[]>();
+    const pinsByTurnId = new Map<string, StoredEvent[]>();
+    const allPinEvents: StoredEvent[] = [];
+    for (const ev of sessionEvents) {
+      if (ev.kind !== "lesson_pin") continue;
+      allPinEvents.push(ev);
+      const linkedUserEventId =
+        typeof ev.metadata?.userEventId === "string" && ev.metadata.userEventId.trim()
+          ? ev.metadata.userEventId.trim()
+          : null;
+      if (linkedUserEventId) {
+        const arr = pinsByUserEventId.get(linkedUserEventId) ?? [];
+        arr.push(ev);
+        pinsByUserEventId.set(linkedUserEventId, arr);
+      } else if (ev.turnId) {
+        const arr = pinsByTurnId.get(ev.turnId) ?? [];
+        arr.push(ev);
+        pinsByTurnId.set(ev.turnId, arr);
+      }
+    }
+    const consumedPinIds = new Set<string>();
+    const takePinnedPrefixForUserEvent = (ev: StoredEvent): { block: string; key: string } => {
+      if (allPinEvents.length === 0) return { block: "", key: "" };
+      const matched: StoredEvent[] = [];
+      const byUid = pinsByUserEventId.get(ev.id) ?? [];
+      for (const p of byUid) {
+        if (!consumedPinIds.has(p.id)) {
+          consumedPinIds.add(p.id);
+          matched.push(p);
+        }
+      }
+      if (ev.turnId) {
+        const byTid = pinsByTurnId.get(ev.turnId) ?? [];
+        for (const p of byTid) {
+          if (!consumedPinIds.has(p.id)) {
+            consumedPinIds.add(p.id);
+            matched.push(p);
+          }
+        }
+      }
+      if (matched.length === 0) return { block: "", key: "" };
+      const pinItems = matched.map((p) => {
+        const pPath =
+          (typeof p.metadata?.cardPath === "string" && p.metadata.cardPath) ||
+          (typeof p.metadata?.path === "string" && p.metadata.path) ||
+          "lessons/pinned.md";
+        const pTitle =
+          (typeof p.metadata?.title === "string" && p.metadata.title) || pPath;
+        return { path: pPath, title: pTitle, body: p.content };
+      });
+      return {
+        block: renderPinnedLessonsBlock(pinItems),
+        key: matched.map((p) => p.id).join(","),
+      };
+    };
+
     // 预扫描已有 leave_door_note 工具调用的轮次：该轮工具参数已完整携带纸条正文，
     // 回放历史时跳过同轮未撤回的 assistant door_note，避免紧跟 wake [SILENT] 产生连续两条 assistant 消息
     // （Gemini 会合并相邻 model 消息，进而把 "[SILENT][我留在门缝下的纸条] ..." 当成 few-shot 模仿输出）
@@ -2096,12 +2202,20 @@ export class DirectEngine {
     }
 
     for (const ev of sessionEvents) {
+      if (ev.kind === "lesson_pin") {
+        // 已按关联 userEventId/turnId 归并进对应 user 消息前缀，此处不独立发消息
+        continue;
+      }
       if (ev.role === "user" && ev.kind === "wake_trigger") {
         pendingToolCalls.clear();
         const envPrefix = this.getEventEnvelopePrefix(ev);
+        const { block: pinPrefix } = takePinnedPrefixForUserEvent(ev);
+        const combinedPrefix = [envPrefix, pinPrefix].filter((s) => s.trim().length > 0).join("\n");
         history.push({
           role: "user",
-          content: envPrefix ? `${envPrefix}\n[系统唤醒] ${ev.content}` : `[系统唤醒] ${ev.content}`,
+          content: combinedPrefix
+            ? `${combinedPrefix}\n[系统唤醒] ${ev.content}`
+            : `[系统唤醒] ${ev.content}`,
           timestamp: ev.createdAt,
         });
       } else if (ev.role === "user" && ev.kind === "cinema_relay") {
@@ -2120,22 +2234,24 @@ export class DirectEngine {
       } else if (ev.role === "user" && (ev.kind === "chat" || ev.kind === "door_note")) {
         pendingToolCalls.clear();
         const envPrefix = this.getEventEnvelopePrefix(ev);
+        const { block: pinPrefix, key: pinKey } = takePinnedPrefixForUserEvent(ev);
+        const combinedPrefix = [envPrefix, pinPrefix].filter((s) => s.trim().length > 0).join("\n");
         // 双向社交撤回不对称性：用户撤回后，Psyber上下文只见占位看不到原文
         let content: string;
         if (ev.status === "retracted") {
           const retractedBase = `（${userLabel}撤回了一条消息）`;
-          content = envPrefix ? `${envPrefix}\n${retractedBase}` : retractedBase;
+          content = combinedPrefix ? `${combinedPrefix}\n${retractedBase}` : retractedBase;
         } else {
-          const cacheKey = `${ev.id}:${ev.status}`;
+          const cacheKey = pinKey ? `${ev.id}:${ev.status}:pins=${pinKey}` : `${ev.id}:${ev.status}`;
           const cached = this.historyUserContentCache.get(cacheKey);
           if (cached !== undefined) {
             content = cached;
           } else {
             const formatted = this.formatHistoryUserContent(ev);
-            content = envPrefix
+            content = combinedPrefix
               ? formatted.trim()
-                ? `${envPrefix}\n${formatted}`
-                : envPrefix
+                ? `${combinedPrefix}\n${formatted}`
+                : combinedPrefix
               : formatted;
             this.historyUserContentCache.set(cacheKey, content);
           }
@@ -2249,6 +2365,46 @@ export class DirectEngine {
         history.push({ role: "assistant", content, timestamp: ev.createdAt });
       }
     }
+    // 兜底：若存在未能按 userEventId/turnId 归并的孤立 lesson_pin，合并入最近一条 user 消息前缀，绝不插独立 system/相邻 user
+    const orphanPins = allPinEvents.filter((p) => !consumedPinIds.has(p.id));
+    if (orphanPins.length > 0) {
+      for (let i = history.length - 1; i >= 0; i--) {
+        const msg = history[i]!;
+        if (msg.role === "user" && typeof msg.content === "string") {
+          const orphanBlock = renderPinnedLessonsBlock(
+            orphanPins.map((p) => {
+              const pPath =
+                (typeof p.metadata?.cardPath === "string" && p.metadata.cardPath) ||
+                (typeof p.metadata?.path === "string" && p.metadata.path) ||
+                "lessons/pinned.md";
+              const pTitle =
+                (typeof p.metadata?.title === "string" && p.metadata.title) || pPath;
+              return { path: pPath, title: pTitle, body: p.content };
+            }),
+          );
+          const leadEnv =
+            /^\s*(?:<turn_event\b[^>]*\/>|<turn_event\b[^>]*>[\s\S]*?<\/turn_event>)/i.exec(
+              msg.content,
+            );
+          let nextContent: string;
+          if (!msg.content.trim()) {
+            nextContent = orphanBlock;
+          } else if (leadEnv) {
+            const afterEnv = msg.content.slice(leadEnv[0].length).replace(/^\s+/, "");
+            nextContent = afterEnv
+              ? `${leadEnv[0]}\n${orphanBlock}\n${afterEnv}`
+              : `${leadEnv[0]}\n${orphanBlock}`;
+          } else {
+            nextContent = `${orphanBlock}\n${msg.content}`;
+          }
+          history[i] = {
+            ...msg,
+            content: nextContent,
+          };
+          break;
+        }
+      }
+    }
     return history;
   }
 
@@ -2278,6 +2434,7 @@ export class DirectEngine {
     injectedDoorNoteMaxId: string | null;
     deliveredDueKeys: string[];
     recallCount: number;
+    lessonPins: RecalledLessonPin[];
     activitySnapshot?: object;
   }> {
     const cfg = this.deps.getConfig();
@@ -2350,12 +2507,26 @@ export class DirectEngine {
       if (scheduleLine) ctxBlocks.push(scheduleLine);
     }
 
+    let perceptionSignals: {
+      activities: string[];
+      perceptionTags: string[];
+      perceptionSummary: string | null;
+    } | null = null;
     if (this.deps.perceptionProvider) {
       const lastUserMs = this.deps.events.getLastUserMessageMs();
       const activeChatRecent =
         opts.mode === "chat" || (lastUserMs !== null && nowMs - lastUserMs < 10 * 60_000);
       const perceptionLine = this.deps.perceptionProvider.getContextLine({ activeChatRecent });
       if (perceptionLine) ctxBlocks.push(perceptionLine);
+      if (this.deps.perceptionProvider.getSituationSignals) {
+        perceptionSignals = this.deps.perceptionProvider.getSituationSignals({ activeChatRecent });
+      } else if (perceptionLine) {
+        perceptionSignals = {
+          activities: [],
+          perceptionTags: [],
+          perceptionSummary: perceptionLine.replace(/^<perception>|<\/perception>$/g, "").trim() || null,
+        };
+      }
     }
 
     let hasActiveMusic = false;
@@ -2423,6 +2594,7 @@ export class DirectEngine {
     // 同一未编辑用户消息在 API 报错重试或 reroll 时直接复用首轮召回结果，避免重复调用 Embedding / Reranker / Decision
     const recallQuery = redactSecrets(opts.userText).text.trim();
     let recallCount = 0;
+    let lessonPins: RecalledLessonPin[] = [];
     if (opts.mode === "chat" && recallQuery.length > 0) {
       const normalizedHint = effectiveActivityHint ?? "";
       const cachedRecall = opts.userEventId ? this.turnRecallCache.get(opts.userEventId) : undefined;
@@ -2433,6 +2605,7 @@ export class DirectEngine {
         cachedRecall.activityHint === normalizedHint
       ) {
         recallCount = cachedRecall.recallCount;
+        lessonPins = cachedRecall.lessonPins ? [...cachedRecall.lessonPins] : [];
         if (cachedRecall.renderedBlock) {
           ctxBlocks.push(cachedRecall.renderedBlock);
         }
@@ -2441,11 +2614,55 @@ export class DirectEngine {
         }
       } else if (this.deps.db) {
         const activeSituationActivities: string[] = [];
-        if (effectiveActivityHint) activeSituationActivities.push(effectiveActivityHint);
+        const explicitSituationActivities: string[] = [];
+        if (effectiveActivityHint) {
+          activeSituationActivities.push(effectiveActivityHint);
+          explicitSituationActivities.push(effectiveActivityHint);
+        }
         if (activeActivityCtx?.slug && activeActivityCtx.slug !== effectiveActivityHint) {
           activeSituationActivities.push(activeActivityCtx.slug);
+          explicitSituationActivities.push(activeActivityCtx.slug);
         }
         if (hasActiveMusic) activeSituationActivities.push("listening");
+        if (perceptionSignals?.activities) {
+          for (const a of perceptionSignals.activities) activeSituationActivities.push(a);
+        }
+
+        const timeSlot = computeSituationTimeSlot(nowMs, tz);
+        const ambientRegion = cfg.perception?.ambient?.region ?? "CN";
+        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+        const dayType: "workday" | "offday" = isAmbientWorkday(
+          localDay(nowMs, tz),
+          ambientRegion,
+          calendarOverrides,
+        )
+          ? "workday"
+          : "offday";
+        const slotZh =
+          timeSlot === "late_night"
+            ? "深夜"
+            : timeSlot === "morning"
+              ? "上午"
+              : timeSlot === "afternoon"
+                ? "下午"
+                : "晚间";
+        const situationContext: RecallSituationContext = {
+          timeSlot,
+          dayType,
+          timeLabel: `${localWeekday(nowMs, tz)} ${localDateTime(nowMs, tz).slice(11)}（${slotZh} · ${dayType === "workday" ? "工作日" : "休息日"}）`,
+          activities: Array.from(
+            new Set(activeSituationActivities.map(normalizeLessonActivity).filter(Boolean)),
+          ),
+          ...(perceptionSignals?.perceptionSummary
+            ? { perceptionSummary: perceptionSignals.perceptionSummary }
+            : {}),
+          ...(perceptionSignals?.perceptionTags && perceptionSignals.perceptionTags.length > 0
+            ? { perceptionTags: perceptionSignals.perceptionTags }
+            : {}),
+        };
+
+        const enabledMoodsList = cfg.recall?.lessons?.enabledMoods;
+        const enabledSituationsList = cfg.recall?.lessons?.enabledSituations;
         const recalled = await recallMemories({
           db: this.deps.db,
           dataDir: this.deps.dataDir,
@@ -2457,6 +2674,14 @@ export class DirectEngine {
           recentTurns: opts.recentTurns,
           activityHint: effectiveActivityHint,
           activities: activeSituationActivities,
+          situation: situationContext,
+          explicitActivities: explicitSituationActivities,
+          ...(Array.isArray(enabledMoodsList)
+            ? { enabledLessonMoods: new Set(enabledMoodsList as LessonMood[]) }
+            : {}),
+          ...(Array.isArray(enabledSituationsList)
+            ? { enabledLessonSituations: new Set(enabledSituationsList as LessonSituation[]) }
+            : {}),
           embedding: this.deps.embedding,
           reranker: this.deps.reranker,
           decisionClient: this.deps.decisionClient,
@@ -2464,11 +2689,12 @@ export class DirectEngine {
           recallConfig: cfg.recall,
         });
         recallCount = recalled.items.length + (recalled.verbatimItems?.length ?? 0);
+        lessonPins = recalled.lessonPins ?? [];
         let renderedBlock = recalled.renderedBlock;
         if (renderedBlock && recalled.items.length > 0 && this.deps.hubProvider?.buildRecallLinksContext) {
           try {
             const regularPaths = recalled.items
-              .filter((i) => i.track !== "lesson_hint")
+              .filter((i) => i.track !== "lesson_hint" && i.track !== "lesson_pin")
               .map((i) => i.path);
             const hubLinks =
               regularPaths.length > 0
@@ -2498,6 +2724,7 @@ export class DirectEngine {
             sourceTurnId: opts.turnId,
             recallCount,
             renderedBlock,
+            ...(lessonPins.length > 0 ? { lessonPins } : {}),
           });
         }
       } else {
@@ -2881,8 +3108,10 @@ export class DirectEngine {
     const userShareBlock = opts.userShare?.content?.trim()
       ? `[${userLabel}从抽屉取出《${opts.userShare.title || "未命名便签"}》一次性递给你看这一次（原件仍留在对方抽屉）]\n${opts.userShare.content.trim()}${userShareImageNote}`
       : "";
+    const pinnedLessonsBlock = renderPinnedLessonsBlock(lessonPins);
     const topText = [
       (opts.turnEnvelope ?? opts.timeHint)?.trim() ?? "",
+      pinnedLessonsBlock,
       displayUserText,
       userShareBlock,
       videoNote,
@@ -2922,6 +3151,7 @@ export class DirectEngine {
       injectedDoorNoteMaxId,
       deliveredDueKeys,
       recallCount,
+      lessonPins,
       ...(activeActivityCtx?.snapshot ? { activitySnapshot: activeActivityCtx.snapshot } : {}),
     };
   }
@@ -3808,6 +4038,12 @@ export class DirectEngine {
     let consumedPrefixDeltaEntries: Array<[string, string]> = [];
     let pendingAnnouncedStateLongTerm: { set: true; value: string | null } | null = null;
     let pendingTurnEnvelope: TurnEnvelope | null = null;
+    let pendingLessonPins: Array<{
+      path: string;
+      title: string;
+      body: string;
+      updatedAt: number;
+    }> = [];
     let deliveredDueKeys: string[] = [];
     let recallCount: number;
     let wakeCinemaSnapshot: Record<string, unknown> | undefined = cp?.wakeCinemaSnapshot;
@@ -3845,6 +4081,7 @@ export class DirectEngine {
       consumedPrefixDeltaEntries = cp.consumedPrefixDeltaEntries ?? [];
       pendingAnnouncedStateLongTerm = cp.pendingAnnouncedStateLongTerm ?? null;
       pendingTurnEnvelope = cp.pendingTurnEnvelope ?? null;
+      pendingLessonPins = cp.pendingLessonPins ? [...cp.pendingLessonPins] : [];
       recallCount = cp.recallCount;
       if (cp.recallCount > 0 && this.deps.db && cp.turnId !== turnId) {
         cloneTurnRecallTraces(this.deps.db, cp.turnId, turnId, this.deps.clock.now());
@@ -4050,6 +4287,12 @@ export class DirectEngine {
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;
       deliveredDueKeys = dynamic.deliveredDueKeys;
       recallCount = dynamic.recallCount;
+      pendingLessonPins = dynamic.lessonPins.map((p) => ({
+        path: p.path,
+        title: p.title,
+        body: p.body,
+        updatedAt: p.updatedAt,
+      }));
       messages = [
         ...history,
         { role: "user", content: dynamic.content, timestamp: this.deps.clock.now() },
@@ -4498,6 +4741,15 @@ export class DirectEngine {
         ...(consumedPrefixDeltaEntries.length > 0 ? { consumedPrefixDeltaEntries } : {}),
         ...(pendingAnnouncedStateLongTerm ? { pendingAnnouncedStateLongTerm } : {}),
         ...(pendingTurnEnvelope ? { pendingTurnEnvelope } : {}),
+        ...(pendingLessonPins.length > 0
+          ? {
+              pendingLessonPins: pendingLessonPins.map((p) => ({
+                ...p,
+                title: redactSecrets(p.title).text,
+                body: redactSecrets(p.body).text,
+              })),
+            }
+          : {}),
         recallCount,
         completedToolSteps,
         rolledOver: thresholdReached,
@@ -5298,6 +5550,25 @@ export class DirectEngine {
           });
           opts.callbacks?.onWakeTriggerPersisted?.(wakeTriggerEv);
         }
+        for (const pin of pendingLessonPins) {
+          this.deps.events.append({
+            sessionId: turnSessionId,
+            turnId,
+            groupId: opts.groupId ?? null,
+            version: opts.version ?? 1,
+            role: "system",
+            kind: "lesson_pin",
+            content: pin.body,
+            metadata: {
+              cardPath: pin.path,
+              path: pin.path,
+              title: pin.title,
+              updatedAt: pin.updatedAt,
+              ...(opts.userEventId ? { userEventId: opts.userEventId } : {}),
+            },
+          });
+        }
+        pendingLessonPins.length = 0;
         for (const stepRec of pendingToolSteps) {
           this.deps.events.append({
             sessionId: turnSessionId,

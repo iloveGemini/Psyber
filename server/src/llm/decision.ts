@@ -326,6 +326,8 @@ export interface DynamicDecisionClientDeps {
   chatClientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
   /** 可选单次决策超时（毫秒，默认 15_000） */
   timeoutMs?: number;
+  /** 禁用运行时向 `digest` 槽位的静默降级（供离线评测/准确率验收确保只统计真实 `decision` 槽位） */
+  disableDigestFallback?: boolean;
 }
 
 /**
@@ -387,7 +389,7 @@ export class DynamicDecisionClient implements DecisionClient {
     );
 
     const resolveDigestFallback = (primarySlot?: ResolvedByokSlot): ResolvedByokSlot | null => {
-      if (!hasExplicitDecision || !hasExplicitDigest) return null;
+      if (this.deps.disableDigestFallback || !hasExplicitDecision || !hasExplicitDigest) return null;
       const digestResolved = resolveByokSlot(config, creds, "digest");
       if (!digestResolved.ok) return null;
       if (

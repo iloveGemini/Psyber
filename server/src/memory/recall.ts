@@ -50,13 +50,33 @@ import {
   collectSessionSeenLessons,
   computeLessonSituationKey,
   computeLessonUnreadBackoffSet,
+  computeSituationTimeSlot,
   normalizeLessonPath,
   normalizeSituationActivities,
 } from "./lesson_lifecycle.ts";
+import {
+  LESSON_MOOD_VALUES,
+  LESSON_SITUATION_VALUES,
+  isBlockedByHardFactManualSlots,
+  matchLessonSituationTriggers,
+  normalizeLessonActivity,
+  parseStoredSituationTriggers,
+  triggersUseMood,
+  triggersUseSituation,
+  type DetectedSituationStates,
+  type LessonMood,
+  type LessonSituation,
+  type LessonSituationTriggers,
+  type RecallSituationContext,
+} from "./lesson_slots.ts";
 
 export type {
+  DetectedSituationStates,
   EmbeddingClient,
   EntityDirectMatch,
+  LessonMood,
+  LessonSituation,
+  RecallSituationContext,
   RecalledVerbatim,
   RerankerClient,
   RrfFusedItem,
@@ -96,11 +116,21 @@ export interface RecalledCard {
   excerpt: string;
 }
 
+export interface RecalledLessonPin extends RecalledCard {
+  track: "lesson_pin";
+  /** 已脱敏与上限裁剪的经验卡正文，供 DirectEngine 合并渲染至 Segment 2 `<pinned_lesson>` 并落盘 `kind="lesson_pin"` */
+  body: string;
+}
+
 export interface RecallResult {
   skipped: boolean;
   items: RecalledCard[];
   /** 两段式 `hint_only` / `hybrid` 模式下以 `<lesson_hints>` 递送的经验索引（同存于 items 中且 track = "lesson_hint"） */
   lessonHints?: RecalledCard[];
+  /** `hybrid` 模式下高置信静默固化进 Segment 2 的经验卡（同存于 items 中且 track = "lesson_pin"） */
+  lessonPins?: RecalledLessonPin[];
+  /** 当轮 Decision 门控高置信判出的情绪/互动局面枚举（供评测与留痕，绝不进前台对话上下文与习惯画像） */
+  detectedSituationStates?: DetectedSituationStates;
   /** 经 Decision 精排通过的历史原话证据切片（无裁判或超时时恒为空） */
   verbatimItems?: RecalledVerbatim[];
   renderedBlock: string | null;
@@ -158,30 +188,153 @@ export interface RecallGateQuestionSpec {
 export interface RecallGatePromptSpec {
   needsMemory: RecallGateQuestionSpec;
   cardRelevance: RecallGateQuestionSpec;
+  lessonRelevance: RecallGateQuestionSpec;
   eventRelevance: RecallGateQuestionSpec;
   evidenceSufficient: RecallGateQuestionSpec;
   hopNeighborRelevance: RecallGateQuestionSpec;
+  moods: Record<LessonMood, RecallGateQuestionSpec>;
+  situations: Record<LessonSituation, RecallGateQuestionSpec>;
 }
+
+/** 门控枚举态判定高置信门槛（宁漏勿误，守住 §3.3 精确率 ≥ 0.9 目标） */
+export const LESSON_SLOT_CONFIDENCE_THRESHOLD = 0.7;
 
 const DEFAULT_GATE_NEEDS_MEMORY: RecallGateQuestionSpec = {
   instructions:
     "根据 `<conversation>` 中的对话窗口与 `<resident_context>` 常驻记忆，判断最后一条 `user` 消息是否需要额外翻查历史记忆卡片才能自然接好。",
   criteria: {
     true_description:
-      "最后一条 `user` 消息明确回指过去的具体事件、原话、约定、人或故事细节；或正在续接需要历史细节支撑的长期线索/共同活动；或当下情境明显触发了过往教训或背景故事，单靠 `<conversation>` 与 `<resident_context>` 无法补全关键细节。",
+      "最后一条 `user` 消息明确回指过去的具体事件、原话、约定、人或故事细节；或正在续接需要历史细节支撑的长期线索/共同活动；或当下话题明显需要常驻记忆之外的背景故事支撑，单靠 `<conversation>` 与 `<resident_context>` 无法补全关键细节。",
     false_description:
-      "仅凭当前 `<conversation>` 与 `<resident_context>`（称呼、近期状态、未完挂念）就足以自然接话；或只是当下闲聊、情绪宣泄、客套寒暄、简短回应、纯即时操作或全新话题，此时硬翻旧账反而出戏。",
+      "仅凭当前 `<conversation>` 与 `<resident_context>`（称呼、近期状态、未完挂念）就足以自然接话；或只是当下闲聊、情绪宣泄、客套寒暄、简短回应、纯即时操作或全新话题，此时硬翻旧账反而出戏。绝对不要因为 `<lesson_situation>` 中出现的时段、活动、感知状态或情绪状态而抬升 `needs_memory`（经验卡由独立通道处理）。",
   },
 };
 
 const DEFAULT_GATE_CARD_RELEVANCE: RecallGateQuestionSpec = {
   instructions:
-    "结合 `<resident_context>` 与 `<conversation>`，判断候选卡片 `{{card_id}}`（来自 `<memory_catalog>` 或 `<candidates>`）是否能提供常驻记忆之外的实质历史细节、原话、故事进度或教训支撑，值得在此刻自然想起。",
+    "结合 `<resident_context>` 与 `<conversation>`（忽略 `<lesson_situation>`），判断普通历史记忆候选卡片 `{{card_id}}`（来自 `<memory_catalog>` 或 `<candidates>`）是否能提供常驻记忆之外的实质历史细节、原话或故事进度支撑，值得在此刻自然想起。",
   criteria: {
     true_description:
-      "卡片 `{{card_id}}` 的主题、经历、原话或触发条件（`when_to_recall`）直接回应最后一条 `user` 消息的回指、续接当前讨论的线索，或为当下话题补充常驻记忆里没有的关键背景与教训（若卡片标有 `[冷记忆]`，仅当对话明确点名或直接追问此事时才判为 true）。",
+      "卡片 `{{card_id}}` 的主题、经历、原话或触发条件（`when_to_recall`）直接回应最后一条 `user` 消息的回指、续接当前讨论的线索，或为当下话题补充常驻记忆里没有的关键背景（若卡片标有 `[冷记忆]`，仅当对话明确点名或直接追问此事时才判为 true）。",
     false_description:
       "卡片 `{{card_id}}` 的信息已被 `<resident_context>` 充分覆盖；或只是与对话出现偶然的字面撞词、泛泛话题沾边；或属于无关旧事（尤其是标有 `[冷记忆]` 但对话并未点名或追问此事），强行带入会让回复显得刻意翻旧账。",
+  },
+};
+
+const DEFAULT_GATE_LESSON_RELEVANCE: RecallGateQuestionSpec = {
+  instructions:
+    "结合 `<lesson_situation>`（当前客观时段、活动与感知情境）、`<conversation>` 与 `<resident_context>`，判断经验卡片 `{{card_id}}`（来自 `<lesson_candidates>` 或 `<memory_catalog>`）的触发条件（`when_to_recall` 与槽位）是否在此时此刻明确成立，且对本轮回应方式有直接修正价值。",
+  criteria: {
+    true_description:
+      "`<lesson_situation>` 中的活动/时段/感知，或 `<conversation>` 中最后一条 `user` 消息表现出的话题、情绪与互动状态，清晰命中卡片 `{{card_id}}` 的 `when_to_recall`（及已填槽位），带上这条经验会让本轮回应分寸有明显改善。",
+    false_description:
+      "当前情境与对话并未清晰命中卡片 `{{card_id}}` 的触发条件；或仅靠宽泛时段/字面偶现词擦边；或卡片标注的特定活动/前提此刻并不成立，带入只会分散注意力或显得刻意。",
+  },
+};
+
+const DEFAULT_GATE_MOODS: Record<LessonMood, RecallGateQuestionSpec> = {
+  low: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息（结合紧邻上文），判断对方此刻是否明确处于低落、难过、委屈或失落情绪中（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息清晰流露出低落、难过、委屈、伤心、失落、提不起劲、自我怀疑或沮丧感。",
+      false_description:
+        "只是平淡陈述日常、开玩笑自嘲、表达困倦/身体不适（属于 tired/unwell），或指向外部生气/烦躁（irritated）或未来担忧（anxious），没有明确低落证据时一律判 false。",
+    },
+  },
+  irritated: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息（结合紧邻上文），判断对方此刻是否明确处于针对外部人/事的烦躁、生气或窝火情绪中（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息清晰表现出对第三方（同事、甲方、路人、突发破事、卡顿软件等）的不耐烦、烦躁、生气、抓狂或气愤。",
+      false_description:
+        "不满直接冲着 Psyber 来的（属于 conflict 而非 irritated）；或只是平静吐槽、客观描述麻烦、悲伤低落或玩笑式抱怨，一律判 false。",
+    },
+  },
+  anxious: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息（结合紧邻上文），判断对方此刻是否明确处于对某件事的焦虑、紧张、担心或忐忑状态中（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息明确表达对即将发生或尚未落定之事的焦虑、紧张、害怕搞砸、心慌或睡不着的担心。",
+      false_description:
+        "只是冷静规划任务、普通询问方案、事后抱怨/难过，或轻描淡写说有点忙，没有明确紧张/担心情绪时一律判 false。",
+    },
+  },
+  tired: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息（结合紧邻上文），判断对方此刻是否明确说自己累、困、疲惫或精力耗尽（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息明确表达身体或精神很累、困得睁不开眼、精力掏空、加班/连轴转后累瘫等疲惫状态。",
+      false_description:
+        "只是礼貌道别说“我去睡了/晚安/先忙了”（未诉说疲惫，属于 leaving）；或是在说生病发烧疼痛（属于 unwell）；或未表达累/困，一律判 false。",
+    },
+  },
+  unwell: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息（结合紧邻上文），判断对方此刻是否明确处于生病、疼痛或身体不适状态中（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息明确提到自己此刻发烧、感冒、咳嗽、头疼、胃疼、肚子疼、经痛、受伤、过敏、头晕恶心等具体身体不适或病痛。",
+      false_description:
+        "只是说困、累、没精神（无具体病痛，属于 tired）；或聊别人病情、回忆旧病、比喻性说“头大/心累”，一律判 false。",
+    },
+  },
+};
+
+const DEFAULT_GATE_SITUATIONS: Record<LessonSituation, RecallGateQuestionSpec> = {
+  conflict: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息与紧邻上文，判断双方此刻是否明确处于针对 Psyber 本人的分歧、争论或不满冲突局面中（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息明确表达对 Psyber 刚才的回复、态度、做法或观点的不满、反驳、质疑、受伤或争论。",
+      false_description:
+        "对方是在骂第三方/吐槽生活（生气对象不是 Psyber，属于 irritated/venting）；或是轻松打趣、友好讨论并无摩擦或不满，一律判 false。",
+    },
+  },
+  venting: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息与紧邻上文，判断对方此刻是否明确在具体吐槽倾诉、发泄情绪（希望被听见和共情，而非求行动方案，宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息在倾诉具体的糟心事、发牢骚、倒苦水或吐槽某人某事，重点是宣泄感受与求理解，并未开口询问“怎么办/给个建议”。",
+      false_description:
+        "明确在问办法、求建议、让帮忙选方案或排查问题（属于 seeking_help 而非 venting）；或只是简短报备近况、闲聊或冲着 Psyber 吵架（conflict），一律判 false。",
+    },
+  },
+  seeking_help: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息与紧邻上文，判断对方此刻是否明确在向 Psyber 求建议、求方案、求帮忙拿主意或解决具体问题（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息明确提出求助、咨询意见、请求出主意、比选方案或帮忙分析解决某个问题。",
+      false_description:
+        "只是发泄吐槽、反问修辞（如“怎么会有这种人啊？”并非真的求方案，属于 venting）；或纯聊看法、闲聊、随口分享进展未要求建议，一律判 false。",
+    },
+  },
+  sharing_news: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息与紧邻上文，判断对方此刻是否明确在主动分享好消息、个人成就、开心事或刚遇到的新鲜趣事（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息明显带着分享欲、兴奋或喜悦，主动告知一个好消息、小成就、意外惊喜或有趣的新发现。",
+      false_description:
+        "只是平淡日常流水账（如“刚吃完饭”、“到家了”）、吐槽坏消息、求建议或附和回应，一律判 false。",
+    },
+  },
+  leaving: {
+    instructions:
+      "只根据 `<conversation>` 中最后一条 `user` 消息与紧邻上文，判断对方此刻是否明确表示马上要结束这段对话、去忙别的事、出门或去睡觉了（宁漏勿误）。",
+    criteria: {
+      true_description:
+        "最后一条 `user` 消息明确发出告别或暂离信号（如“我先去忙了”、“晚安，睡啦”、“开会去了回头聊”、“先下了”）。",
+      false_description:
+        "只是说自己累、困、忙了一天但还在继续聊（无要走的意思，属于 tired）；或提到等会儿可能要忙但此刻仍在展开话题，一律判 false。",
+    },
   },
 };
 
@@ -329,7 +482,7 @@ function parseQuestionSection(
 
 export function parseRecallGatePrompt(body: string): RecallGatePromptSpec {
   const topHeadingRe =
-    /^#\s+(needs_memory|card_relevance|event_relevance|evidence_sufficient|hop_neighbor_relevance)[ \t]*\r?$/gm;
+    /^#\s+(needs_memory|card_relevance|lesson_relevance|event_relevance|evidence_sufficient|hop_neighbor_relevance|mood_[a-z_]+|situation_[a-z_]+)[ \t]*\r?$/gm;
   const sections = new Map<string, string>();
   const matches: Array<{ name: string; start: number; contentStart: number }> = [];
   let m: RegExpExecArray | null;
@@ -342,9 +495,25 @@ export function parseRecallGatePrompt(body: string): RecallGatePromptSpec {
     sections.set(cur.name, body.slice(cur.contentStart, nextStart));
   }
 
+  const moods = {} as Record<LessonMood, RecallGateQuestionSpec>;
+  for (const id of LESSON_MOOD_VALUES) {
+    moods[id] = parseQuestionSection(sections.get(`mood_${id}`), DEFAULT_GATE_MOODS[id]);
+  }
+  const situations = {} as Record<LessonSituation, RecallGateQuestionSpec>;
+  for (const id of LESSON_SITUATION_VALUES) {
+    situations[id] = parseQuestionSection(
+      sections.get(`situation_${id}`),
+      DEFAULT_GATE_SITUATIONS[id],
+    );
+  }
+
   return {
     needsMemory: parseQuestionSection(sections.get("needs_memory"), DEFAULT_GATE_NEEDS_MEMORY),
     cardRelevance: parseQuestionSection(sections.get("card_relevance"), DEFAULT_GATE_CARD_RELEVANCE),
+    lessonRelevance: parseQuestionSection(
+      sections.get("lesson_relevance"),
+      DEFAULT_GATE_LESSON_RELEVANCE,
+    ),
     eventRelevance: parseQuestionSection(sections.get("event_relevance"), DEFAULT_GATE_EVENT_RELEVANCE),
     evidenceSufficient: parseQuestionSection(
       sections.get("evidence_sufficient"),
@@ -354,6 +523,8 @@ export function parseRecallGatePrompt(body: string): RecallGatePromptSpec {
       sections.get("hop_neighbor_relevance"),
       DEFAULT_GATE_HOP_NEIGHBOR_RELEVANCE,
     ),
+    moods,
+    situations,
   };
 }
 
@@ -376,13 +547,67 @@ function buildNoulQuestion(spec: RecallGateQuestionSpec, itemId?: string): Decis
   return q;
 }
 
-async function loadRecallGateInstructions(promptsDir?: string): Promise<RecallGatePromptSpec> {
+/** 为当轮 Decision 并行追加情绪与互动局面枚举判定题（零额外往返；评测与线上共用单一实现） */
+export function buildMoodSituationQuestions(
+  promptInst: RecallGatePromptSpec,
+  opts: {
+    includeMoods?: boolean;
+    includeSituations?: boolean;
+    enabledMoods?: ReadonlySet<LessonMood>;
+    enabledSituations?: ReadonlySet<LessonSituation>;
+  } = {},
+): Record<string, DecisionQuestion> {
+  const questions: Record<string, DecisionQuestion> = {};
+  if (opts.includeMoods !== false) {
+    for (const id of LESSON_MOOD_VALUES) {
+      if (opts.enabledMoods && !opts.enabledMoods.has(id)) continue;
+      questions[`mood_${id}`] = buildNoulQuestion(promptInst.moods[id]);
+    }
+  }
+  if (opts.includeSituations !== false) {
+    for (const id of LESSON_SITUATION_VALUES) {
+      if (opts.enabledSituations && !opts.enabledSituations.has(id)) continue;
+      questions[`situation_${id}`] = buildNoulQuestion(promptInst.situations[id]);
+    }
+  }
+  return questions;
+}
+
+/** 从 Decision 响应中按高置信门槛提取当轮枚举态（宁漏勿误，评测与线上共用） */
+export function extractDetectedSituationStates(
+  answers: Record<string, { noul?: number } | undefined>,
+  opts?: {
+    threshold?: number;
+    enabledMoods?: ReadonlySet<LessonMood>;
+    enabledSituations?: ReadonlySet<LessonSituation>;
+  },
+): DetectedSituationStates {
+  const th = opts?.threshold ?? LESSON_SLOT_CONFIDENCE_THRESHOLD;
+  const mood: LessonMood[] = [];
+  for (const id of LESSON_MOOD_VALUES) {
+    if (opts?.enabledMoods && !opts.enabledMoods.has(id)) continue;
+    const score = answers[`mood_${id}`]?.noul ?? 0;
+    if (score >= th) mood.push(id);
+  }
+  const situation: LessonSituation[] = [];
+  for (const id of LESSON_SITUATION_VALUES) {
+    if (opts?.enabledSituations && !opts.enabledSituations.has(id)) continue;
+    const score = answers[`situation_${id}`]?.noul ?? 0;
+    if (score >= th) situation.push(id);
+  }
+  return { mood, situation };
+}
+
+export async function loadRecallGateInstructions(promptsDir?: string): Promise<RecallGatePromptSpec> {
   const defaults: RecallGatePromptSpec = {
     needsMemory: DEFAULT_GATE_NEEDS_MEMORY,
     cardRelevance: DEFAULT_GATE_CARD_RELEVANCE,
+    lessonRelevance: DEFAULT_GATE_LESSON_RELEVANCE,
     eventRelevance: DEFAULT_GATE_EVENT_RELEVANCE,
     evidenceSufficient: DEFAULT_GATE_EVIDENCE_SUFFICIENT,
     hopNeighborRelevance: DEFAULT_GATE_HOP_NEIGHBOR_RELEVANCE,
+    moods: DEFAULT_GATE_MOODS,
+    situations: DEFAULT_GATE_SITUATIONS,
   };
   if (!promptsDir) return defaults;
   try {
@@ -406,6 +631,87 @@ interface CandidateEntry {
   directTitleHit?: boolean;
   /** 长卡命中的最相关片段（供精排与聚焦注入复用） */
   matchedChunk?: CardChunk | null;
+  /** `lessons/` 严格手写槽位命中（Spec 14 §5.2，满足同字段 OR / 跨字段 AND） */
+  manualSlotMatched?: boolean;
+  /** `lessons/` 显式活跃活动命中（供 hybrid `lesson_pin` 资格判定） */
+  explicitActivityMatched?: boolean;
+  /** `lessons/` 是否由当前 `<situation>`（手写槽位 / 自动标签 / 显式活动）触发 */
+  situationTriggered?: boolean;
+}
+
+const LESSON_PIN_MAX_CHARS = 1500;
+const MAX_LESSON_PINS = 2;
+const MAX_LESSON_DECISION_POOL = 12;
+
+function renderLessonSituationBlock(sit: RecallSituationContext): string {
+  const lines: string[] = [`时间：${escapePromptXml(sit.timeLabel)}`];
+  if (sit.activities.length > 0) {
+    lines.push(`当前活动：${escapePromptXml(sit.activities.join("、"))}`);
+  }
+  if (sit.perceptionSummary) {
+    lines.push(`感知快照：${escapePromptXml(clipForGate(sit.perceptionSummary, 160))}`);
+  } else if (sit.perceptionTags && sit.perceptionTags.length > 0) {
+    lines.push(`感知标签：${escapePromptXml(sit.perceptionTags.join(", "))}`);
+  }
+  return `<lesson_situation note="仅用于评估 <lesson_candidates> 经验卡，不影响 needs_memory 与普通历史记忆判断">\n${lines.join("\n")}\n</lesson_situation>`;
+}
+
+function defaultSituationTimeLabel(
+  timeSlot: RecallSituationContext["timeSlot"],
+  dayType: RecallSituationContext["dayType"],
+): string {
+  const slotZh =
+    timeSlot === "late_night"
+      ? "深夜"
+      : timeSlot === "morning"
+        ? "上午"
+        : timeSlot === "afternoon"
+          ? "下午"
+          : "晚间";
+  return `${slotZh} · ${dayType === "workday" ? "工作日" : "休息日"}`;
+}
+
+function inferFallbackDayType(epochMs: number, timeZone: string): "workday" | "offday" {
+  try {
+    const wd = new Intl.DateTimeFormat("en-US", { timeZone, weekday: "short" }).format(
+      new Date(epochMs),
+    );
+    return wd === "Sat" || wd === "Sun" ? "offday" : "workday";
+  } catch {
+    const d = new Date(epochMs).getUTCDay();
+    return d === 0 || d === 6 ? "offday" : "workday";
+  }
+}
+
+function sanitizePinnedLessonBody(rawBody: string): string {
+  const redacted = redactSecrets(rawBody).text.trim();
+  const capped =
+    redacted.length <= LESSON_PIN_MAX_CHARS
+      ? redacted
+      : `${redacted.slice(0, LESSON_PIN_MAX_CHARS - 20)}…（全文略，如需细则可 read）`;
+  // 防止卡片正文内偶现 </pinned_lesson> 破坏包裹结构
+  return capped.replace(/<\/?pinned_lesson\b[^>]*>/gi, (m) => escapePromptXml(m));
+}
+
+function parseSituationStatesJson(raw: string | null | undefined): DetectedSituationStates | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    const moodSet = new Set<string>(LESSON_MOOD_VALUES);
+    const sitSet = new Set<string>(LESSON_SITUATION_VALUES);
+    const mood = Array.isArray(obj.mood)
+      ? obj.mood.filter((v): v is LessonMood => typeof v === "string" && moodSet.has(v))
+      : [];
+    const situation = Array.isArray(obj.situation)
+      ? obj.situation.filter((v): v is LessonSituation => typeof v === "string" && sitSet.has(v))
+      : [];
+    if (mood.length === 0 && situation.length === 0) return null;
+    return { mood, situation };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -428,6 +734,16 @@ export async function recallMemories(opts: {
   activityHint?: string;
   /** 当前活跃活动列表（用于计算 lessons/ 未读退避的 situationKey，不覆盖 activityHint 路由优先级） */
   activities?: string[];
+  /** 当前客观情境上下文（Spec 14 §5.1：严格隔离仅用于 lessons/ 召回，绝不抬升普通记忆 needs_memory） */
+  situation?: RecallSituationContext;
+  /** 显式活跃活动列表（如伴看 cinema/cowatch，用于 hybrid lesson_pin 判定；缺省自动取 activityHint） */
+  explicitActivities?: string[];
+  /** 强制触发当轮 mood/situation 门控判定（离线评测用；线上按是否存在相关经验卡按需开启） */
+  detectSituationStates?: boolean;
+  /** 可选：仅启用通过 §3.3 门控准确率验收的情绪枚举取值（缺省全部启用） */
+  enabledLessonMoods?: ReadonlySet<LessonMood>;
+  /** 可选：仅启用通过 §3.3 门控准确率验收的互动局面枚举取值（缺省全部启用） */
+  enabledLessonSituations?: ReadonlySet<LessonSituation>;
   embedding?: EmbeddingClient;
   reranker?: RerankerClient;
   decisionClient?: DecisionClient;
@@ -469,10 +785,15 @@ export async function recallMemories(opts: {
   const verbatimCfg = cfg.verbatim ?? DEFAULT_RECALL_CONFIG.verbatim!;
   const verbatimRerankThreshold = Math.max(rerankThreshold, verbatimCfg.rerankThreshold ?? 0.55);
   const lessonsCfg = cfg.lessons ?? DEFAULT_RECALL_CONFIG.lessons!;
-  // Slice 2：默认跑 "hint_only"，"hybrid" 待 Slice 3 接通 <situation> 后再启用自动 lesson_pin，当前安全按 hint_only 走
-  const useLessonHints = lessonsCfg.deliveryMode !== "legacy_dynamic";
+  const lessonDeliveryMode = lessonsCfg.deliveryMode;
+  const useLessonHints = lessonDeliveryMode !== "legacy_dynamic";
+  const allowLessonPin = lessonDeliveryMode === "hybrid";
+  const directPinThreshold = Math.max(rerankThreshold, lessonsCfg.directPinThreshold ?? 0.65);
   const MAX_LESSON_HINTS = 4;
-  const currentSituationActivities = normalizeSituationActivities(opts.activities, opts.activityHint);
+  const currentSituationActivities = normalizeSituationActivities(
+    [...(opts.activities ?? []), ...(opts.situation?.activities ?? [])],
+    opts.activityHint,
+  );
   const currentSituationActivityTag =
     currentSituationActivities.length > 0 ? currentSituationActivities.join(",") : null;
   const currentSituationKey = computeLessonSituationKey(
@@ -480,6 +801,37 @@ export async function recallMemories(opts: {
     clock.timeZone,
     currentSituationActivities,
   );
+  const explicitActivities = Array.from(
+    new Set(
+      [
+        ...(opts.explicitActivities ?? []),
+        ...(opts.activityHint ? [opts.activityHint] : []),
+      ]
+        .map(normalizeLessonActivity)
+        .filter(Boolean),
+    ),
+  );
+  const fallbackTimeSlot = computeSituationTimeSlot(nowMs, clock.timeZone);
+  const fallbackDayType = inferFallbackDayType(nowMs, clock.timeZone);
+  const baseSituation: RecallSituationContext = opts.situation
+    ? {
+        ...opts.situation,
+        activities: Array.from(
+          new Set(
+            [...opts.situation.activities, ...currentSituationActivities]
+              .map(normalizeLessonActivity)
+              .filter(Boolean),
+          ),
+        ),
+      }
+    : {
+        timeSlot: fallbackTimeSlot,
+        dayType: fallbackDayType,
+        timeLabel: defaultSituationTimeLabel(fallbackTimeSlot, fallbackDayType),
+        activities: Array.from(
+          new Set(currentSituationActivities.map(normalizeLessonActivity).filter(Boolean)),
+        ),
+      };
 
   const effectiveRerankThresholdFor = (cand: {
     row: CardIndexRow;
@@ -508,6 +860,17 @@ export async function recallMemories(opts: {
     rerankScore: number | null;
   };
   let lastTopCandidates: RecallLogCandidate[] = [];
+  let detectedSituationStates: DetectedSituationStates = { mood: [], situation: [] };
+
+  const formatSituationStatesJson = (): string | null => {
+    if (
+      detectedSituationStates.mood.length === 0 &&
+      detectedSituationStates.situation.length === 0
+    ) {
+      return null;
+    }
+    return JSON.stringify(detectedSituationStates);
+  };
 
   const persistRecallLog = (logInput: {
     outcome: RecallOutcome;
@@ -523,8 +886,8 @@ export async function recallMemories(opts: {
         `INSERT OR REPLACE INTO recall_logs (
           turn_id, session_id, query, outcome, gate_score,
           used_decision_gate, callback_bypassed_gate, timed_out,
-          time_filter_json, top_candidates_json, recalled_count, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          time_filter_json, top_candidates_json, recalled_count, situation_states_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         turnId,
         sessionId,
@@ -537,6 +900,7 @@ export async function recallMemories(opts: {
         logInput.timeFilterApplied ? JSON.stringify(logInput.timeFilterApplied) : null,
         lastTopCandidates.length > 0 ? JSON.stringify(lastTopCandidates.slice(0, 8)) : null,
         logInput.recalledCount,
+        formatSituationStatesJson(),
         nowMs,
       );
     } catch (err) {
@@ -751,6 +1115,10 @@ export async function recallMemories(opts: {
   let hopCardChunks: Map<string, EmbeddedCardChunk[]> | null = null;
   let hop0PoolAnchors: string[] = [];
 
+  const MAX_LESSON_POOL_PASSED = allowLessonPin
+    ? MAX_LESSON_PINS + MAX_LESSON_HINTS
+    : MAX_LESSON_HINTS;
+
   const candidateLogTrack = (row: CardIndexRow, fallbackTrack: string): string =>
     useLessonHints && row.space === "lessons" ? "lesson_hint" : fallbackTrack;
 
@@ -763,7 +1131,7 @@ export async function recallMemories(opts: {
     selected = passed.filter((c) => c.row.space !== "lessons").slice(0, 5);
     selectedLessons = passed
       .filter((c) => c.row.space === "lessons")
-      .slice(0, MAX_LESSON_HINTS);
+      .slice(0, MAX_LESSON_POOL_PASSED);
   };
 
   const cardBodyCache = new Map<string, string | null>();
@@ -814,6 +1182,12 @@ export async function recallMemories(opts: {
   };
 
   const rowByPath = new Map<string, CardIndexRow>(allValidNonCore.map((r) => [r.path, r]));
+  const lessonTriggersByPath = new Map<string, LessonSituationTriggers | null>();
+  for (const r of allValidNonCore) {
+    if (r.space === "lessons") {
+      lessonTriggersByPath.set(r.path, parseStoredSituationTriggers(r.situation_triggers));
+    }
+  }
 
   /**
    * 执行单次检索流程（可作用于时间窗收窄子集，或全量记忆池）：
@@ -837,6 +1211,295 @@ export async function recallMemories(opts: {
     hop0PoolAnchors = [];
     hopQueryVec = null;
     hopCardChunks = null;
+    detectedSituationStates = { mood: [], situation: [] };
+
+    const activeLessonRows = activePool.filter((r) => r.space === "lessons");
+    const isMoodAllowed = (m: LessonMood) =>
+      !opts.enabledLessonMoods || opts.enabledLessonMoods.has(m);
+    const isSituationAllowed = (s: LessonSituation) =>
+      !opts.enabledLessonSituations || opts.enabledLessonSituations.has(s);
+    const moodAllowEmpty = opts.enabledLessonMoods !== undefined && opts.enabledLessonMoods.size === 0;
+    const sitAllowEmpty =
+      opts.enabledLessonSituations !== undefined && opts.enabledLessonSituations.size === 0;
+    const needMoodQuestions =
+      !moodAllowEmpty &&
+      (Boolean(opts.detectSituationStates) ||
+        (useLessonHints &&
+          activeLessonRows.some((r) =>
+            triggersUseMood(lessonTriggersByPath.get(r.path), opts.enabledLessonMoods),
+          )));
+    const needSituationQuestions =
+      !sitAllowEmpty &&
+      (Boolean(opts.detectSituationStates) ||
+        (useLessonHints &&
+          activeLessonRows.some((r) =>
+            triggersUseSituation(lessonTriggersByPath.get(r.path), opts.enabledLessonSituations),
+          )));
+
+    const appendSituationStateQuestions = (
+      questions: Record<string, DecisionQuestion>,
+      promptInst: RecallGatePromptSpec,
+    ): void => {
+      if (!needMoodQuestions && !needSituationQuestions) return;
+      const stateQs = buildMoodSituationQuestions(promptInst, {
+        includeMoods: needMoodQuestions,
+        includeSituations: needSituationQuestions,
+        enabledMoods: opts.enabledLessonMoods,
+        enabledSituations: opts.enabledLessonSituations,
+      });
+      for (const [k, q] of Object.entries(stateQs)) {
+        questions[k] = q;
+      }
+    };
+
+    const resolveEffectiveSituationFromAnswers = (
+      answers: Record<string, { noul?: number } | undefined>,
+    ): RecallSituationContext => {
+      if (!needMoodQuestions && !needSituationQuestions) {
+        return baseSituation;
+      }
+      const detected = extractDetectedSituationStates(answers, {
+        enabledMoods: opts.enabledLessonMoods,
+        enabledSituations: opts.enabledLessonSituations,
+      });
+      const mergedMood = Array.from(new Set([...(baseSituation.mood ?? []), ...detected.mood]));
+      const mergedSituation = Array.from(
+        new Set([...(baseSituation.situation ?? []), ...detected.situation]),
+      );
+      detectedSituationStates = { mood: mergedMood, situation: mergedSituation };
+      return {
+        ...baseSituation,
+        mood: mergedMood,
+        situation: mergedSituation,
+      };
+    };
+
+    const formatLessonGateCardLine = async (
+      idx: number,
+      cand: CandidateEntry,
+      includeBody: boolean,
+    ): Promise<string> => {
+      const row = cand.row;
+      const hint = row.when_to_recall ? ` | 何时想起：${clipForGate(row.when_to_recall, 80)}` : "";
+      const triggers = lessonTriggersByPath.get(row.path);
+      const slotHints: string[] = [];
+      if (triggers?.manual?.activities?.length) {
+        slotHints.push(`活动=${triggers.manual.activities.join("/")}`);
+      }
+      if (triggers?.manual?.times?.length) {
+        slotHints.push(`时段=${triggers.manual.times.join("/")}`);
+      }
+      if (triggers?.manual?.perceptions?.length) {
+        slotHints.push(`感知=${triggers.manual.perceptions.join("/")}`);
+      }
+      if (triggers?.manual?.moods?.length) {
+        slotHints.push(`情绪=${triggers.manual.moods.join("/")}`);
+      }
+      if (triggers?.manual?.situations?.length) {
+        slotHints.push(`局面=${triggers.manual.situations.join("/")}`);
+      }
+      const slotTag = slotHints.length > 0 ? ` | 槽位[${slotHints.join(";")}]` : "";
+      if (!includeBody) {
+        return `[l${idx}] ${clipForGate(row.title, 40)}${slotTag}${hint}`;
+      }
+      const rawBody = await readCardBody(row.path);
+      const body = rawBody ? clipForGate(rawBody.replace(/\s+/g, " "), 220) : "";
+      return `[l${idx}] ${row.path} | 标题：${clipForGate(row.title, 40)}${slotTag}${hint}\n要点：${body}`;
+    };
+
+    const scoreLessonsWithEffectiveSituation = (
+      lessonCandidates: CandidateEntry[],
+      answers: Record<string, { noul?: number } | undefined>,
+      effectiveSituation: RecallSituationContext,
+      allowRegularByGate: boolean,
+    ): { passed: CandidateEntry[]; logEntries: RecallLogCandidate[] } => {
+      const passed: CandidateEntry[] = [];
+      const logEntries: RecallLogCandidate[] = [];
+      for (let i = 0; i < lessonCandidates.length; i++) {
+        const c = lessonCandidates[i]!;
+        const score = answers[`l${i}`]?.noul ?? 0;
+        const triggers = lessonTriggersByPath.get(c.row.path);
+        const match = matchLessonSituationTriggers(triggers, effectiveSituation, {
+          explicitActivities,
+          enforceMoodSituation: true,
+          enabledMoods: opts.enabledLessonMoods,
+          enabledSituations: opts.enabledLessonSituations,
+        });
+        logEntries.push({
+          path: c.row.path,
+          title: c.row.title,
+          track: allowLessonPin && (match.manualMatched || match.explicitActivityMatched) && score >= directPinThreshold
+            ? "lesson_pin"
+            : "lesson_hint",
+          semScore: c.semScore,
+          kwScore: c.kwScore,
+          rerankScore: score,
+        });
+        // 严格手写槽位不满足时禁止触发（除非用户直接点名了卡片标题）
+        if (match.manualBlocked && !c.directTitleHit) {
+          continue;
+        }
+        const situationTriggered =
+          match.manualMatched || match.autoMatched || match.explicitActivityMatched;
+        // 严格隔离：needs_memory 未通过时，仅放行命中当前 <situation> 的经验卡
+        if (!allowRegularByGate && !situationTriggered) {
+          continue;
+        }
+        if (score >= effectiveRerankThresholdFor(c)) {
+          passed.push({
+            ...c,
+            rerankScore: score,
+            finalScore: score,
+            manualSlotMatched: match.manualMatched,
+            explicitActivityMatched: match.explicitActivityMatched,
+            situationTriggered,
+          });
+        }
+      }
+      passed.sort(
+        (a, b) =>
+          b.finalScore - a.finalScore ||
+          Number(Boolean(b.manualSlotMatched)) - Number(Boolean(a.manualSlotMatched)) ||
+          Number(Boolean(b.explicitActivityMatched)) - Number(Boolean(a.explicitActivityMatched)) ||
+          b.row.updated_at - a.row.updated_at,
+      );
+      return { passed, logEntries };
+    };
+
+    /** 构建送入当轮单次 Decision 合并评估的 `lessons/` 候选池（优先已入池、硬事实匹配、含 mood/situation 槽位卡，零额外往返） */
+    const buildLessonDecisionPool = (existingCandidates: CandidateEntry[]): CandidateEntry[] => {
+      if (!useLessonHints || activeLessonRows.length === 0) return [];
+      const existingMap = new Map<string, CandidateEntry>();
+      for (const c of existingCandidates) {
+        if (c.row.space === "lessons") existingMap.set(c.row.path, c);
+      }
+
+      const scored: Array<{ entry: CandidateEntry; priority: number }> = [];
+      for (const row of activeLessonRows) {
+        const directHit = isDirectTitleHit(row);
+        const triggers = lessonTriggersByPath.get(row.path);
+        if (isBlockedByHardFactManualSlots(triggers, baseSituation) && !directHit) {
+          continue;
+        }
+        const existing = existingMap.get(row.path);
+        const hardMatch = matchLessonSituationTriggers(triggers, baseSituation, {
+          explicitActivities,
+          enforceMoodSituation: false,
+          enabledMoods: opts.enabledLessonMoods,
+          enabledSituations: opts.enabledLessonSituations,
+        });
+        const hasMoodOrSitManual = Boolean(
+          triggers?.manual?.moods?.some(isMoodAllowed) ||
+            triggers?.manual?.situations?.some(isSituationAllowed),
+        );
+        const hasMoodOrSitAuto = Boolean(
+          triggers?.auto?.moods?.some(isMoodAllowed) ||
+            triggers?.auto?.situations?.some(isSituationAllowed),
+        );
+
+        let priority = 0;
+        if (existing) priority += 100 + existing.finalScore * 10;
+        if (hardMatch.manualMatched) priority += 80;
+        if (hardMatch.explicitActivityMatched) priority += 70;
+        if (hasMoodOrSitManual) priority += 60;
+        if (hardMatch.autoMatched && !hardMatch.autoTimeOnly) priority += 40;
+        if (hasMoodOrSitAuto) priority += 30;
+        if (hardMatch.autoMatched && hardMatch.autoTimeOnly) priority += 15;
+        if (directHit) priority += 90;
+
+        if (priority <= 0) continue;
+        scored.push({
+          entry: existing ?? {
+            row,
+            track: "lesson_hint",
+            semScore: 0,
+            kwScore: 0,
+            rerankScore: null,
+            finalScore: 0,
+            directTitleHit: directHit,
+          },
+          priority,
+        });
+      }
+
+      scored.sort((a, b) => b.priority - a.priority || b.entry.row.updated_at - a.entry.row.updated_at);
+      return scored.slice(0, MAX_LESSON_DECISION_POOL).map((x) => x.entry);
+    };
+
+    /** 若库中超过 MAX_LESSON_DECISION_POOL 张经验卡，且当轮判出的 mood/situation 命中了溢出卡，补跑一次轻量 lessonRelevance 裁决（最多 5 张） */
+    const scoreOverflowSituationLessons = async (
+      alreadyScoredPaths: ReadonlySet<string>,
+      effectiveSituation: RecallSituationContext,
+      promptInst: RecallGatePromptSpec,
+      residentBlock: string | null,
+      convLines: string[],
+    ): Promise<{ passed: CandidateEntry[]; logEntries: RecallLogCandidate[] }> => {
+      if (!useLessonHints || !opts.decisionClient) return { passed: [], logEntries: [] };
+      if (
+        (effectiveSituation.mood?.length ?? 0) === 0 &&
+        (effectiveSituation.situation?.length ?? 0) === 0
+      ) {
+        return { passed: [], logEntries: [] };
+      }
+      const overflow: CandidateEntry[] = [];
+      for (const row of activeLessonRows) {
+        if (alreadyScoredPaths.has(row.path)) continue;
+        const triggers = lessonTriggersByPath.get(row.path);
+        const match = matchLessonSituationTriggers(triggers, effectiveSituation, {
+          explicitActivities,
+          enforceMoodSituation: true,
+          enabledMoods: opts.enabledLessonMoods,
+          enabledSituations: opts.enabledLessonSituations,
+        });
+        if (match.manualBlocked) continue;
+        if (match.manualMatched || match.autoMatched || match.explicitActivityMatched) {
+          overflow.push({
+            row,
+            track: "lesson_hint",
+            semScore: 0,
+            kwScore: 0,
+            rerankScore: null,
+            finalScore: 0,
+            manualSlotMatched: match.manualMatched,
+            explicitActivityMatched: match.explicitActivityMatched,
+            situationTriggered: true,
+          });
+        }
+        if (overflow.length >= 5) break;
+      }
+      if (overflow.length === 0) return { passed: [], logEntries: [] };
+      try {
+        const lessonLines: string[] = [];
+        const qMap: Record<string, DecisionQuestion> = {};
+        for (let i = 0; i < overflow.length; i++) {
+          lessonLines.push(await formatLessonGateCardLine(i, overflow[i]!, true));
+          qMap[`l${i}`] = buildNoulQuestion(promptInst.lessonRelevance, `[l${i}]`);
+        }
+        const ovInput = [
+          ...(residentBlock ? [residentBlock] : []),
+          "<conversation>",
+          convLines.join("\n"),
+          "</conversation>",
+          renderLessonSituationBlock(effectiveSituation),
+          "<lesson_candidates>",
+          lessonLines.join("\n\n"),
+          "</lesson_candidates>",
+        ].join("\n");
+        const ovRes = await opts.decisionClient.decide({
+          input: ovInput,
+          questions: qMap,
+          signal: AbortSignal.timeout(decisionTimeoutMs),
+        });
+        return scoreLessonsWithEffectiveSituation(
+          overflow,
+          ovRes.answers,
+          effectiveSituation,
+          false,
+        );
+      } catch {
+        return { passed: [], logEntries: [] };
+      }
+    };
 
     // 历史原话证据补充轨：严格仅在 Decision 裁判可用时粗筛并随同轮并行精排；无裁判绝不裸奔注入
     const sensitiveTitleTerms = !sensitiveAllowExternalEmbedding
@@ -1041,7 +1704,77 @@ export async function recallMemories(opts: {
 
   const runCatalogScan = async (): Promise<RecallResult | null> => {
     const catalogEntries = getCatalogRowsForScan();
-    if (!opts.decisionClient || (catalogEntries.length === 0 && verbatimCandidates.length === 0)) {
+    const regularCatalogEntries = useLessonHints
+      ? catalogEntries.filter((e) => e.row.space !== "lessons")
+      : catalogEntries;
+    const isMoodAllowed = (m: LessonMood) =>
+      !opts.enabledLessonMoods || opts.enabledLessonMoods.has(m);
+    const isSituationAllowed = (s: LessonSituation) =>
+      !opts.enabledLessonSituations || opts.enabledLessonSituations.has(s);
+    const lessonCatalogEntries: CandidateEntry[] = useLessonHints
+      ? catalogEntries
+          .filter((e) => {
+            if (e.row.space !== "lessons") return false;
+            const triggers = lessonTriggersByPath.get(e.row.path);
+            return (
+              !isBlockedByHardFactManualSlots(triggers, baseSituation) ||
+              e.directTitleHit ||
+              isDirectTitleHit(e.row)
+            );
+          })
+          .map((e) => {
+            const directHit = e.directTitleHit || isDirectTitleHit(e.row);
+            const triggers = lessonTriggersByPath.get(e.row.path);
+            const hardMatch = matchLessonSituationTriggers(triggers, baseSituation, {
+              explicitActivities,
+              enforceMoodSituation: false,
+              enabledMoods: opts.enabledLessonMoods,
+              enabledSituations: opts.enabledLessonSituations,
+            });
+            const hasMoodOrSitManual = Boolean(
+              triggers?.manual?.moods?.some(isMoodAllowed) ||
+                triggers?.manual?.situations?.some(isSituationAllowed),
+            );
+            const hasMoodOrSitAuto = Boolean(
+              triggers?.auto?.moods?.some(isMoodAllowed) ||
+                triggers?.auto?.situations?.some(isSituationAllowed),
+            );
+            let priority = 0;
+            if (hardMatch.manualMatched) priority += 80;
+            if (hardMatch.explicitActivityMatched) priority += 70;
+            if (hasMoodOrSitManual) priority += 60;
+            if (hardMatch.autoMatched && !hardMatch.autoTimeOnly) priority += 40;
+            if (hasMoodOrSitAuto) priority += 30;
+            if (hardMatch.autoMatched && hardMatch.autoTimeOnly) priority += 15;
+            if (directHit) priority += 90;
+            return {
+              priority,
+              entry: {
+                row: e.row,
+                track: "lesson_hint" as const,
+                semScore: 0,
+                kwScore: 0,
+                rerankScore: null,
+                finalScore: 0,
+                isCold: e.isCold,
+                directTitleHit: directHit,
+              },
+            };
+          })
+          .sort(
+            (a, b) =>
+              b.priority - a.priority || b.entry.row.updated_at - a.entry.row.updated_at,
+          )
+          .slice(0, MAX_LESSON_DECISION_POOL)
+          .map((x) => x.entry)
+      : [];
+
+    if (
+      !opts.decisionClient ||
+      (regularCatalogEntries.length === 0 &&
+        lessonCatalogEntries.length === 0 &&
+        verbatimCandidates.length === 0)
+    ) {
       return null;
     }
     try {
@@ -1051,16 +1784,24 @@ export async function recallMemories(opts: {
         `user: ${clipForGate(query, 320)}`,
       ];
       const catalogLines: string[] = [];
+      const lessonLines: string[] = [];
       const questions: Record<string, DecisionQuestion> = {
         needs_memory: buildNoulQuestion(promptInst.needsMemory),
       };
-      for (let i = 0; i < catalogEntries.length; i++) {
-        const entry = catalogEntries[i]!;
+      for (let i = 0; i < regularCatalogEntries.length; i++) {
+        const entry = regularCatalogEntries[i]!;
         const row = entry.row;
         const hint = row.when_to_recall ? `|${clipForGate(row.when_to_recall, 50)}` : "";
         const coldTag = entry.isCold ? "[冷记忆] " : "";
         catalogLines.push(`[c${i}] ${coldTag}${clipForGate(row.title, 36)}${hint}`);
         questions[`c${i}`] = buildNoulQuestion(promptInst.cardRelevance, `[c${i}]`);
+      }
+      for (let i = 0; i < lessonCatalogEntries.length; i++) {
+        lessonLines.push(await formatLessonGateCardLine(i, lessonCatalogEntries[i]!, false));
+        questions[`l${i}`] = buildNoulQuestion(promptInst.lessonRelevance, `[l${i}]`);
+      }
+      if (lessonLines.length > 0 || opts.detectSituationStates) {
+        appendSituationStateQuestions(questions, promptInst);
       }
 
       const inputParts: string[] = [
@@ -1072,6 +1813,14 @@ export async function recallMemories(opts: {
       if (catalogLines.length > 0) {
         inputParts.push("<memory_catalog>", catalogLines.join("\n"), "</memory_catalog>");
       }
+      if (lessonLines.length > 0) {
+        inputParts.push(
+          renderLessonSituationBlock(baseSituation),
+          "<lesson_candidates>",
+          lessonLines.join("\n"),
+          "</lesson_candidates>",
+        );
+      }
       appendVerbatimToDecision(inputParts, questions, promptInst);
 
       const res = await opts.decisionClient.decide({
@@ -1081,34 +1830,55 @@ export async function recallMemories(opts: {
       });
 
       usedDecisionGate = true;
+      const effectiveSituation = resolveEffectiveSituationFromAnswers(res.answers);
       gateScore = res.answers.needs_memory?.noul ?? 0.5;
-      if (gateScore < gateThreshold) {
-        if (pastCallbackCue) {
-          callbackBypassedGate = true;
-        } else {
-          selectedVerbatim = [];
+      const allowRegular = gateScore >= gateThreshold || pastCallbackCue;
+      if (gateScore < gateThreshold && pastCallbackCue) {
+        callbackBypassedGate = true;
+      }
+
+      const lessonScored = scoreLessonsWithEffectiveSituation(
+        lessonCatalogEntries,
+        res.answers,
+        effectiveSituation,
+        allowRegular,
+      );
+
+      if (!allowRegular) {
+        selectedVerbatim = [];
+        if (lessonScored.passed.length === 0) {
           return {
             skipped: true,
             items: [],
             verbatimItems: [],
+            ...(detectedSituationStates.mood.length > 0 || detectedSituationStates.situation.length > 0
+              ? { detectedSituationStates }
+              : {}),
             renderedBlock: null,
             gateScore,
             timedOut: false,
             usedDecisionGate: true,
           };
         }
+        // 严格隔离：needs_memory 未通过时，仅放行命中 <situation> 的 lessons/，普通记忆与原话恒为空
+        selected = [];
+        selectedLessons = lessonScored.passed.slice(0, MAX_LESSON_POOL_PASSED);
+        lastTopCandidates = lessonScored.logEntries
+          .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
+          .slice(0, 8);
+        return null;
       }
 
       const spaceKey = matchedActivitySlug ? `thread:${matchedActivitySlug}` : null;
       const scoredCatalog: Array<{ row: CardIndexRow; score: number; isCold: boolean }> = [];
-      const passed: CandidateEntry[] = [];
-      for (let i = 0; i < catalogEntries.length; i++) {
-        const entry = catalogEntries[i]!;
+      const passedRegular: CandidateEntry[] = [];
+      for (let i = 0; i < regularCatalogEntries.length; i++) {
+        const entry = regularCatalogEntries[i]!;
         const row = entry.row;
         const score = res.answers[`c${i}`]?.noul ?? 0;
         scoredCatalog.push({ row, score, isCold: entry.isCold });
         if (score >= effectiveRerankThresholdFor(entry)) {
-          passed.push({
+          passedRegular.push({
             row,
             track: entry.isCold
               ? "cold_direct"
@@ -1124,8 +1894,13 @@ export async function recallMemories(opts: {
           });
         }
       }
-      passed.sort((a, b) => b.finalScore - a.finalScore);
-      assignPassedCandidates(passed);
+      passedRegular.sort((a, b) => b.finalScore - a.finalScore);
+      if (useLessonHints) {
+        selected = passedRegular.slice(0, 5);
+        selectedLessons = lessonScored.passed.slice(0, MAX_LESSON_POOL_PASSED);
+      } else {
+        assignPassedCandidates(passedRegular);
+      }
       const verbatimLogEntries = scoreVerbatimFromAnswers(res.answers);
       scoredCatalog.sort((a, b) => b.score - a.score);
       lastTopCandidates = [
@@ -1137,6 +1912,7 @@ export async function recallMemories(opts: {
           kwScore: 0,
           rerankScore: x.score,
         })),
+        ...lessonScored.logEntries.slice(0, 4),
         ...verbatimLogEntries.slice(0, 4),
       ]
         .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
@@ -1631,6 +2407,8 @@ export async function recallMemories(opts: {
       includeNeedsMemory: boolean,
       includeVerbatim = true,
       preservedVerbatimLogs: RecallLogCandidate[] = [],
+      lessonPoolSlice: CandidateEntry[] = [],
+      preservedLessonLogs: RecallLogCandidate[] = [],
     ): Promise<RecallResult | null> => {
       const { promptInst, residentBlock } = await getGateBaseContext();
       const convLines = [
@@ -1638,13 +2416,17 @@ export async function recallMemories(opts: {
         `user: ${clipForGate(query, 400)}`,
       ];
 
+      const regularSlice = useLessonHints
+        ? poolSlice.filter((c) => c.row.space !== "lessons")
+        : poolSlice;
       const cardSummaries: string[] = [];
+      const lessonSummaries: string[] = [];
       const questions: Record<string, DecisionQuestion> = includeNeedsMemory
         ? { needs_memory: buildNoulQuestion(promptInst.needsMemory) }
         : {};
 
-      for (let i = 0; i < poolSlice.length; i++) {
-        const c = poolSlice[i]!;
+      for (let i = 0; i < regularSlice.length; i++) {
+        const c = regularSlice[i]!;
         const rawBody = await readCardBody(c.row.path);
         const chunk = resolveMatchedChunk(c, rawBody);
         const body = rawBody
@@ -1664,6 +2446,16 @@ export async function recallMemories(opts: {
         questions[`c${i}`] = buildNoulQuestion(promptInst.cardRelevance, `[c${i}]`);
       }
 
+      if (useLessonHints && lessonPoolSlice.length > 0) {
+        for (let i = 0; i < lessonPoolSlice.length; i++) {
+          lessonSummaries.push(await formatLessonGateCardLine(i, lessonPoolSlice[i]!, true));
+          questions[`l${i}`] = buildNoulQuestion(promptInst.lessonRelevance, `[l${i}]`);
+        }
+      }
+      if (includeNeedsMemory && (lessonSummaries.length > 0 || opts.detectSituationStates)) {
+        appendSituationStateQuestions(questions, promptInst);
+      }
+
       const inputParts: string[] = [
         ...(residentBlock ? [residentBlock] : []),
         "<conversation>",
@@ -1672,6 +2464,14 @@ export async function recallMemories(opts: {
       ];
       if (cardSummaries.length > 0) {
         inputParts.push("<candidates>", cardSummaries.join("\n\n"), "</candidates>");
+      }
+      if (lessonSummaries.length > 0) {
+        inputParts.push(
+          renderLessonSituationBlock(baseSituation),
+          "<lesson_candidates>",
+          lessonSummaries.join("\n\n"),
+          "</lesson_candidates>",
+        );
       }
       if (includeVerbatim) {
         appendVerbatimToDecision(inputParts, questions, promptInst);
@@ -1684,42 +2484,100 @@ export async function recallMemories(opts: {
       });
 
       usedDecisionGate = true;
+      const effectiveSituation = includeNeedsMemory
+        ? resolveEffectiveSituationFromAnswers(res.answers)
+        : {
+            ...baseSituation,
+            mood: detectedSituationStates.mood,
+            situation: detectedSituationStates.situation,
+          };
+
+      let allowRegular = true;
       if (includeNeedsMemory) {
         gateScore = res.answers.needs_memory?.noul ?? 0.5;
-        if (gateScore < gateThreshold) {
-          if (pastCallbackCue) {
-            callbackBypassedGate = true;
-          } else {
-            selectedVerbatim = [];
-            return {
-              skipped: true,
-              items: [],
-              verbatimItems: [],
-              renderedBlock: null,
-              gateScore,
-              timedOut: false,
-              usedDecisionGate: true,
-            };
+        allowRegular = gateScore >= gateThreshold || pastCallbackCue;
+        if (gateScore < gateThreshold && pastCallbackCue) {
+          callbackBypassedGate = true;
+        }
+      }
+
+      let passedLessons: CandidateEntry[] = [];
+      let lessonLogEntries: RecallLogCandidate[] = [...preservedLessonLogs];
+      if (useLessonHints && lessonPoolSlice.length > 0) {
+        const scored = scoreLessonsWithEffectiveSituation(
+          lessonPoolSlice,
+          res.answers,
+          effectiveSituation,
+          allowRegular,
+        );
+        passedLessons = scored.passed;
+        lessonLogEntries = [...lessonLogEntries, ...scored.logEntries];
+        if (activeLessonRows.length > lessonPoolSlice.length) {
+          const overflowRes = await scoreOverflowSituationLessons(
+            new Set(lessonPoolSlice.map((c) => c.row.path)),
+            effectiveSituation,
+            promptInst,
+            residentBlock,
+            convLines,
+          );
+          if (overflowRes.logEntries.length > 0) {
+            lessonLogEntries = [...lessonLogEntries, ...overflowRes.logEntries];
+          }
+          if (overflowRes.passed.length > 0) {
+            passedLessons = [...passedLessons, ...overflowRes.passed].sort(
+              (a, b) => b.finalScore - a.finalScore,
+            );
           }
         }
       }
 
+      if (includeNeedsMemory && !allowRegular) {
+        selectedVerbatim = [];
+        if (passedLessons.length === 0) {
+          return {
+            skipped: true,
+            items: [],
+            verbatimItems: [],
+            ...(detectedSituationStates.mood.length > 0 || detectedSituationStates.situation.length > 0
+              ? { detectedSituationStates }
+              : {}),
+            renderedBlock: null,
+            gateScore,
+            timedOut: false,
+            usedDecisionGate: true,
+          };
+        }
+        selected = [];
+        selectedLessons = passedLessons.slice(0, MAX_LESSON_POOL_PASSED);
+        lastTopCandidates = lessonLogEntries
+          .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
+          .slice(0, 8);
+        return null;
+      }
+
       const scoredPool: Array<{ entry: CandidateEntry; score: number }> = [];
-      const passed: CandidateEntry[] = [];
-      for (let i = 0; i < poolSlice.length; i++) {
-        const c = poolSlice[i]!;
+      const passedRegular: CandidateEntry[] = [];
+      for (let i = 0; i < regularSlice.length; i++) {
+        const c = regularSlice[i]!;
         const score = res.answers[`c${i}`]?.noul ?? 0;
         scoredPool.push({ entry: c, score });
         if (score >= effectiveRerankThresholdFor(c)) {
-          passed.push({
+          passedRegular.push({
             ...c,
             rerankScore: score,
             finalScore: score,
           });
         }
       }
-      passed.sort((a, b) => b.finalScore - a.finalScore);
-      assignPassedCandidates(passed);
+      passedRegular.sort((a, b) => b.finalScore - a.finalScore);
+      if (useLessonHints) {
+        selected = passedRegular.slice(0, 5);
+        if (lessonPoolSlice.length > 0) {
+          selectedLessons = passedLessons.slice(0, MAX_LESSON_POOL_PASSED);
+        }
+      } else {
+        assignPassedCandidates(passedRegular);
+      }
       const verbatimLogEntries = includeVerbatim
         ? scoreVerbatimFromAnswers(res.answers)
         : preservedVerbatimLogs;
@@ -1733,6 +2591,7 @@ export async function recallMemories(opts: {
           kwScore: x.entry.kwScore,
           rerankScore: x.score,
         })),
+        ...lessonLogEntries.slice(0, 4),
         ...verbatimLogEntries.slice(0, 4),
       ]
         .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
@@ -1748,16 +2607,27 @@ export async function recallMemories(opts: {
       lastTopCandidates = candidates.slice(0, 8).map((c) => ({
         path: c.row.path,
         title: c.row.title,
-        track: c.track,
+        track: candidateLogTrack(c.row, c.track),
         semScore: c.semScore,
         kwScore: c.kwScore,
         rerankScore: c.rerankScore,
       }));
     }
 
+    const lessonDecisionPool = buildLessonDecisionPool(candidates);
+
     // Step 2.5: 候选池二阶段门控与精排
-    if (!usedDecisionGate && rerankerActive && opts.reranker && candidates.length > 0) {
-      const poolSlice = buildPoolSlice(candidates, candidatePoolLimit);
+    if (
+      !usedDecisionGate &&
+      rerankerActive &&
+      opts.reranker &&
+      (candidates.length > 0 || (gateEnabled && lessonDecisionPool.length > 0))
+    ) {
+      const regularForRerank =
+        useLessonHints && gateEnabled
+          ? candidates.filter((c) => c.row.space !== "lessons")
+          : candidates;
+      const poolSlice = buildPoolSlice(regularForRerank, candidatePoolLimit);
       const docTexts: string[] = [];
       for (const c of poolSlice) {
         const rawBody = await readCardBody(c.row.path);
@@ -1798,43 +2668,105 @@ export async function recallMemories(opts: {
         const questions: Record<string, DecisionQuestion> = {
           needs_memory: buildNoulQuestion(promptInst.needsMemory),
         };
+        if (useLessonHints && lessonDecisionPool.length > 0) {
+          const lessonLines: string[] = [];
+          for (let i = 0; i < lessonDecisionPool.length; i++) {
+            lessonLines.push(await formatLessonGateCardLine(i, lessonDecisionPool[i]!, true));
+            questions[`l${i}`] = buildNoulQuestion(promptInst.lessonRelevance, `[l${i}]`);
+          }
+          gateInputParts.push(
+            renderLessonSituationBlock(baseSituation),
+            "<lesson_candidates>",
+            lessonLines.join("\n\n"),
+            "</lesson_candidates>",
+          );
+        }
+        if ((useLessonHints && lessonDecisionPool.length > 0) || opts.detectSituationStates) {
+          appendSituationStateQuestions(questions, promptInst);
+        }
         appendVerbatimToDecision(gateInputParts, questions, promptInst);
-        return opts.decisionClient.decide({
+        const res = await opts.decisionClient.decide({
           input: gateInputParts.join("\n"),
           questions,
           signal: AbortSignal.timeout(decisionTimeoutMs),
         });
+        return { res, promptInst, residentBlock, convLines };
       };
 
       const [gateOutcome, rerankOutcome] = await Promise.allSettled([
         runGateOnly(),
-        opts.reranker.rerank(rerankQuery, docTexts, {
-          signal: AbortSignal.timeout(rerankTimeoutMs),
-        }),
+        docTexts.length > 0
+          ? opts.reranker.rerank(rerankQuery, docTexts, {
+              signal: AbortSignal.timeout(rerankTimeoutMs),
+            })
+          : Promise.resolve([]),
       ]);
 
       let gateFailed = false;
       let verbatimLogEntries: RecallLogCandidate[] = [];
+      let gateLessonLogEntries: RecallLogCandidate[] = [];
+      let gateHandledLessons = false;
       if (gateOutcome.status === "fulfilled" && gateOutcome.value) {
+        const { res: gateRes, promptInst, residentBlock, convLines } = gateOutcome.value;
         usedDecisionGate = true;
-        gateScore = gateOutcome.value.answers.needs_memory?.noul ?? 0.5;
-        if (gateScore < gateThreshold) {
-          if (pastCallbackCue) {
-            callbackBypassedGate = true;
-          } else {
-            selectedVerbatim = [];
+        const effectiveSituation = resolveEffectiveSituationFromAnswers(gateRes.answers);
+        gateScore = gateRes.answers.needs_memory?.noul ?? 0.5;
+        const allowRegular = gateScore >= gateThreshold || pastCallbackCue;
+        if (gateScore < gateThreshold && pastCallbackCue) {
+          callbackBypassedGate = true;
+        }
+        if (useLessonHints && lessonDecisionPool.length > 0) {
+          gateHandledLessons = true;
+          const scored = scoreLessonsWithEffectiveSituation(
+            lessonDecisionPool,
+            gateRes.answers,
+            effectiveSituation,
+            allowRegular,
+          );
+          let passedLessons = scored.passed;
+          gateLessonLogEntries = scored.logEntries;
+          if (activeLessonRows.length > lessonDecisionPool.length) {
+            const overflowRes = await scoreOverflowSituationLessons(
+              new Set(lessonDecisionPool.map((c) => c.row.path)),
+              effectiveSituation,
+              promptInst,
+              residentBlock,
+              convLines,
+            );
+            if (overflowRes.logEntries.length > 0) {
+              gateLessonLogEntries = [...gateLessonLogEntries, ...overflowRes.logEntries];
+            }
+            if (overflowRes.passed.length > 0) {
+              passedLessons = [...passedLessons, ...overflowRes.passed].sort(
+                (a, b) => b.finalScore - a.finalScore,
+              );
+            }
+          }
+          selectedLessons = passedLessons.slice(0, MAX_LESSON_POOL_PASSED);
+        }
+        if (!allowRegular) {
+          selectedVerbatim = [];
+          if (selectedLessons.length === 0) {
             return {
               skipped: true,
               items: [],
               verbatimItems: [],
+              ...(detectedSituationStates.mood.length > 0 || detectedSituationStates.situation.length > 0
+                ? { detectedSituationStates }
+                : {}),
               renderedBlock: null,
               gateScore,
               timedOut: false,
               usedDecisionGate: true,
             };
           }
+          selected = [];
+          lastTopCandidates = gateLessonLogEntries
+            .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
+            .slice(0, 8);
+          return null;
         }
-        verbatimLogEntries = scoreVerbatimFromAnswers(gateOutcome.value.answers);
+        verbatimLogEntries = scoreVerbatimFromAnswers(gateRes.answers);
       } else if (gateOutcome.status === "rejected") {
         // 门控超时/异常时不绕过门控、也不回落规则/FTS5 胡塞，留空卡片（显式 activityHint 除外）与原话，由轻提醒交主模型自决
         gateFailed = true;
@@ -1859,14 +2791,41 @@ export async function recallMemories(opts: {
             const c = poolSlice[item.index];
             if (!c) continue;
             if (item.relevanceScore >= effectiveRerankThresholdFor(c)) {
-              passed.push({
-                ...c,
-                rerankScore: item.relevanceScore,
-                finalScore: item.relevanceScore,
-              });
+              if (c.row.space === "lessons" && useLessonHints) {
+                const triggers = lessonTriggersByPath.get(c.row.path);
+                // 未开启门控时无法判定 mood/situation，带手写情绪/局面槽位的经验卡不放行（除非用户直接点名标题）
+                const hasUnevaluatedManualState = Boolean(
+                  triggers?.manual?.moods?.length || triggers?.manual?.situations?.length,
+                );
+                if (!usedDecisionGate && hasUnevaluatedManualState && !c.directTitleHit) continue;
+                const match = matchLessonSituationTriggers(triggers, baseSituation, {
+                  explicitActivities,
+                  enforceMoodSituation: false,
+                });
+                if (match.manualBlocked && !c.directTitleHit) continue;
+                passed.push({
+                  ...c,
+                  rerankScore: item.relevanceScore,
+                  finalScore: item.relevanceScore,
+                  manualSlotMatched: match.manualMatched,
+                  explicitActivityMatched: match.explicitActivityMatched,
+                  situationTriggered:
+                    match.manualMatched || match.autoMatched || match.explicitActivityMatched,
+                });
+              } else {
+                passed.push({
+                  ...c,
+                  rerankScore: item.relevanceScore,
+                  finalScore: item.relevanceScore,
+                });
+              }
             }
           }
-          assignPassedCandidates(passed);
+          if (gateHandledLessons) {
+            selected = passed.filter((c) => c.row.space !== "lessons").slice(0, 5);
+          } else {
+            assignPassedCandidates(passed);
+          }
           const cardLogEntries = orderedItems
             .map((item): RecallLogCandidate | null => {
               const c = poolSlice[item.index];
@@ -1881,7 +2840,11 @@ export async function recallMemories(opts: {
               };
             })
             .filter((x): x is RecallLogCandidate => x !== null);
-          lastTopCandidates = [...cardLogEntries.slice(0, 6), ...verbatimLogEntries.slice(0, 4)]
+          lastTopCandidates = [
+            ...cardLogEntries.slice(0, 6),
+            ...gateLessonLogEntries.slice(0, 4),
+            ...verbatimLogEntries.slice(0, 4),
+          ]
             .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
             .slice(0, 8);
           hop0PoolAnchors = orderedItems
@@ -1896,8 +2859,15 @@ export async function recallMemories(opts: {
           );
           if (gateEnabled && opts.decisionClient) {
             try {
-              // 若 runGateOnly 已完成原话打分则不再重复覆盖 selectedVerbatim，同时保留原话候选日志
-              await runDecisionPoolScoring(poolSlice, false, !usedDecisionGate, verbatimLogEntries);
+              // 若 runGateOnly 已完成原话与经验卡打分则不再重复覆盖，同时独立保留各自候选日志避免互相截断
+              await runDecisionPoolScoring(
+                poolSlice,
+                false,
+                !usedDecisionGate,
+                verbatimLogEntries,
+                gateHandledLessons ? [] : lessonDecisionPool,
+                gateLessonLogEntries,
+              );
             } catch (decErr) {
               timedOut = true;
               decisionTimedOut = true;
@@ -1914,7 +2884,27 @@ export async function recallMemories(opts: {
             selectedVerbatim = [];
             const fallbackRes = applyRuleFallback(candidates);
             selected = fallbackRes.regular;
-            selectedLessons = fallbackRes.lessons;
+            const filteredRuleLessons: CandidateEntry[] = [];
+            for (const l of fallbackRes.lessons) {
+              const triggers = lessonTriggersByPath.get(l.row.path);
+              const hasUnevaluatedManualState = Boolean(
+                triggers?.manual?.moods?.length || triggers?.manual?.situations?.length,
+              );
+              if (hasUnevaluatedManualState && !l.directTitleHit) continue;
+              const match = matchLessonSituationTriggers(triggers, baseSituation, {
+                explicitActivities,
+                enforceMoodSituation: false,
+              });
+              if (match.manualBlocked && !l.directTitleHit) continue;
+              filteredRuleLessons.push({
+                ...l,
+                manualSlotMatched: match.manualMatched,
+                explicitActivityMatched: match.explicitActivityMatched,
+                situationTriggered:
+                  match.manualMatched || match.autoMatched || match.explicitActivityMatched,
+              });
+            }
+            selectedLessons = filteredRuleLessons.slice(0, MAX_LESSON_HINTS);
           }
         }
       }
@@ -1923,11 +2913,20 @@ export async function recallMemories(opts: {
       gateEnabled &&
       !timedOut &&
       opts.decisionClient &&
-      (candidates.length > 0 || verbatimCandidates.length > 0)
+      (candidates.length > 0 || verbatimCandidates.length > 0 || lessonDecisionPool.length > 0)
     ) {
-      const poolSlice = buildPoolSlice(candidates, candidatePoolLimit);
+      const regularForDecision = useLessonHints
+        ? candidates.filter((c) => c.row.space !== "lessons")
+        : candidates;
+      const poolSlice = buildPoolSlice(regularForDecision, candidatePoolLimit);
       try {
-        const skippedRes = await runDecisionPoolScoring(poolSlice, true, true);
+        const skippedRes = await runDecisionPoolScoring(
+          poolSlice,
+          true,
+          true,
+          [],
+          lessonDecisionPool,
+        );
         if (skippedRes) return skippedRes;
       } catch (err) {
         timedOut = true;
@@ -1941,11 +2940,56 @@ export async function recallMemories(opts: {
         selected = selectExplicitActivityFallback();
       }
     } else if (!usedDecisionGate && !decisionTimedOut) {
-      // 无 Decision 裁判时严格不降级注入历史原话，仅对记忆卡片执行规则回退
+      // 无 Decision 裁判时严格不降级注入历史原话，仅对记忆卡片执行规则回退；
+      // 同步按硬事实手写槽位过滤阻塞的经验卡，并补充硬事实手写命中的经验卡进入 <lesson_hints>（规则降级绝不自动 lesson_pin）
       selectedVerbatim = [];
       const fallbackRes = applyRuleFallback(candidates);
       selected = fallbackRes.regular;
-      selectedLessons = fallbackRes.lessons;
+      const filteredRuleLessons: CandidateEntry[] = [];
+      const seenRuleLessonPaths = new Set<string>();
+      for (const l of fallbackRes.lessons) {
+        const triggers = lessonTriggersByPath.get(l.row.path);
+        const match = matchLessonSituationTriggers(triggers, baseSituation, {
+          explicitActivities,
+          enforceMoodSituation: false,
+        });
+        if (match.manualBlocked && !l.directTitleHit) continue;
+        filteredRuleLessons.push({
+          ...l,
+          manualSlotMatched: match.manualMatched,
+          explicitActivityMatched: match.explicitActivityMatched,
+          situationTriggered: match.manualMatched || match.autoMatched || match.explicitActivityMatched,
+        });
+        seenRuleLessonPaths.add(l.row.path);
+      }
+      if (useLessonHints && activeLessonRows.length > 0) {
+        for (const row of activeLessonRows) {
+          if (seenRuleLessonPaths.has(row.path)) continue;
+          const triggers = lessonTriggersByPath.get(row.path);
+          if (!triggers?.manual) continue;
+          // 仅含硬事实槽位（无未判定 mood/situation 槽位）且全部满足时在规则降级模式下自然浮出索引提示
+          if (triggers.manual.moods?.length || triggers.manual.situations?.length) continue;
+          const match = matchLessonSituationTriggers(triggers, baseSituation, {
+            explicitActivities,
+            enforceMoodSituation: false,
+          });
+          if (match.manualMatched) {
+            filteredRuleLessons.push({
+              row,
+              track: "lesson_hint",
+              semScore: 0,
+              kwScore: 0.6,
+              rerankScore: null,
+              finalScore: 0.6,
+              manualSlotMatched: true,
+              explicitActivityMatched: match.explicitActivityMatched,
+              situationTriggered: true,
+            });
+            seenRuleLessonPaths.add(row.path);
+          }
+        }
+      }
+      selectedLessons = filteredRuleLessons.slice(0, MAX_LESSON_HINTS);
     }
   }
   return null;
@@ -2278,7 +3322,11 @@ export async function recallMemories(opts: {
               ? addedNeighbors.filter((n) => n.row.space !== "lessons")
               : addedNeighbors;
             const lessonNeighbors = useLessonHints
-              ? addedNeighbors.filter((n) => n.row.space === "lessons")
+              ? addedNeighbors.filter((n) => {
+                  if (n.row.space !== "lessons") return false;
+                  const triggers = lessonTriggersByPath.get(n.row.path);
+                  return !isBlockedByHardFactManualSlots(triggers, baseSituation);
+                })
               : [];
             const slotsLeft = Math.max(0, 5 - selected.length);
             const lessonSlotsLeft = Math.max(0, MAX_LESSON_HINTS - selectedLessons.length);
@@ -2317,8 +3365,9 @@ export async function recallMemories(opts: {
     hopStoppedReason = "budget_full";
   }
 
-  // Step 3: 字符预算裁剪与留痕落库（原话切片使用独立紧凑预算；lessons/ 走两段式 <lesson_hints> 索引提示，不占核心卡片正文预算）
+  // Step 3: 字符预算裁剪与留痕落库（原话切片使用独立紧凑预算；lessons/ 在 hybrid 模式下高置信结构化/显式活动命中走 Segment 2 lesson_pin，其余走 <lesson_hints>）
   const recalled: RecalledCard[] = [];
+  const recalledLessonPins: RecalledLessonPin[] = [];
   const recalledLessonHints: RecalledCard[] = [];
   const recalledVerbatim: RecalledVerbatim[] = [];
   const lines: string[] = [];
@@ -2348,11 +3397,42 @@ export async function recallMemories(opts: {
   }
 
   if (useLessonHints && selectedLessons.length > 0) {
-    for (const cand of selectedLessons.slice(0, MAX_LESSON_HINTS)) {
+    for (const cand of selectedLessons) {
       const normPath = normalizeLessonPath(cand.row.path, dataDir) ?? cand.row.path;
-      const safePath = escapePromptXml(redactSecrets(normPath).text);
       const rawTitle = redactSecrets(cand.row.title.replace(/\s+/g, " ").trim()).text;
       const clippedTitle = clipForGate(rawTitle, 60);
+
+      const qualifiesForPin =
+        allowLessonPin &&
+        recalledLessonPins.length < MAX_LESSON_PINS &&
+        (cand.manualSlotMatched === true || cand.explicitActivityMatched === true) &&
+        cand.rerankScore !== null &&
+        cand.rerankScore >= directPinThreshold;
+
+      if (qualifiesForPin) {
+        const rawBody = await readCardBody(cand.row.path);
+        const safeBody = rawBody ? sanitizePinnedLessonBody(rawBody) : "";
+        if (safeBody.length > 0) {
+          recalledLessonPins.push({
+            path: normPath,
+            title: clippedTitle,
+            space: cand.row.space,
+            kind: cand.row.kind,
+            track: "lesson_pin",
+            semScore: cand.semScore,
+            kwScore: cand.kwScore,
+            rerankScore: cand.rerankScore,
+            finalScore: cand.finalScore,
+            updatedAt: cand.row.updated_at,
+            excerpt: clipForGate(safeBody.replace(/\s+/g, " "), 180),
+            body: safeBody,
+          });
+          continue;
+        }
+      }
+
+      if (recalledLessonHints.length >= MAX_LESSON_HINTS) continue;
+      const safePath = escapePromptXml(redactSecrets(normPath).text);
       const safeTitle = escapePromptXml(clippedTitle);
       const rawWhen = redactSecrets((cand.row.when_to_recall ?? "").replace(/\s+/g, " ").trim()).text;
       const clippedWhen = rawWhen ? clipForGate(rawWhen, 80) : "";
@@ -2404,12 +3484,18 @@ export async function recallMemories(opts: {
     hopStoppedReason = "budget_full";
   }
 
-  if (recalled.length > 0 || recalledLessonHints.length > 0 || recalledVerbatim.length > 0) {
+  const situationStatesJson = formatSituationStatesJson();
+  if (
+    recalled.length > 0 ||
+    recalledLessonPins.length > 0 ||
+    recalledLessonHints.length > 0 ||
+    recalledVerbatim.length > 0
+  ) {
     const insert = db.query(
       `INSERT INTO recall_traces (
         turn_id, session_id, query, activity_hint, card_path,
-        track, sem_score, kw_score, rerank_score, final_score, excerpt, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        track, sem_score, kw_score, rerank_score, final_score, excerpt, situation_states, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const touchAccess = db.query(
       `UPDATE card_index
@@ -2431,6 +3517,26 @@ export async function recallMemories(opts: {
           item.rerankScore ?? null,
           item.finalScore,
           item.excerpt || null,
+          situationStatesJson,
+          nowMs,
+        );
+        touchAccess.run(nowMs, nowMs, item.path);
+      }
+      for (const item of recalledLessonPins) {
+        // hybrid lesson_pin 随全文静默固化进 Segment 2，同步累加 access_count 与 last_accessed
+        insert.run(
+          turnId,
+          sessionId,
+          query,
+          currentSituationActivityTag,
+          item.path,
+          "lesson_pin",
+          item.semScore,
+          item.kwScore,
+          item.rerankScore ?? null,
+          item.finalScore,
+          item.excerpt || null,
+          situationStatesJson,
           nowMs,
         );
         touchAccess.run(nowMs, nowMs, item.path);
@@ -2450,6 +3556,7 @@ export async function recallMemories(opts: {
           item.rerankScore ?? null,
           item.finalScore,
           item.excerpt || null,
+          situationStatesJson,
           nowMs,
         );
       }
@@ -2466,6 +3573,7 @@ export async function recallMemories(opts: {
           v.rerankScore,
           v.rerankScore,
           v.snippet || null,
+          situationStatesJson,
           nowMs,
         );
       }
@@ -2473,8 +3581,21 @@ export async function recallMemories(opts: {
     tx();
   }
 
-  const allRecalledItems = [...recalled, ...recalledLessonHints];
+  const allRecalledItems = [...recalled, ...recalledLessonPins, ...recalledLessonHints];
   const totalRecalledCount = allRecalledItems.length + recalledVerbatim.length;
+  // 按 Step 3 真实递送结果修正候选日志轨道（防超过 MAX_LESSON_PINS 上限或空正文回退时错标为 lesson_pin）
+  if (lastTopCandidates.length > 0 && useLessonHints) {
+    const actualPinnedPaths = new Set(recalledLessonPins.map((p) => p.path));
+    lastTopCandidates = lastTopCandidates.map((entry) => {
+      if (entry.track === "lesson_pin" && !actualPinnedPaths.has(entry.path)) {
+        return { ...entry, track: "lesson_hint" };
+      }
+      if (entry.track === "lesson_hint" && actualPinnedPaths.has(entry.path)) {
+        return { ...entry, track: "lesson_pin" };
+      }
+      return entry;
+    });
+  }
   const renderedParts: string[] = [];
   if (lines.length > 0) {
     renderedParts.push(
@@ -2510,10 +3631,14 @@ export async function recallMemories(opts: {
     recalledCount: totalRecalledCount,
   });
 
+  const hasDetectedStates =
+    detectedSituationStates.mood.length > 0 || detectedSituationStates.situation.length > 0;
   return {
     skipped: false,
     items: allRecalledItems,
+    ...(recalledLessonPins.length > 0 ? { lessonPins: recalledLessonPins } : {}),
     ...(recalledLessonHints.length > 0 ? { lessonHints: recalledLessonHints } : {}),
+    ...(hasDetectedStates ? { detectedSituationStates } : {}),
     ...(recalledVerbatim.length > 0 ? { verbatimItems: recalledVerbatim } : {}),
     renderedBlock,
     gateScore,
@@ -2537,7 +3662,7 @@ export function cloneTurnRecallTraces(
   const rows = db
     .query(
       `SELECT session_id, query, activity_hint, card_path, track,
-              sem_score, kw_score, rerank_score, final_score, excerpt
+              sem_score, kw_score, rerank_score, final_score, excerpt, situation_states
        FROM recall_traces
        WHERE turn_id = ?
        ORDER BY id ASC`,
@@ -2553,6 +3678,7 @@ export function cloneTurnRecallTraces(
     rerank_score: number | null;
     final_score: number;
     excerpt: string | null;
+    situation_states: string | null;
   }>;
   if (rows.length === 0) return 0;
   const existing = db
@@ -2562,8 +3688,8 @@ export function cloneTurnRecallTraces(
   const insert = db.query(
     `INSERT INTO recall_traces (
       turn_id, session_id, query, activity_hint, card_path,
-      track, sem_score, kw_score, rerank_score, final_score, excerpt, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      track, sem_score, kw_score, rerank_score, final_score, excerpt, situation_states, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const tx = db.transaction(() => {
     for (const r of rows) {
@@ -2579,6 +3705,7 @@ export function cloneTurnRecallTraces(
         r.rerank_score,
         r.final_score,
         r.excerpt,
+        r.situation_states,
         nowMs,
       );
     }
@@ -2620,12 +3747,13 @@ export function getTurnRecallTraces(
   excerpt: string;
   fullContent?: string;
   feedback?: string;
+  situationStates?: DetectedSituationStates;
 }> {
   const rows = db
     .query(
       `SELECT r.card_path, COALESCE(c.title, r.card_path) AS title,
               r.track, r.sem_score, r.kw_score, r.rerank_score, r.final_score,
-              r.excerpt,
+              r.excerpt, r.situation_states,
               (SELECT f.verdict FROM recall_feedback f
                WHERE f.turn_id = r.turn_id AND f.card_path = r.card_path
                ORDER BY f.id DESC LIMIT 1) AS feedback
@@ -2643,6 +3771,7 @@ export function getTurnRecallTraces(
     rerank_score: number | null;
     final_score: number;
     excerpt: string | null;
+    situation_states: string | null;
     feedback: string | null;
   }>;
 
@@ -2735,6 +3864,7 @@ export function getTurnRecallTraces(
       }
     }
 
+    const situationStates = parseSituationStatesJson(r.situation_states);
     return {
       cardPath: r.card_path,
       title,
@@ -2746,6 +3876,7 @@ export function getTurnRecallTraces(
       excerpt,
       ...(fullContent ? { fullContent } : {}),
       ...(r.feedback ? { feedback: r.feedback } : {}),
+      ...(situationStates ? { situationStates } : {}),
     };
   });
 }
@@ -2777,6 +3908,7 @@ export interface TurnRecallLog {
     rerankScore: number | null;
   }>;
   recalledCount: number;
+  situationStates?: DetectedSituationStates | null;
   createdAt: number;
 }
 
@@ -2793,6 +3925,7 @@ export function getTurnRecallLog(db: Database, turnId: string): TurnRecallLog | 
     time_filter_json: string | null;
     top_candidates_json: string | null;
     recalled_count: number;
+    situation_states_json: string | null;
     created_at: number;
   };
   let row: RecallLogRow | null = null;
@@ -2801,7 +3934,7 @@ export function getTurnRecallLog(db: Database, turnId: string): TurnRecallLog | 
       .query(
         `SELECT turn_id, session_id, query, outcome, gate_score,
                 used_decision_gate, callback_bypassed_gate, timed_out,
-                time_filter_json, top_candidates_json, recalled_count, created_at
+                time_filter_json, top_candidates_json, recalled_count, situation_states_json, created_at
          FROM recall_logs
          WHERE turn_id = ?`,
       )
@@ -2827,6 +3960,7 @@ export function getTurnRecallLog(db: Database, turnId: string): TurnRecallLog | 
       topCandidates = [];
     }
   }
+  const situationStates = parseSituationStatesJson(row.situation_states_json);
   return {
     turnId: row.turn_id,
     sessionId: row.session_id,
@@ -2839,6 +3973,7 @@ export function getTurnRecallLog(db: Database, turnId: string): TurnRecallLog | 
     timeFilter,
     topCandidates,
     recalledCount: row.recalled_count,
+    ...(situationStates ? { situationStates } : {}),
     createdAt: row.created_at,
   };
 }

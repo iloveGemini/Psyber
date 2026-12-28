@@ -34,6 +34,7 @@ export interface CardIndexRow {
   access_count: number;
   last_accessed: number | null;
   content_hash: string;
+  situation_triggers?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -324,6 +325,9 @@ export class MemoryIndex {
     const triggerTokens = tokenizeForFts([parsed.whenToRecall ?? "", ...parsed.tags].join(" "));
     const bodyTokens = tokenizeForFts(parsed.body);
     const links = extractMarkdownLinks(parsed.body, relPath);
+    const situationTriggersJson = parsed.situationTriggers
+      ? JSON.stringify(parsed.situationTriggers)
+      : null;
 
     const tx = this.db.transaction(() => {
       this.db
@@ -331,8 +335,8 @@ export class MemoryIndex {
           `INSERT INTO card_index (
             path, space, title, kind, status, warmth, tags, when_to_recall,
             date_kind, expires_at, pinned, access_count, last_accessed,
-            content_hash, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            content_hash, situation_triggers, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(path) DO UPDATE SET
             space = excluded.space,
             title = excluded.title,
@@ -345,6 +349,7 @@ export class MemoryIndex {
             expires_at = excluded.expires_at,
             pinned = excluded.pinned,
             content_hash = excluded.content_hash,
+            situation_triggers = excluded.situation_triggers,
             created_at = excluded.created_at,
             updated_at = excluded.updated_at`,
         )
@@ -363,6 +368,7 @@ export class MemoryIndex {
           existing?.access_count ?? 0,
           existing?.last_accessed ?? null,
           contentHash,
+          situationTriggersJson,
           parsed.createdAt,
           parsed.updatedAt,
         );
@@ -404,6 +410,11 @@ export class MemoryIndex {
   async reindexAll(): Promise<{ indexed: number; removed: number }> {
     const linksBackfilled = Boolean(
       this.db.query("SELECT 1 FROM task_cursors WHERE task_key = 'index:card_links_v2'").get(),
+    );
+    const triggersBackfilled = Boolean(
+      this.db
+        .query("SELECT 1 FROM task_cursors WHERE task_key = 'index:lesson_situation_triggers_v19'")
+        .get(),
     );
     const found = new Set<string>();
     const updatedInWalk = new Set<string>();
@@ -449,8 +460,54 @@ export class MemoryIndex {
         .run(this.clock.now());
     }
 
+    // 兼容从 v18 升级到 v19 的既有库：为未改动过的存量 lessons/ 卡片一次性补算 situation_triggers
+    if (!triggersBackfilled) {
+      const lessonsToBackfill = Array.from(found).filter(
+        (p) => p.toLowerCase().startsWith("lessons/") && !updatedInWalk.has(p),
+      );
+      if (lessonsToBackfill.length > 0) {
+        await this.backfillLessonSituationTriggers(lessonsToBackfill);
+      }
+      this.db
+        .query(
+          `INSERT INTO task_cursors (task_key, last_event_id, meta_json, updated_at)
+           VALUES ('index:lesson_situation_triggers_v19', 'v19', NULL, ?)
+           ON CONFLICT(task_key) DO UPDATE SET updated_at = excluded.updated_at`,
+        )
+        .run(this.clock.now());
+    }
+
     this.expireOverdueStateCards();
     return { indexed: found.size, removed };
+  }
+
+  private async backfillLessonSituationTriggers(relPaths: readonly string[]): Promise<void> {
+    const items = await Promise.all(
+      relPaths.map(async (rel) => {
+        try {
+          const absPath = path.join(this.memoryDir, rel);
+          const [content, stat] = await Promise.all([
+            fs.readFile(absPath, "utf8"),
+            fs.stat(absPath),
+          ]);
+          const parsed = parseCardMarkdown(rel, content, stat.mtimeMs, this.clock.timeZone, false);
+          return {
+            relPath: rel,
+            triggersJson: parsed.situationTriggers ? JSON.stringify(parsed.situationTriggers) : null,
+          };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const updateStmt = this.db.query("UPDATE card_index SET situation_triggers = ? WHERE path = ?");
+    const tx = this.db.transaction(() => {
+      for (const item of items) {
+        if (!item) continue;
+        updateStmt.run(item.triggersJson, item.relPath);
+      }
+    });
+    tx();
   }
 
   private async backfillCardLinks(relPaths: readonly string[]): Promise<void> {

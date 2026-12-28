@@ -1,6 +1,10 @@
 import path from "node:path";
 import YAML from "yaml";
 import { addCalendarDays, localDateStartMs, localDay } from "../core/clock.ts";
+import {
+  buildLessonSituationTriggers,
+  type LessonSituationTriggers,
+} from "./lesson_slots.ts";
 
 export type CardKind = string;
 /**
@@ -55,6 +59,8 @@ export interface ParsedCard {
   updatedAt: number;
   body: string;
   rawFrontmatter: Record<string, unknown>;
+  /** 仅 `lessons/` 卡片生成：手写严格槽位 + `when_to_recall` 0-token 自动提取宽松标签（Spec 14 §5.2） */
+  situationTriggers: LessonSituationTriggers | null;
 }
 
 /** 从情景卡片 Markdown 的 YAML frontmatter 提取可选 felt 字段（单行感受） */
@@ -427,6 +433,9 @@ export function parseCardMarkdown(
     sourceSeq = [raw.source_seq[0], raw.source_seq[1]];
   }
 
+  const situationTriggers =
+    space === "lessons" ? buildLessonSituationTriggers(raw, whenToRecall) : null;
+
   return {
     relPath,
     space,
@@ -446,6 +455,7 @@ export function parseCardMarkdown(
     updatedAt,
     body,
     rawFrontmatter: raw,
+    situationTriggers,
   };
 }
 

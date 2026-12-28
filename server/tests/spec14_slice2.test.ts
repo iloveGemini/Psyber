@@ -107,12 +107,20 @@ describe("Spec 14 Slice 2 · 配置合并、校验与路径归一化", () => {
     });
 
     const merged = mergeRecallConfig(undefined, {
-      lessons: { deliveryMode: "legacy_dynamic", directPinThreshold: 0.72, unreadBackoffMin: 45 },
+      lessons: {
+        deliveryMode: "legacy_dynamic",
+        directPinThreshold: 0.72,
+        unreadBackoffMin: 45,
+        enabledMoods: ["LOW", "tired", "bogus"],
+        enabledSituations: [],
+      },
     });
     expect(merged.lessons).toEqual({
       deliveryMode: "legacy_dynamic",
       directPinThreshold: 0.72,
       unreadBackoffMin: 45,
+      enabledMoods: ["low", "tired"],
+      enabledSituations: [],
     });
 
     // 非法 deliveryMode 回退默认值
@@ -168,6 +176,26 @@ describe("Spec 14 Slice 2 · 配置合并、校验与路径归一化", () => {
     });
     expect(floatBackoff.status).toBe(400);
 
+    const badMoodAllowlist = await app.request("/api/v1/settings", {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${ctx.authToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ recall: { lessons: { enabledMoods: ["unknown_mood"] } } }),
+    });
+    expect(badMoodAllowlist.status).toBe(400);
+
+    const badSituationAllowlist = await app.request("/api/v1/settings", {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${ctx.authToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ recall: { lessons: { enabledSituations: "venting" } } }),
+    });
+    expect(badSituationAllowlist.status).toBe(400);
+
     const goodPatch = await app.request("/api/v1/settings", {
       method: "PATCH",
       headers: {
@@ -176,7 +204,13 @@ describe("Spec 14 Slice 2 · 配置合并、校验与路径归一化", () => {
       },
       body: JSON.stringify({
         recall: {
-          lessons: { deliveryMode: "hybrid", directPinThreshold: 0.7, unreadBackoffMin: 20 },
+          lessons: {
+            deliveryMode: "hybrid",
+            directPinThreshold: 0.7,
+            unreadBackoffMin: 20,
+            enabledMoods: ["low"],
+            enabledSituations: ["venting"],
+          },
         },
       }),
     });
@@ -185,6 +219,8 @@ describe("Spec 14 Slice 2 · 配置合并、校验与路径归一化", () => {
       deliveryMode: "hybrid",
       directPinThreshold: 0.7,
       unreadBackoffMin: 20,
+      enabledMoods: ["low"],
+      enabledSituations: ["venting"],
     });
   });
 
@@ -1199,14 +1235,14 @@ describe("Spec 14 Slice 2 · DirectEngine 端到端闭环（<lesson_hints> -> �
     expect(hopRes.renderedBlock).not.toContain("二跳正文：千万别提前说凶手。");
 
     // 4) 真实 edit 工具写盘重索引触发 updated_at > seenAt 重提 + tool_call 包装 read + 音乐暂停残余不翻转退避键
-    // 先将虚拟时钟对齐真实系统时间，确保文件 mtimeMs 与 events.created_at 处于同一时间基准
-    ctx.clock.setTime(Date.now());
     const editLessonPath = "lessons/real-edit.md";
     const initialBody = `先听完再说。${"细则说明。".repeat(120)}`; // > 500 && <= 1500
     await ctx.tools.write(
       editLessonPath,
       `---\ntitle: 经验·真实编辑重提\nstatus: active\ncreated: 2026-12-27\nupdated: 2026-12-27\nwhen_to_recall: 排查线上故障报错时\n---\n${initialBody}\n`,
     );
+    // 在首次落盘后再对齐虚拟时钟，确保 Turn 1 seenAt >= 初始文件 mtimeMs（防 1–2ms 磁盘 I/O 抖动导致同轮假重提）
+    ctx.clock.setTime(Date.now());
     const dataDir = ctx.dataDir;
     const cfg = ctx.config;
     cfg.recall = mergeRecallConfig(cfg.recall, ruleCfg);
@@ -1291,11 +1327,17 @@ describe("Spec 14 Slice 2 · DirectEngine 端到端闭环（<lesson_hints> -> �
     expect(reqTurn3.messages[reqTurn3.messages.length - 1]!.content).toContain("<lesson_hints");
     expect(reqTurn3.messages[reqTurn3.messages.length - 1]!.content).toContain(editLessonPath);
 
-    // 验证暂停残余 5m 消失不改变未读退避（另起一张新卡，连续 2 次未读后关掉暂停残余仍保持退避）
+    // 验证暂停残余 5m 消失不改变未读退避（另起一张新卡，锚定到次日 20:00 防止真实墙钟临近 23:00 整点跨时段）
     await ctx.tools.write(
       "lessons/pause-backoff.md",
       `---\ntitle: 经验·暂停残余稳定\nstatus: active\ncreated: 2026-12-27\nupdated: 2026-12-27\nwhen_to_recall: 聊咖啡豆研磨度时\n---\n手冲偏细。\n`,
     );
+    ctx.clock.setTime(Math.max(Date.now() + 60_000, Date.parse("2026-12-28T20:00:00+08:00")));
+    const pauseDayClock = new Date(ctx.clock.now());
+    // 若真实墙钟恰巧晚于 2026-12-28 20:00，再顺移到下一个 20:00 保证 3 分钟内绝不跨时段边界
+    if (pauseDayClock.getHours() === 22 || pauseDayClock.getHours() === 4 || pauseDayClock.getHours() === 11 || pauseDayClock.getHours() === 17) {
+      ctx.clock.advance(2 * 3_600_000);
+    }
     model.queueStream(() => [{ type: "text_delta", delta: "a" }]);
     model.queueStream(() => [{ type: "text_delta", delta: "b" }]);
     model.queueStream(() => [{ type: "text_delta", delta: "c" }]);

@@ -116,6 +116,10 @@ export interface ModelRef {
 │     与批注/纸条拆阅回执）、书桌/架子增量、抽屉开放标题、Layer 1 盘中漂移 │
 │     （含跨日清空）与 Static Prefix 变更一次性补丁；仅非静默完成后落盘并  │
 │     推进游标；静默 `wake` 仅落纯时间/间隔自闭合标签，绝不固化未消费事件 │
+│   · 内部 `lesson_pin`（Spec 14 Slice 3，`hybrid` 高置信静默固化，≤2 张/轮）：│
+│     以独立 `kind = "lesson_pin"` 落盘 `events`（UI/导出/搬家/原话检索严格隐藏），│
+│     回放时合并渲染为紧邻该轮 `user` 消息前缀的 `<pinned_lesson>` 块（与首轮 │
+│     字节一致），杜绝连续同 role 或非法中间 system 消息并保前缀缓存稳定       │
 │   ★ CACHE BREAKPOINT #2（动态落在「倒数第 1 条已落盘 assistant 消息」末尾）│
 ├─────────────────────────────────────────────────────────────────────────┤
 │ [Segment 3 · Dynamic Tail] —— 每轮注入当前最新 user 消息，严禁进 system   │
@@ -135,9 +139,11 @@ export interface ModelRef {
 │       ├─ <door_notes> 未读门缝纸条正文（id > door_notes_read，带模糊时间）│
 │       ├─ <recalled_memories> 双轨召回卡片块（含高敏标签与 disputed 提示）│
 │       │            及按需原话证据切片（经 Decision 精排把关）            │
-│       ├─ <lesson_hints> 经验卡索引提示（`recall.lessons.deliveryMode =  │
-│       │            "hint_only"`，最多 4 条，按需 `read` 固化进本会话；  │
-│       │            已读免重提、改写重提、同情境 2 次未读 30m 退避）     │
+│       ├─ <lesson_hints> 经验卡索引提示（默认 `recall.lessons.deliveryMode =  │
+│       │            "hint_only"` 全部命中 / `"hybrid"` 边界命中，最多 4 条，│
+│       │            按需 `read` 固化进本会话；已读/已固化免重提、改写重提、 │
+│       │            同情境 2 次未读 30m 退避；`"hybrid"` 高置信结构化/显式活动 │
+│       │            命中直接静默固化进 Segment 2 `<pinned_lesson>`，验收后开启）│
 │       ├─ <active_activity> 活跃活动状态（内嵌 <cowatch_relay>）+ Tier 2 │
 │       └─ 条件模式标签（`<genesis_mode>` 或 `<wake_mode>`，按需拼入）     │
 │   · 可选 `<style_anchor>`：开启 `dynamicStyleAnchor` 且 `chat` 模式或    │
@@ -461,8 +467,8 @@ export interface RegisteredTool {
 | `prompts/main.md` | v37 | 主对话 Static System Prompt（两段式缓存友好结构 + 单遍变量代入，精简默认相处与说话约束；Tier 1 含记忆 5 工具 / `express` / `share` / `fs_{read,write,edit}` / `web_search`，Tier 3 含 `set_mood` / `door` / `customize` / `generate_image`（`[image:media:<hash>]`）/ `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` / `view_media` / `music_listen` / `music_resident_library` / `cinema.get_frame_at` / 书桌（含 `pinned` 置顶便利贴与 `media:<hash>` 图文混排）与双向抽屉工具、架上批注两层接茬、正文可点链接 `https://` / `psyber://desk/<path>` / `psyber://hub/<id>` 及安全红线） | Static Prefix（单遍代入变量） |
 | `prompts/tidy.md` | v20 | 静默整理轮（系统第二人称派发、第一人称落笔；四个核心整理问题，区分 `warmth: cold` 降温与 `status: obsolete` 废止，附 `<memory_radar>` 只读线索） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
 | `prompts/gist.md` | v4 | 独立纯净时间梗概写作轮（系统第二人称派发、第一人称落笔；日→周→月→年四层压缩与硬字数/格式门禁，去掉 `kind` 必填约束） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
-| `prompts/_memory-schema.md` | v7 | 共享记忆运行机制与最小 Schema 底座（透明讲清长卡分块适用边界与单卡粒度代价、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型与 `threads/` 自由组织、1 跳双链与安全红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
-| `prompts/reflect.md` | v10 | 每日睡前合流反思与周日独立反思（系统第二人称派发；含 `<memory_radar>` 线索核实、区分 `warmth: cold` 降温与 `status: obsolete` 废止、去掉 `kind` 必填约束） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
+| `prompts/_memory-schema.md` | v10 | 共享记忆运行机制与最小 Schema 底座（透明讲清长卡分块适用边界与单卡粒度代价、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型与 `threads/` 自由组织、1 跳双链、`lessons/` 触发/动作差值/删除测试与可选 `when_mood` / `when_situation` / `when_activity` / `when_time` 槽位、安全红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
+| `prompts/reflect.md` | v15 | 每日睡前合流反思与周日独立反思（系统第二人称派发；含 `<memory_radar>` 线索核实、`lessons/` 自检与修订护栏、可选 `when_mood` / `when_situation` / `when_activity` / `when_time` 槽位、区分 `warmth: cold` 降温与 `status: obsolete` 废止、去掉 `kind` 必填约束） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
 | `prompts/review.md` | v4 | C2.7 写后独立复核轮（无历史只读 `tools: []`，仅报带出处实质问题） | memory_task 阶段 B（`config.review.enabled` 默认开启） |
 | `prompts/revision.md` | v4 | C2.7 Psyber 复核修订轮（系统第二人称派发，自主改卡或驳回） | memory_task 阶段 C（延续阶段 A 写作轮会话） |
 | `prompts/genesis.md` | v8 | 创世中性开局（系统第二人称触发） | Dynamic Tail（`core/self.md` `name` 为空时拼入） |

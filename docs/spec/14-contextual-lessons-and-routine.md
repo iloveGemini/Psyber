@@ -286,11 +286,11 @@ export interface RecallSituationContext {
   - 以 `recall.lessons.deliveryMode = "hint_only"` 落地 Dynamic Tail `<lesson_hints>` 索引召回（最多 4 条、独立于 `<recalled_memories>`、不提前累加 `card_index.access_count`）与主动 `read` 固化；
   - 新增 `server/src/memory/lesson_lifecycle.ts` 实现路径归一化、会话级已读/已固化排除、`updated_at > seenAt` 变更重提、换 `sessionId` 清零、同情境 2 次未读退避（30m，切活动/跨时段/到期/改写立即解除）；
   - `tool_result_folding.ts` 增加 `read(lessons/*)` 短卡（`<= 1500` 字）免折叠保护；客户端 `recall_feedback_bar.dart` 与后端 `getTurnRecallTraces` 接入 `lesson_hint`/`lesson_pin` 轨迹展示与标注；`radar.ts` 落地基于 `recall_traces`/`recall_feedback` 的 E1/E2 行为信号体检（多次 `noisy` > 高推送零采纳/反复退避 > E0 静态硬伤）喂给周反思并屏蔽非反思 `bedtime`。
-- [ ] **Slice 3（`<situation>` 情境隔离注入 + 槽位/自动提取 + DB `v19` + 启用 `hybrid` 自动 pin）**：
-  - `db.ts` 迁移 `v19` 为 `card_index` 增加 `situation_triggers` 列；
-  - `frontmatter.ts` / `memory/index.ts` 实现 `when_to_recall` 0-token 自动标签提取（宽松候选拉取）与可选手写槽位解析（严格同字段 OR / 跨字段 AND）；
-  - 先按 §3.3 跑门控枚举准确率验收（合成夹具、手动执行，单值精确率 ≥ 0.9 才启用），再让 `recall-gate.md` 输出 `mood` / `situation` 并写入 `recall_traces`；
-  - `recall.ts` / `direct.ts` / `recall-gate.md` 接入 `<situation>`（严格隔离不抬升普通记忆 `needs_memory`），同时上线 Segment 2 内部 `lesson_pin` 合并渲染（UI/导出/原话检索严格隐藏）并开启 `hybrid` 模式，用 100 轮回放集验收路由层（安静时误召回率不升高且对比 `hybrid` vs `hint_only`），并补齐按需单卡“带卡 vs 裸跑”极简离线抽测。
+- [x] **Slice 3（`<situation>` 情境隔离注入 + 槽位/自动提取 + DB `v19` + 启用 `hybrid` 自动 pin）**：
+  - `db.ts` 迁移 `v19` 为 `card_index` 增加 `situation_triggers` 列、为 `recall_traces` 增加 `situation_states` 列、为 `recall_logs` 增加 `situation_states_json` 列；`memory/index.ts` 同步索引与旧库一次性补算回填（`index:lesson_situation_triggers_v19`）；
+  - `lesson_slots.ts` / `frontmatter.ts` / `memory/index.ts` 落地 `when_to_recall` 0-token 自动标签提取（仅宽松候选拉入、绝不参与跨字段 AND 拦截）与可选手写槽位（`when_activity` 归一化 `cinema -> cowatch`、`when_time`、`when_perception`、`when_mood`、`when_situation`）严格同字段 OR / 跨字段 AND 匹配；
+  - `prompts/recall-gate.md`（v6）新增 `# lesson_relevance`、`# needs_memory` 隔离红线与 10 个枚举槽位双边判据；新增 §3.3 合成夹具（10 枚举 × ≥10 正例 + 4 组易混负例）与手动验收 CLI（`bun run eval:lesson-slots`）、按需单卡“带卡 vs 裸跑”对照 CLI（`bun run eval:lesson-ab`）及 `eval:recall-replay` `situation_hint_only` / `situation_hybrid` 变体（均支持部署者按需手动实跑，不进 CI）；
+  - `recall.ts` / `direct.ts` / `perception/hub.ts` / `store/events.ts` 接入 `<lesson_situation>` 严格隔离（`needs_memory = false` 时 0 普通记忆误召回、零额外往返复用单次 Decision）、Segment 2 内部 `lesson_pin` 合并渲染（`<pinned_lesson>` 与首轮前缀字节一致保 KV Cache 与多厂商角色交替，聊天列表 / HTTP / `event_fts` / `verbatim` / 整理话单严格隐藏，reroll/软删联动），已支持 `recall.lessons.enabledMoods` / `enabledSituations` 枚举白名单配置；在部署者实跑 `bun run eval:lesson-slots` 完成真实模型 §3.3 精确率 ≥ 0.9 验收前，默认仍保持 `deliveryMode = "hint_only"`（验收通过后切至 `"hybrid"` 并按需填入达标白名单），已通过 `spec14_slice3.test.ts`（含 100 轮合成离线回放对照 `hybrid` vs `hint_only` 与 0% 安静轮误召回增量）验收。
 - [ ] **Slice 4（User Habit 0-Token 基线 + 客户端账本 UI + `habit.*` 触发器）**：
   - 新增 `server/src/perception/habit_profile.ts`（`workday` 21d / `offday` 56d≥5天、排除主动唤醒后 30m 回复、中位数+IQR、中性措辞、`dataBasis` 区分）；
   - 绑定 `perception.enabled` + `perception.habit.enabled`（默认关闭），在 `/api/v1/perception/ledger` 与 Flutter 感知账本页展示并支持一键清除；

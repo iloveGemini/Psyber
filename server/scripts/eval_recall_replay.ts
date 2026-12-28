@@ -11,6 +11,7 @@
 import os from "node:os";
 import path from "node:path";
 import { loadOrCreateConfig } from "../src/core/config.ts";
+import { isAmbientWorkday, loadCalendarOverridesSync } from "../src/perception/ambient.ts";
 import { DynamicDecisionClient } from "../src/llm/decision.ts";
 import { DynamicEmbeddingClient } from "../src/llm/embedding.ts";
 import { DynamicRerankerClient } from "../src/llm/reranker.ts";
@@ -115,6 +116,9 @@ async function main() {
   const rawDecision = new DynamicDecisionClient({
     dataDir: args.dataDir,
     getConfig: () => cfg,
+    // 离线回放严禁静默降级至 digest，避免把替代模型结果永久写入 decision_cache.jsonl
+    disableDigestFallback: true,
+    timeoutMs: 30_000,
   });
   const decisionClient = new CachedDecisionClient(rawDecision, cachePath);
 
@@ -465,6 +469,66 @@ async function main() {
               },
             },
           };
+        case "situation_hint_only":
+          return {
+            name,
+            useDecisionClient: true,
+            useEmbeddingClient: Boolean(embeddingClient),
+            enableSituation: true,
+            recallConfig: {
+              ...baseCfg,
+              embedTimeoutMs: 15_000,
+              decisionTimeoutMs: 30_000,
+              gate: { enabled: true, threshold: 0.35 },
+              rerank: { threshold: 0.3 },
+              queryWindowTurns: 4,
+              candidatePool: 15,
+              catalogScanMaxCards: embeddingClient ? 0 : 250,
+              embedMinScore: 0.25,
+              hybridFtsWithEmbedding: false,
+              lessons: {
+                deliveryMode: "hint_only",
+                directPinThreshold: 0.65,
+                unreadBackoffMin: 30,
+                ...(cfg.recall?.lessons?.enabledMoods !== undefined
+                  ? { enabledMoods: cfg.recall.lessons.enabledMoods }
+                  : {}),
+                ...(cfg.recall?.lessons?.enabledSituations !== undefined
+                  ? { enabledSituations: cfg.recall.lessons.enabledSituations }
+                  : {}),
+              },
+            },
+          };
+        case "situation_hybrid":
+          return {
+            name,
+            useDecisionClient: true,
+            useEmbeddingClient: Boolean(embeddingClient),
+            enableSituation: true,
+            recallConfig: {
+              ...baseCfg,
+              embedTimeoutMs: 15_000,
+              decisionTimeoutMs: 30_000,
+              gate: { enabled: true, threshold: 0.35 },
+              rerank: { threshold: 0.3 },
+              queryWindowTurns: 4,
+              candidatePool: 15,
+              catalogScanMaxCards: embeddingClient ? 0 : 250,
+              embedMinScore: 0.25,
+              hybridFtsWithEmbedding: false,
+              lessons: {
+                deliveryMode: "hybrid",
+                directPinThreshold: 0.65,
+                unreadBackoffMin: 30,
+                ...(cfg.recall?.lessons?.enabledMoods !== undefined
+                  ? { enabledMoods: cfg.recall.lessons.enabledMoods }
+                  : {}),
+                ...(cfg.recall?.lessons?.enabledSituations !== undefined
+                  ? { enabledSituations: cfg.recall.lessons.enabledSituations }
+                  : {}),
+              },
+            },
+          };
         default:
           return {
             name,
@@ -492,6 +556,8 @@ async function main() {
       if (spec.useEmbeddingClient && embeddingClient) tags.push(`emb=${embeddingClient.modelKey}`);
       if (spec.useRerankerClient && rerankerClient) tags.push(`rerank=${rerankerClient.modelKey}`);
       console.log(`[eval] 运行变体：${spec.name}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}...`);
+      const ambientRegion = cfg.perception?.ambient?.region ?? "CN";
+      const calendarOverrides = loadCalendarOverridesSync(args.dataDir);
       const report = await runEvalVariant({
         dataDir: args.dataDir,
         timeZone: cfg.timezone,
@@ -500,6 +566,8 @@ async function main() {
         embeddingClient,
         rerankerClient,
         promptsDir: PROMPTS_DIR,
+        resolveDayType: (dayStr) =>
+          isAmbientWorkday(dayStr, ambientRegion, calendarOverrides) ? "workday" : "offday",
       });
       reports.push(report);
     }

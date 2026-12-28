@@ -71,18 +71,32 @@ export interface RecallColdConfig {
 /** 经验卡（`lessons/`）两段式召回与生命周期配置（Spec 14 §4 & §7.1） */
 export type RecallLessonsDeliveryMode = "hint_only" | "hybrid" | "legacy_dynamic";
 
+/** 与 `server/src/memory/lesson_slots.ts` 单一真相源保持一致（core 层不反向依赖 memory 层，测试校验相等） */
+const VALID_LESSON_MOOD_VALUES = new Set(["low", "irritated", "anxious", "tired", "unwell"]);
+const VALID_LESSON_SITUATION_VALUES = new Set([
+  "conflict",
+  "venting",
+  "seeking_help",
+  "sharing_news",
+  "leaving",
+]);
+
 export interface RecallLessonsConfig {
   /**
-   * 经验卡递送策略（默认 `"hint_only"`）：
-   * - `"hint_only"`：命中后以极简 `<lesson_hints>` 索引行注入 Dynamic Tail，由 Psyber 按需主动 `read` 固化进当前会话历史；
-   * - `"hybrid"`：高置信静默固化进 Segment 2、边界走 `<lesson_hints>`（待 Slice 3 接入 `<situation>` 后生效，当前阶段安全按 `"hint_only"` 执行）；
+   * 经验卡递送策略（默认 `"hint_only"`；实跑 `bun run eval:lesson-slots` 完成 §3.3 精确率 ≥ 0.9 验收后再切换 `"hybrid"`）：
+   * - `"hint_only"`：全部命中均以极简 `<lesson_hints>` 索引行注入 Dynamic Tail，由 Psyber 按需主动 `read` 固化进当前会话历史；
+   * - `"hybrid"`：高置信结构化槽位或显式活动命中静默固化进 Segment 2 `<pinned_lesson>`（每轮最多 2 张，零额外往返、UI 严格隐藏），边界命中走 `<lesson_hints>`；
    * - `"legacy_dynamic"`：退回旧版行为，随普通 `<recalled_memories>` 整篇注入 Dynamic Tail。
    */
   deliveryMode: RecallLessonsDeliveryMode;
-  /** 混合模式下高置信静默固化进 Segment 2 的相关性门槛（0..1，默认 0.65；调高更保守、调低更容易自动固化；Slice 3 启用） */
+  /** 混合模式下高置信静默固化进 Segment 2 的相关性门槛（0..1，默认 0.65；调高更保守、调低更容易自动固化） */
   directPinThreshold: number;
   /** 同情境下 `<lesson_hints>` 累计 2 次未被 `read` 后的退避时长（单位：分钟，默认 30，范围 0..1440；设为 0 关闭未读退避；调大减少重复提示、调小更快重提） */
   unreadBackoffMin: number;
+  /** 可选：仅启用通过 §3.3 `eval:lesson-slots` 精确率 ≥ 0.9 验收的情绪枚举白名单（省略 = 全部允许，`[]` = 全部禁用） */
+  enabledMoods?: string[];
+  /** 可选：仅启用通过 §3.3 `eval:lesson-slots` 精确率 ≥ 0.9 验收的互动局面枚举白名单（省略 = 全部允许，`[]` = 全部禁用） */
+  enabledSituations?: string[];
 }
 
 /** 历史原话证据补充轨配置（基于 event_fts 检索无损历史原话切片，严格经 Decision 精排把关，无裁判绝不裸奔注入） */
@@ -247,6 +261,31 @@ export function mergeRecallConfig(
   const pLessons = isPlainRecord(p?.lessons) ? p!.lessons : undefined;
   const isDeliveryMode = (v: unknown): v is RecallLessonsDeliveryMode =>
     v === "hint_only" || v === "hybrid" || v === "legacy_dynamic";
+  const pickEnumAllowlist = (
+    baseVal: unknown,
+    patchVal: unknown,
+    allowed: ReadonlySet<string>,
+  ): string[] | undefined => {
+    const raw = Array.isArray(patchVal) ? patchVal : Array.isArray(baseVal) ? baseVal : undefined;
+    if (raw === undefined) return undefined;
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      const norm = item.trim().toLowerCase();
+      if (allowed.has(norm) && !out.includes(norm)) out.push(norm);
+    }
+    return out;
+  };
+  const lessonsEnabledMoods = pickEnumAllowlist(
+    bLessons?.enabledMoods,
+    pLessons?.enabledMoods,
+    VALID_LESSON_MOOD_VALUES,
+  );
+  const lessonsEnabledSituations = pickEnumAllowlist(
+    bLessons?.enabledSituations,
+    pLessons?.enabledSituations,
+    VALID_LESSON_SITUATION_VALUES,
+  );
   const lessonsDeliveryMode: RecallLessonsDeliveryMode = isDeliveryMode(pLessons?.deliveryMode)
     ? pLessons.deliveryMode
     : isDeliveryMode(bLessons?.deliveryMode)
@@ -463,6 +502,10 @@ export function mergeRecallConfig(
           ),
         ),
       ),
+      ...(lessonsEnabledMoods !== undefined ? { enabledMoods: lessonsEnabledMoods } : {}),
+      ...(lessonsEnabledSituations !== undefined
+        ? { enabledSituations: lessonsEnabledSituations }
+        : {}),
     },
     episodeFadeDays: Math.max(
       0,

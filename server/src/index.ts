@@ -1715,6 +1715,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     activityProvider: new CompositeActivityProvider([cinema, reading]),
     perceptionProvider: {
       getContextLine: (o) => perception.renderContextLine(o),
+      getSituationSignals: (o) => perception.getSituationSignals(o),
     },
     housePresenceProvider: {
       renderDeltaLines: (seenAtMs, tz) => housePresence.renderDeltaLines(seenAtMs, tz),

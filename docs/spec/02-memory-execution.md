@@ -121,7 +121,7 @@ PSYBER-SEALED-V1
 | `ttl_days` | 仅 `kind: state` 生效（不限目录），缺省 `10` | 正整数（`1..365`，越界或非整数读时宽容回落 `10`） |
 | `expires_at` | 仅 `kind: state` 且 `status === 'active'` 时生效；若未填则按 `config.json` 时区的**日历日加减** `addCalendarDays(baseDate, ttl_days)` 取到期日 `00:00:00` 毫秒戳（免疫夏令时 23h/25h 偏移）：新建或常规 `active` 续编时 `baseDate = createdDate`，由 `disputed`/`faded` 恢复为 `active` 且未显式填 `expires_at` 时 `baseDate` 取当日（`updated` 本地日期）重新计时；`status === 'disputed'` 的卡不设 `expires_at`（写/改时若带，沙箱自动清除并在返回值注明） | `YYYY-MM-DD`（按实例时区当天 `00:00:00` 解析）或毫秒戳 |
 | `when_to_recall` | 缺省 `null`（`lessons/`、`sensitive/` 与持久体验建议必填） | 短自然语言字符串（建议 ≤ 120 字） |
-| `when_mood` / `when_situation` | 仅 `lessons/` 可选，缺省 `[]`；单个字符串宽容包为数组，枚举外取值忽略并在写卡返回值软提醒（不拒写） | 枚举数组，取值见 [Spec 14 §3.3](14-contextual-lessons-and-routine.md)（单一真相源 `server/src/memory/lesson_slots.ts`） |
+| `when_mood` / `when_situation` / `when_activity` / `when_time` / `when_perception` | 仅 `lessons/` 可选，缺省 `[]`；单个字符串宽容包为数组，枚举外取值忽略并在写卡返回值软提醒（不拒写）；手写槽位遵循严格「同字段 OR / 跨字段 AND」，未手写时由索引层从 `when_to_recall` 0-token 自动提取宽松标签仅用于候选拉入 | `when_mood` / `when_situation` 见 [Spec 14 §3.3](14-contextual-lessons-and-routine.md)（单一真相源 `server/src/memory/lesson_slots.ts`）；硬事实槽位见 [Spec 14 §5.2](14-contextual-lessons-and-routine.md) |
 | `date_kind` | 缺省 `ordinary` | `ordinary \| celebrate \| gentle \| deadline` |
 | `tags` | 字符串自动包为单元素数组，缺省 `[]`（写时宽松允许为空） | `string[]`（归一化去重后以 JSON 存入 `card_index.tags`） |
 | `source` | 缺省 `live` | `live \| import` |
@@ -214,9 +214,10 @@ CREATE TABLE card_index (
   pinned         INTEGER NOT NULL DEFAULT 0,   -- 1 = 豁免 episodes/ 90 天索引软淡出
   access_count   INTEGER NOT NULL DEFAULT 0,
   last_accessed  INTEGER,
-  content_hash   TEXT NOT NULL,
-  created_at     INTEGER NOT NULL,
-  updated_at     INTEGER NOT NULL
+  content_hash       TEXT NOT NULL,
+  situation_triggers TEXT,                     -- Migration v19：lessons/ 专用可重建 JSON（manual 严格槽位 + auto 宽松自动标签）
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
 );
 CREATE INDEX idx_card_space_status ON card_index(space, status);
 CREATE INDEX idx_card_expires      ON card_index(expires_at) WHERE expires_at IS NOT NULL AND status = 'active';
@@ -580,7 +581,7 @@ const FILLER_EXACT = new Set([
 
 ### 9.1 线上留痕与标注契约
 
-1. **自动留痕**：每轮非短路主对话完成召回后，将所有最终入选卡片（含 `lessons/` 两段式 `hint_only` 递送的 `<lesson_hints>` 轨迹 `track = 'lesson_hint'` 及后续 Slice 3 的 `lesson_pin`）与命中原话写入 `recall_traces`（含 `excerpt` 摘要，**严禁记录 `private/`**；`lesson_hint` 仅作索引提示不提前累加 `card_index.access_count`，`activity_hint` 列记录归一化活动集合键如 `cinema,listening` 以支持同情境退避重放，并支持会话级已读排除、`updated_at > seenAt` 变更重提、换 `sessionId` 清零及同情境累计 2 次未读 30m 退避），并在 `turn.done` 中下发 `recallCount`；前端开启「评测模式」后调用 `GET /api/v1/turns/:turnId/recall` 按需展开，返回 `items`（含 `excerpt`、脱敏后 `fullContent`、原话可读标题与 `lesson_hint`/`lesson_pin` 轨道标识）与当轮门控/候选 `log`。
+1. **自动留痕**：每轮非短路主对话完成召回后，将所有最终入选卡片（含 `lessons/` 两段式递送的 `lesson_hint` 索引提示与 `hybrid` 高置信静默固化进 Segment 2 的 `lesson_pin`）与命中原话写入 `recall_traces`（含 `excerpt` 摘要与迁移 `v19` 新增的 `situation_states` 枚举态 JSON 供评测标注与回放核验，**严禁记录 `private/`**，枚举态不进对话流/UI/习惯画像；`lesson_hint` 仅作索引提示不提前累加 `card_index.access_count`，`lesson_pin` 随全文固化正常累加；`activity_hint` 列记录归一化活动集合键如 `cinema,listening` 以支持同情境退避重放，并支持会话级已读/已固化排除、`updated_at > seenAt` 变更重提、换 `sessionId` 清零及同情境累计 2 次未读 30m 退避；`recall_logs.situation_states_json` 同步记录无命中轮次门控判出的枚举态），并在 `turn.done` 中下发 `recallCount`；前端开启「评测模式」后调用 `GET /api/v1/turns/:turnId/recall` 按需展开，返回 `items`（含 `excerpt`、脱敏后 `fullContent`、原话可读标题与 `lesson_hint`/`lesson_pin` 轨道标识）与当轮门控/候选 `log`。
 2. **标注三态语义（`POST /api/v1/recall/feedback`）**：
    - `useful`（准）：对本轮回复确有帮助的命中卡（必填 `cardPath`）；
    - `noisy`（噪声）：与当下语境无关或令人出戏的误召卡（必填 `cardPath`）；

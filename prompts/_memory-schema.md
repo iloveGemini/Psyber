@@ -1,5 +1,5 @@
 ---
-version: 9
+version: 10
 name: _memory-schema.md
 slot: memory_shared
 description: 记忆系统运行机制说明与最小 Schema 底座（合并去重后的紧凑结构：端到端长卡分块边界与单卡粒度、冷热 warmth 与有效性 status 解耦、目录与路径统一速查、lessons/ Trigger + Delta + 删除测试标准、最小 Frontmatter 与安全红线）
@@ -41,9 +41,11 @@ description: 记忆系统运行机制说明与最小 Schema 底座（合并去�
   - `felt`：可选单行字符串（仅 `ep-*.md` 可填，记录当时真实感受，无则留空）
   - `source_seq`：可选二元正整数数组 `[start_seq, end_seq]`（仅 `ep-*.md` 可填，标明原始对话序号区间）
   - `when_to_recall`：一句话触发线索（`lessons/` 与 `sensitive/` 必填，`lessons/` 须写具体活动/时段/感知/对话特征或明确情绪与互动状态、忌无区分度泛词；其余可选）
-  - `when_mood` / `when_situation`：可选数组（仅 `lessons/`），给召回精确对上清晰的情绪/身心状态或互动局面；同一字段内任一命中即可，两个都填须同时满足（一般只填一个：只管情绪安抚填 `when_mood`，管回应策略如先听吐槽别给方案填 `when_situation`）；判不准或不属于下列局面的情境不填，交给 `when_to_recall`。只认以下取值，其余会被忽略：
+  - `when_mood` / `when_situation` / `when_activity` / `when_time`：可选数组（仅 `lessons/`），给召回精确对上清晰的情绪/身心状态、互动局面、正在进行的活动或时段；同一字段内任一命中即可（OR），不同已填字段间须同时满足（AND，所以只填确定的、别硬叠太窄）；判不准或不在取值内的情境不填，交给 `when_to_recall`。只认以下取值，其余会被忽略：
     - `when_mood`：`low`（低落、难过、委屈、失落）、`irritated`（烦躁、生气，不是冲着你）、`anxious`（焦虑、紧张、担心某件事）、`tired`（明确说累、困、精力耗尽）、`unwell`（生病、疼痛、身体不适）
     - `when_situation`：`conflict`（和你有分歧、争论、对你不满）、`venting`（具体吐槽倾诉，要共情不要方案）、`seeking_help`（明确求建议、求解决办法）、`sharing_news`（分享好消息、成就、新鲜事）、`leaving`（明确说要忙、要走、要睡了）
+    - `when_activity`：`cowatch`（一起看电影/伴看，亦兼容 `cinema`）、`listening`（听歌/听播客）、`reading`（看书/阅读）、`writing`（写作）
+    - `when_time`：`late_night`（深夜）、`morning`（早上/上午）、`afternoon`（下午）、`evening`（傍晚/晚间）、`workday`（工作日/补班）、`offday`（周末/法定假日）
   - `covered_until`：仅月梗概（`YYYY-MM-DD`）与年梗概（`YYYY-MM`）必填
 - **看板与周期日子解析格式**：
   - `core/state.md`：固定分 `## 短期状态与待办`（每条带 `[至 YYYY-MM-DD]`）与 `## 进行中的长线`（不带到期日，放当前状态与 `[[短标题]]` 指针）。

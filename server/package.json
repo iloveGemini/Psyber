@@ -10,6 +10,8 @@
     "mcp:stdio": "bun run scripts/mcp_stdio.ts",
     "replay": "bun run scripts/replay.ts",
     "eval:recall-replay": "bun run scripts/eval_recall_replay.ts",
+    "eval:lesson-slots": "bun run scripts/eval_lesson_slots_gate.ts",
+    "eval:lesson-ab": "bun run scripts/eval_lesson_ab.ts",
     "radar:dryrun": "bun run scripts/dryrun_radar.ts",
     "pulse:dryrun": "bun run scripts/dryrun_pulse.ts",
     "audit:secrets": "bun run scripts/audit_secrets.ts",

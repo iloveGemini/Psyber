@@ -88,6 +88,7 @@ import {
   readIdentityProfile,
   type IdentityProfile,
 } from "../memory/genesis.ts";
+import { LESSON_MOOD_VALUES, LESSON_SITUATION_VALUES } from "../memory/lesson_slots.ts";
 import type { AppDeps } from "./app.ts";
 import { hashBearerToken } from "./app.ts";
 import { buildPairQrPayload, issueMemoryMcpToken, normalizeClientIp } from "./pairing.ts";
@@ -754,6 +755,28 @@ function validateRecallPatch(patch: Partial<RecallConfig>): string | null {
         !Number.isInteger(patch.lessons.unreadBackoffMin))
     ) {
       return "recall.lessons.unreadBackoffMin 须为 0..1440 之间的整数";
+    }
+    const validMoods: ReadonlySet<string> = new Set(LESSON_MOOD_VALUES);
+    const validSituations: ReadonlySet<string> = new Set(LESSON_SITUATION_VALUES);
+    if (patch.lessons.enabledMoods !== undefined) {
+      if (
+        !Array.isArray(patch.lessons.enabledMoods) ||
+        !patch.lessons.enabledMoods.every(
+          (v) => typeof v === "string" && validMoods.has(v.trim().toLowerCase()),
+        )
+      ) {
+        return "recall.lessons.enabledMoods 须为合法情绪枚举数组";
+      }
+    }
+    if (patch.lessons.enabledSituations !== undefined) {
+      if (
+        !Array.isArray(patch.lessons.enabledSituations) ||
+        !patch.lessons.enabledSituations.every(
+          (v) => typeof v === "string" && validSituations.has(v.trim().toLowerCase()),
+        )
+      ) {
+        return "recall.lessons.enabledSituations 须为合法互动局面枚举数组";
+      }
     }
   }
   if (patch.episodeFadeDays !== undefined && !isNumInRange(patch.episodeFadeDays, 0, 3650)) {

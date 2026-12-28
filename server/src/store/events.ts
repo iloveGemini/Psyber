@@ -283,7 +283,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened', 'music.listen_together', 'music.relay_queued')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'lesson_pin', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened', 'music.listen_together', 'music.relay_queued')
                  AND seq < ?
                ORDER BY seq DESC
                LIMIT ?`,
@@ -294,7 +294,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened', 'music.listen_together', 'music.relay_queued')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'lesson_pin', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened', 'music.listen_together', 'music.relay_queued')
                ORDER BY seq DESC
                LIMIT ?`,
             )
@@ -362,7 +362,7 @@ export class EventStore {
                 `SELECT id, seq, role, kind FROM events
                  WHERE session_id = ?
                    AND status IN ('active', 'retracted', 'candidate')
-                   AND (seq >= ? OR (turn_id = ? AND kind IN ('tool_step', 'tool_result')))
+                   AND (seq >= ? OR (turn_id = ? AND kind IN ('tool_step', 'tool_result', 'lesson_pin')))
                  ORDER BY seq ASC`,
               )
               .all(row.session_id, row.seq, row.turn_id)
@@ -386,6 +386,7 @@ export class EventStore {
           t.role !== "tool" &&
           t.kind !== "tool_step" &&
           t.kind !== "tool_result" &&
+          t.kind !== "lesson_pin" &&
           t.kind !== "cinema_relay"
         ) {
           visibleDeletedIds.push(t.id);
@@ -607,8 +608,11 @@ export class EventStore {
             .query(
               `SELECT * FROM events
                WHERE session_id = ? AND status IN ('active', 'retracted')
-                 AND role IN ('user', 'assistant', 'tool')
-                 AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result', 'cinema_relay')
+                 AND (
+                   (role IN ('user', 'assistant', 'tool')
+                     AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result', 'cinema_relay'))
+                   OR (role = 'system' AND kind = 'lesson_pin')
+                 )
                  AND seq < ?
                ORDER BY seq ASC`,
             )
@@ -617,8 +621,11 @@ export class EventStore {
             .query(
               `SELECT * FROM events
                WHERE session_id = ? AND status IN ('active', 'retracted')
-                 AND role IN ('user', 'assistant', 'tool')
-                 AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result', 'cinema_relay')
+                 AND (
+                   (role IN ('user', 'assistant', 'tool')
+                     AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result', 'cinema_relay'))
+                   OR (role = 'system' AND kind = 'lesson_pin')
+                 )
                ORDER BY seq ASC`,
             )
             .all(sessionId)
@@ -1525,6 +1532,7 @@ export class EventStore {
             r.role !== "tool" &&
             r.kind !== "tool_step" &&
             r.kind !== "tool_result" &&
+            r.kind !== "lesson_pin" &&
             r.kind !== "cinema_relay",
         )
         .map((r) => r.id);
@@ -1678,7 +1686,7 @@ export class EventStore {
           .query(
             `UPDATE events SET group_id = ?, version = ?, status = 'candidate'
              WHERE session_id = ? AND turn_id = ?
-               AND kind IN ('tool_step', 'tool_result')
+               AND kind IN ('tool_step', 'tool_result', 'lesson_pin')
                AND status = 'active'`,
           )
           .run(groupId, target.version, target.session_id, target.turn_id);
@@ -1704,6 +1712,7 @@ export class EventStore {
             r.role !== "tool" &&
             r.kind !== "tool_step" &&
             r.kind !== "tool_result" &&
+            r.kind !== "lesson_pin" &&
             r.kind !== "cinema_relay",
         )
         .map((r) => r.id);
@@ -1762,7 +1771,7 @@ export class EventStore {
         .query(
           `UPDATE events SET status = 'active'
            WHERE session_id = ? AND turn_id = ?
-             AND kind IN ('tool_step', 'tool_result')
+             AND kind IN ('tool_step', 'tool_result', 'lesson_pin')
              AND status = 'candidate'`,
         )
         .run(row.session_id, row.turn_id);
@@ -1794,7 +1803,7 @@ export class EventStore {
           .query(
             `UPDATE events SET status = 'candidate'
              WHERE session_id = ? AND turn_id = ?
-               AND kind IN ('tool_step', 'tool_result')
+               AND kind IN ('tool_step', 'tool_result', 'lesson_pin')
                AND status = 'active'`,
           )
           .run(row.session_id, row.turn_id);
@@ -1874,7 +1883,7 @@ export class EventStore {
           this.db
             .query(
               `UPDATE events SET status = 'candidate'
-               WHERE session_id = ? AND turn_id = ? AND kind IN ('tool_step', 'tool_result') AND status = 'active'`,
+               WHERE session_id = ? AND turn_id = ? AND kind IN ('tool_step', 'tool_result', 'lesson_pin') AND status = 'active'`,
             )
             .run(anchor.session_id, p.turn_id);
         }
@@ -1884,7 +1893,7 @@ export class EventStore {
         this.db
           .query(
             `UPDATE events SET status = 'active'
-             WHERE session_id = ? AND turn_id = ? AND kind IN ('tool_step', 'tool_result') AND status = 'candidate'`,
+             WHERE session_id = ? AND turn_id = ? AND kind IN ('tool_step', 'tool_result', 'lesson_pin') AND status = 'candidate'`,
           )
           .run(target.session_id, target.turn_id);
       }

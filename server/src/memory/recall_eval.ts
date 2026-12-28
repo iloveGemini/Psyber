@@ -24,7 +24,9 @@ import {
   recallMemories,
   type RecallMistakeRecord,
   type RecallResult,
+  type RecallSituationContext,
 } from "./recall.ts";
+import { computeSituationTimeSlot } from "./lesson_lifecycle.ts";
 
 export type MomentClass = "callback" | "continuation" | "resonance" | "quiet" | "fresh";
 
@@ -98,6 +100,8 @@ export interface EvalVariantSpec {
   useDecisionClient?: boolean;
   useEmbeddingClient?: boolean;
   useRerankerClient?: boolean;
+  /** Spec 14 Slice 3：开启后按每轮历史时间戳构造 `<situation>`（时段 + 工作日/休息日）传入 recallMemories */
+  enableSituation?: boolean;
   /** 若不传则使用默认 recallMemories */
   runner?: (ctx: {
     db: Database;
@@ -120,6 +124,10 @@ export interface EvalTurnOutcome {
   timedOut: boolean;
   latencyMs: number;
   recalledPaths: string[];
+  /** 当轮以 `lesson_pin` 静默固化的经验卡条数 */
+  lessonPinCount?: number;
+  /** 当轮以 `<lesson_hints>` 递送的经验卡条数 */
+  lessonHintCount?: number;
   injectedChars: number;
   grades: number[];
   maxGoldGrade: number;
@@ -150,6 +158,8 @@ export interface EvalReport {
     latencyP50Ms: number;
     latencyP90Ms: number;
     timeoutFallbacks: number;
+    lessonPinCount?: number;
+    lessonHintCount?: number;
   };
   turns: EvalTurnOutcome[];
 }
@@ -1639,6 +1649,8 @@ export async function runEvalVariant(opts: {
   rerankerClient?: RerankerClient;
   promptsDir?: string;
   saveReport?: boolean;
+  /** 可选：判断 YYYY-MM-DD 是否为工作日（供 CLI 注入 ambient 法定节假日表，保持 memory/ 单向依赖） */
+  resolveDayType?: (dayStr: string) => "workday" | "offday";
 }): Promise<EvalReport> {
   const gold = opts.gold ?? (await readJsonl<GoldRecord>(path.join(opts.dataDir, "eval", "gold.jsonl")));
   const pool = new SnapshotPool(opts.dataDir, opts.timeZone);
@@ -1663,6 +1675,33 @@ export async function runEvalVariant(opts: {
           promptsDir: opts.promptsDir,
         });
       } else {
+        let situation: RecallSituationContext | undefined;
+        if (opts.variant.enableSituation) {
+          const timeSlot = computeSituationTimeSlot(rec.createdAt, opts.timeZone);
+          const dayType = opts.resolveDayType
+            ? opts.resolveDayType(rec.day)
+            : (() => {
+                const wd = new Intl.DateTimeFormat("en-US", {
+                  timeZone: opts.timeZone,
+                  weekday: "short",
+                }).format(new Date(rec.createdAt));
+                return wd === "Sat" || wd === "Sun" ? "offday" : "workday";
+              })();
+          const slotZh =
+            timeSlot === "late_night"
+              ? "深夜"
+              : timeSlot === "morning"
+                ? "上午"
+                : timeSlot === "afternoon"
+                  ? "下午"
+                  : "晚间";
+          situation = {
+            timeSlot,
+            dayType,
+            timeLabel: `${rec.day}（${slotZh} · ${dayType === "workday" ? "工作日" : "休息日"}）`,
+            activities: [],
+          };
+        }
         res = await recallMemories({
           db: snap.db,
           dataDir: snap.tempDataDir,
@@ -1672,6 +1711,7 @@ export async function runEvalVariant(opts: {
           turnId: rec.turnId,
           query: rec.userText,
           recentTurns: rec.recentTurns,
+          ...(situation ? { situation } : {}),
           embedding: opts.variant.useEmbeddingClient ? opts.embeddingClient : undefined,
           reranker: opts.variant.useRerankerClient ? opts.rerankerClient : undefined,
           decisionClient: opts.variant.useDecisionClient ? opts.decisionClient : undefined,
@@ -1707,6 +1747,8 @@ export async function runEvalVariant(opts: {
         timedOut: Boolean(res.timedOut),
         latencyMs,
         recalledPaths,
+        lessonPinCount: res.lessonPins?.length ?? 0,
+        lessonHintCount: res.lessonHints?.length ?? 0,
         injectedChars: res.renderedBlock?.length ?? 0,
         grades,
         maxGoldGrade,
@@ -1775,6 +1817,8 @@ export async function runEvalVariant(opts: {
         latencyP50Ms: percentile(latencies, 0.5),
         latencyP90Ms: percentile(latencies, 0.9),
         timeoutFallbacks: outcomes.filter((o) => o.timedOut).length,
+        lessonPinCount: outcomes.reduce((s, o) => s + (o.lessonPinCount ?? 0), 0),
+        lessonHintCount: outcomes.reduce((s, o) => s + (o.lessonHintCount ?? 0), 0),
       },
       turns: outcomes,
     };

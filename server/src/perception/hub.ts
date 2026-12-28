@@ -1831,6 +1831,132 @@ export class PerceptionHub {
     return `<perception>${parts.join(" · ")}</perception>`;
   }
 
+  /**
+   * 导出供 `recallMemories()` `<situation>` 消费的 0-token 客观感知标签与活动集合（Spec 14 §5.1）：
+   * - 严格遵守 `perception.enabled` 与各子域开关及过期窗，未开启时不透出任何状态；
+   * - 仅用于 `lessons/` 经验卡情境触发，绝不抬升普通记忆召回。
+   */
+  getSituationSignals(opts: { activeChatRecent: boolean }): {
+    activities: string[];
+    perceptionTags: string[];
+    perceptionSummary: string | null;
+  } {
+    const cfg = this.getConfig();
+    if (!cfg.enabled) {
+      return { activities: [], perceptionTags: [], perceptionSummary: null };
+    }
+    const nowMs = this.deps.clock.now();
+    const activities = new Set<string>();
+    const tags = new Set<string>();
+
+    if (
+      cfg.place.enabled &&
+      this.snapshot.place &&
+      nowMs - this.snapshot.place.updatedAt <= PLACE_STALE_MS
+    ) {
+      const val = this.snapshot.place.value.trim().toLowerCase();
+      if (val) tags.add(`place.${val}`);
+    }
+
+    if (
+      cfg.desk.enabled &&
+      this.snapshot.desk &&
+      nowMs - this.snapshot.desk.updatedAt <= DESK_STALE_MS
+    ) {
+      const d = this.snapshot.desk;
+      const suppressSelfActive =
+        opts.activeChatRecent && d.state === "active" && !d.inCall && isPsyberSelfApp(d.appName);
+      if (!suppressSelfActive) {
+        if (d.inCall) {
+          tags.add("desk.in_call");
+          tags.add("desk.meeting");
+        } else if (d.state === "locked") {
+          tags.add("desk.locked");
+        } else if (d.state === "idle") {
+          tags.add("desk.idle");
+        } else if (d.dominantCategory && d.dominantCategory !== "other") {
+          tags.add(`desk.${d.dominantCategory}`);
+        }
+      }
+    }
+
+    if (
+      cfg.calendarBusy.enabled &&
+      this.snapshot.calendarBusy &&
+      nowMs - this.snapshot.calendarBusy.updatedAt <= CALENDAR_STALE_MS
+    ) {
+      const activeWin = this.snapshot.calendarBusy.windows.find(
+        (w) => w.startMs <= nowMs && nowMs < w.endMs,
+      );
+      if (activeWin) tags.add("calendar.busy");
+    }
+
+    if (
+      cfg.phone.enabled &&
+      this.snapshot.phone &&
+      this.snapshot.phone.focus !== "off" &&
+      nowMs - this.snapshot.phone.updatedAt <= PHONE_STALE_MS
+    ) {
+      const focus = this.snapshot.phone.focus.trim().toLowerCase();
+      if (focus) tags.add(`phone.${focus}`);
+    }
+
+    if (
+      cfg.music.enabled &&
+      this.snapshot.music &&
+      this.snapshot.music.state === "playing" &&
+      nowMs - this.snapshot.music.updatedAt <= MUSIC_PLAYING_STALE_MS
+    ) {
+      activities.add("listening");
+    }
+
+    if (cfg.routine.enabled && this.snapshot.routine) {
+      const r = this.snapshot.routine;
+      if (r.bedtimeReadyAt !== null && nowMs - r.bedtimeReadyAt <= ROUTINE_BEDTIME_STALE_MS) {
+        tags.add("routine.bedtime");
+      }
+      if (r.lowBatteryAt !== null && nowMs - r.lowBatteryAt <= ROUTINE_BATTERY_STALE_MS) {
+        tags.add("routine.low_battery");
+      }
+    }
+
+    if (
+      cfg.presence.enabled &&
+      this.snapshot.presence &&
+      this.snapshot.presence.state === "active" &&
+      nowMs - this.snapshot.presence.updatedAt <= PRESENCE_STALE_MS
+    ) {
+      const act = this.snapshot.presence.activity;
+      if (act === "reading" || act === "listening" || act === "writing") {
+        activities.add(act);
+      }
+    }
+
+    if (
+      cfg.weather.enabled &&
+      this.snapshot.weather &&
+      nowMs - this.snapshot.weather.updatedAt <= WEATHER_STALE_MS
+    ) {
+      const w = this.snapshot.weather;
+      const cond = `${w.conditionLabel} ${w.lastChanges.join(" ")}`.toLowerCase();
+      if (/雨|rain|storm|shower/.test(cond)) tags.add("weather.rain");
+      if (/雪|snow/.test(cond)) tags.add("weather.snow");
+      if (w.temperatureC <= 5 || /寒|冷|降温|cold_drop/.test(cond)) tags.add("weather.cold");
+      if (w.temperatureC >= 33 || /热|高温|酷暑|heat/.test(cond)) tags.add("weather.hot");
+    }
+
+    const line = this.renderContextLine(opts);
+    const summary = line
+      ? line.replace(/^<perception>|<\/perception>$/g, "").trim() || null
+      : null;
+
+    return {
+      activities: Array.from(activities).sort(),
+      perceptionTags: Array.from(tags).sort(),
+      perceptionSummary: summary,
+    };
+  }
+
   /** 读取透明感知账本（供 GET /api/v1/perception/ledger 展示） */
   getLedger(opts?: { limit?: number; triggerCount?: number }): PerceptionLedgerView {
     const cfg = this.getConfig();

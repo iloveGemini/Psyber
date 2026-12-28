@@ -11,6 +11,7 @@ import { bootPsyberRuntime } from "../src/index.ts";
 import {
   LESSON_MOOD_VALUES,
   LESSON_SITUATION_VALUES,
+  LESSON_TIME_VALUES,
   hasValidLessonSlots,
   lessonSlotSignature,
   parseLessonSlots,
@@ -57,7 +58,7 @@ afterEach(async () => {
 });
 
 describe("Spec 14 Slice 1 · lessons/ 写作规范提示词", () => {
-  test("reflect.md (v14) 与 _memory-schema.md (v9) 包含 Trigger + Delta + 删除测试 + 150-400 字规范", async () => {
+  test("reflect.md (v15) 与 _memory-schema.md (v10) 包含 Trigger + Delta + 删除测试 + 150-400 字规范及四类可选槽位", async () => {
     const reflectPrompt = await readPrompt(PROMPTS_DIR, "reflect.md", {
       SHARED_SCHEMA_BLOCK: "",
       REFLECT_SCOPE_BLOCK: "",
@@ -68,8 +69,10 @@ describe("Spec 14 Slice 1 · lessons/ 写作规范提示词", () => {
       fs.readFile(path.join(PROMPTS_DIR, "reflect.md"), "utf8"),
       fs.readFile(path.join(PROMPTS_DIR, "_memory-schema.md"), "utf8"),
     ]);
-    expect(reflectRaw).toContain("version: 14");
+    expect(reflectRaw).toContain("version: 15");
     expect(reflectPrompt.body).toContain("when_to_recall");
+    expect(reflectPrompt.body).toContain("when_activity");
+    expect(reflectPrompt.body).toContain("when_time");
     expect(reflectPrompt.body).toContain("可观测线索");
     expect(reflectPrompt.body).toContain("动作差值");
     expect(reflectPrompt.body).toContain("删除测试");
@@ -78,28 +81,46 @@ describe("Spec 14 Slice 1 · lessons/ 写作规范提示词", () => {
     expect(reflectPrompt.body).toContain("先删 → 再改 → 再移 → 最后加");
     expect(reflectPrompt.body).toContain("等价选更短");
 
-    expect(schemaRaw).toContain("version: 9");
+    expect(schemaRaw).toContain("version: 10");
     expect(schemaPrompt.body).toContain("明确的情绪/互动状态");
     expect(schemaPrompt.body).toContain("when_mood");
     expect(schemaPrompt.body).toContain("when_situation");
+    expect(schemaPrompt.body).toContain("when_activity");
+    expect(schemaPrompt.body).toContain("when_time");
     expect(schemaPrompt.body).toContain("删除测试");
     expect(schemaPrompt.body).toContain("150–400");
 
-    // 单一真相源校验：_memory-schema.md 中列出的 when_mood / when_situation 枚举必须与 lesson_slots.ts 完全一致
+    // 单一真相源校验：_memory-schema.md 中列出的 when_mood / when_situation / when_time 枚举必须与 lesson_slots.ts 完全一致
     const moodLine = schemaPrompt.body
       .split("\n")
       .find((line) => line.includes("- `when_mood`："));
     const situationLine = schemaPrompt.body
       .split("\n")
       .find((line) => line.includes("- `when_situation`："));
+    const activityLine = schemaPrompt.body
+      .split("\n")
+      .find((line) => line.includes("- `when_activity`："));
+    const timeLine = schemaPrompt.body
+      .split("\n")
+      .find((line) => line.includes("- `when_time`："));
     expect(moodLine).toBeDefined();
     expect(situationLine).toBeDefined();
+    expect(activityLine).toBeDefined();
+    expect(timeLine).toBeDefined();
     const extractEnumIds = (line: string, fieldName: string): string[] =>
       [...line.matchAll(/`([a-z_]+)`/g)]
         .map((m) => m[1]!)
         .filter((id) => id !== fieldName);
     expect(extractEnumIds(moodLine!, "when_mood")).toEqual([...LESSON_MOOD_VALUES]);
     expect(extractEnumIds(situationLine!, "when_situation")).toEqual([...LESSON_SITUATION_VALUES]);
+    expect(extractEnumIds(activityLine!, "when_activity")).toEqual([
+      "cowatch",
+      "cinema",
+      "listening",
+      "reading",
+      "writing",
+    ]);
+    expect(extractEnumIds(timeLine!, "when_time")).toEqual([...LESSON_TIME_VALUES]);
   });
 });
 
