@@ -193,6 +193,36 @@ describe("ModelCatalogService & Settings Extensions", () => {
       expect(stats7.range.inputTokens).toBe(500);
       expect(stats7.total.turnCount).toBe(2);
       expect(stats7.byModel.map((m) => m.model)).toEqual(["gpt-new"]);
+
+      // 5. llm.contextLimits 设置档位、重置为跟随模型（null）与非法值校验
+      const setLimitRes = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ llm: { contextLimits: { chat: 120_000 } } }),
+      });
+      expect(setLimitRes.status).toBe(200);
+      const setLimitBody = (await setLimitRes.json()) as {
+        settings: { llm?: { contextLimits?: { chat?: number; solo?: number } } };
+      };
+      expect(setLimitBody.settings.llm?.contextLimits?.chat).toBe(120_000);
+
+      const clearLimitRes = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ llm: { contextLimits: { chat: null } } }),
+      });
+      expect(clearLimitRes.status).toBe(200);
+      const clearLimitBody = (await clearLimitRes.json()) as {
+        settings: { llm?: { contextLimits?: { chat?: number; solo?: number } } };
+      };
+      expect(clearLimitBody.settings.llm?.contextLimits).toBeUndefined();
+
+      const badLimitRes = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ llm: { contextLimits: { chat: 500 } } }),
+      });
+      expect(badLimitRes.status).toBe(400);
     } finally {
       await runtime.stop();
       await fs.rm(tmpDir, { recursive: true, force: true });

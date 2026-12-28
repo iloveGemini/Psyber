@@ -1360,7 +1360,8 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       mediaCleanup?: Partial<MediaCleanupConfig>;
       backup?: Partial<BackupConfig>;
       backupSecrets?: { passphrase?: string | null };
-      llm?: Partial<LlmConfig> & {
+      llm?: Omit<Partial<LlmConfig>, "contextLimits"> & {
+        contextLimits?: { chat?: number | null; solo?: number | null } | null;
         deleteProviderIds?: string[];
         apiKeys?: Record<string, string>;
       };
@@ -1984,9 +1985,45 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       if (rawLevel !== undefined) {
         mergedThinking.enabled = rawLevel !== "off";
       }
-      const mergedLimits = body.llm.contextLimits
-        ? { ...(cfg.llm?.contextLimits ?? {}), ...body.llm.contextLimits }
-        : cfg.llm?.contextLimits;
+      let mergedLimits: LlmConfig["contextLimits"] = cfg.llm?.contextLimits;
+      if (body.llm.contextLimits === null) {
+        mergedLimits = undefined;
+      } else if (body.llm.contextLimits !== undefined) {
+        if (typeof body.llm.contextLimits !== "object" || Array.isArray(body.llm.contextLimits)) {
+          return c.json(
+            { error: { code: "INVALID_SETTINGS", message: "llm.contextLimits 须为对象或 null" } },
+            400,
+          );
+        }
+        const nextLimits: NonNullable<LlmConfig["contextLimits"]> = {
+          ...(cfg.llm?.contextLimits ?? {}),
+        };
+        for (const key of ["chat", "solo"] as const) {
+          const rawVal = (body.llm.contextLimits as Record<string, unknown>)[key];
+          if (rawVal === undefined) continue;
+          if (rawVal === null) {
+            delete nextLimits[key];
+          } else if (
+            typeof rawVal === "number" &&
+            Number.isFinite(rawVal) &&
+            rawVal >= 1_000 &&
+            rawVal <= 2_000_000
+          ) {
+            nextLimits[key] = Math.floor(rawVal);
+          } else {
+            return c.json(
+              {
+                error: {
+                  code: "INVALID_SETTINGS",
+                  message: `llm.contextLimits.${key} 须为 1000–2000000 之间的数字或 null`,
+                },
+              },
+              400,
+            );
+          }
+        }
+        mergedLimits = Object.keys(nextLimits).length > 0 ? nextLimits : undefined;
+      }
       const nextProviders = { ...(cfg.llm?.providers ?? {}), ...(body.llm.providers ?? {}) };
       if (Array.isArray(body.llm.deleteProviderIds)) {
         for (const pid of body.llm.deleteProviderIds) {

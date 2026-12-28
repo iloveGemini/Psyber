@@ -112,9 +112,59 @@ export interface MusicHandoverCardRecord {
   mainTrackId?: string;
   note: string;
   status: "pending" | "accepted" | "dismissed" | "expired";
+  delivery?: "hand_over" | "queue_next" | "direct";
+  startedNow?: boolean;
   createdAt: number;
   expiresAt: number;
   handledAt?: number | null;
+}
+
+export interface DrawerRequestCardRecord {
+  id: string;
+  requester: "user" | "resident";
+  targetOwner: "user" | "resident";
+  targetId: string;
+  targetTitle: string;
+  reason: string;
+  status: "pending" | "approved_once" | "moved_to_desk" | "declined" | "cancelled" | "expired";
+  replyNote: string;
+  createdAt: number;
+  decidedAt?: number | null;
+  deskPath?: string | null;
+}
+
+export interface ScheduleCardRecord {
+  kind: "add_alarm" | "update_schedule";
+  alarmId?: string;
+  at?: number;
+  atText?: string;
+  mode?: "chat" | "solitude";
+  note?: string;
+  why?: string;
+  summaryLines?: string[];
+  dailyCount?: number;
+  alarmsCount?: number;
+  dndCount?: number;
+  triggersCount?: number;
+  updatedAt: number;
+}
+
+export interface CinemaProposalCardRecord {
+  id: string;
+  kind: "create" | "update_still" | "rename";
+  drama: string;
+  name: string;
+  oldName?: string;
+  aliases: string;
+  visualTraits: string;
+  currentOutfit: string;
+  speechRelations: string;
+  previewUrl?: string | null;
+  hasExistingAvatar?: boolean;
+  existingAvatarUrl?: string | null;
+  sourceProgress?: string | null;
+  fromPanel?: number;
+  createdAt: number;
 }
 
 export interface PendingDoorUpdate {
@@ -144,6 +194,9 @@ export interface ToolExecutionContext {
   shares?: ShareCardRecord[];
   deskCards?: DeskCardRecord[];
   musicHandovers?: MusicHandoverCardRecord[];
+  drawerRequests?: DrawerRequestCardRecord[];
+  scheduleCards?: ScheduleCardRecord[];
+  cinemaProposals?: CinemaProposalCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
   /** 延迟到本轮审计与回复事件落库后再写入 events，确保 wake_trigger / tool_step / tool_result -> wake/chat -> door_note 单调 seq 时序 */
@@ -152,6 +205,9 @@ export interface ToolExecutionContext {
   onExpression?: (payload: ExpressionPayload) => void;
   onDeskCard?: (card: DeskCardRecord) => void;
   onMusicHandoverCard?: (card: MusicHandoverCardRecord) => void;
+  onDrawerRequestCard?: (card: DrawerRequestCardRecord) => void;
+  onScheduleCard?: (card: ScheduleCardRecord) => void;
+  onCinemaProposalCard?: (card: CinemaProposalCardRecord) => void;
   onDeskUpdated?: (info: { action: string; path?: string }) => void;
   onDrawerUpdated?: (info: { scope: "mine" | "resident" | "collections"; id?: string }) => void;
   onDrawerRequestUpdated?: (request: Record<string, unknown>) => void;

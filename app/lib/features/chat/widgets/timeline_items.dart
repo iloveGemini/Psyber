@@ -18,6 +18,7 @@ import 'cinema_snapshot_card.dart';
 import 'desk_card.dart';
 import 'recall_feedback_bar.dart';
 import 'share_card.dart';
+import 'tool_notification_cards.dart';
 import 'turn_journal_card.dart';
 import 'video_tile.dart';
 import 'voice_tile.dart';
@@ -1481,6 +1482,22 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                 for (final handover in item.musicHandovers)
                   ChatMusicHandoverCard(
                     handover: handover,
+                    controller: widget.controller,
+                  ),
+                for (final drawerRequest in item.drawerRequests)
+                  ChatDrawerRequestCard(
+                    request: drawerRequest,
+                    controller: widget.controller,
+                  ),
+                for (var i = 0; i < item.scheduleCards.length; i++)
+                  ChatScheduleCard(
+                    card: item.scheduleCards[i],
+                    controller: widget.controller,
+                    itemIndex: i,
+                  ),
+                for (final cinemaProposal in item.cinemaProposals)
+                  ChatCinemaProposalCard(
+                    proposal: cinemaProposal,
                     controller: widget.controller,
                   ),
                 if (item.aborted)

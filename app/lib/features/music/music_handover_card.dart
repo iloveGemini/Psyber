@@ -424,7 +424,11 @@ class MusicHandoverToastBanner extends StatelessWidget {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                '$residentName 递来《${handover.title}》',
+                                handover.isQueueNext
+                                    ? (handover.startedNow
+                                        ? '$residentName 放上了《${handover.title}》'
+                                        : '$residentName 插播了《${handover.title}》到下一首')
+                                    : '$residentName 递来《${handover.title}》',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -451,8 +455,26 @@ class MusicHandoverToastBanner extends StatelessWidget {
                           visualDensity: VisualDensity.compact,
                           constraints: const BoxConstraints.tightFor(width: 32, height: 32),
                           padding: EdgeInsets.zero,
-                          onPressed: () =>
-                              unawaited(music.acceptHandoverAndPlay(handover)),
+                          onPressed: () {
+                            if (handover.isQueueNext) {
+                              music.dismissBannerOnly();
+                              final isCurrent =
+                                  music.state.soundTrackMode == 'music' &&
+                                      music.state.currentTrack?.id ==
+                                          handover.trackId;
+                              if (isCurrent) {
+                                if (!music.isPlaying) {
+                                  unawaited(music.togglePlay());
+                                } else {
+                                  onOpenTurntable();
+                                }
+                              } else {
+                                unawaited(music.playTrack(handover.toTrackView()));
+                              }
+                              return;
+                            }
+                            unawaited(music.acceptHandoverAndPlay(handover));
+                          },
                           icon: Icon(
                             PhosphorIconsFill.playCircle,
                             size: 24,
@@ -514,7 +536,21 @@ class ChatMusicHandoverCard extends StatelessWidget {
             music.state.currentTrack?.id == handover.trackId;
         final isCurrentPlaying = isCurrent && music.isPlaying;
         final isPending = music.pendingHandovers.any((h) => h.id == handover.id);
+        final queue = music.state.queue;
+        final curId = music.state.currentTrack?.id;
+        final curIdx =
+            curId == null ? -1 : queue.indexWhere((t) => t.id == curId);
+        final isQueuedNext = !isCurrent &&
+            !isPending &&
+            curIdx >= 0 &&
+            curIdx + 1 < queue.length &&
+            queue[curIdx + 1].id == handover.trackId;
 
+        final headerText = handover.isQueueNext
+            ? (handover.startedNow
+                ? '$residentName 放上了${handover.isPodcast ? '这期播客' : '这首歌'}'
+                : '$residentName 插播${handover.isPodcast ? '一期播客' : '一首歌'}到下一首')
+            : '$residentName 递来${handover.isPodcast ? '一期播客' : '一首歌'}';
         final primaryLabel = isCurrentPlaying
             ? '暂停'
             : (isCurrent ? '继续播放' : '立即播放');
@@ -544,7 +580,7 @@ class ChatMusicHandoverCard extends StatelessWidget {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '$residentName 递来${handover.isPodcast ? '一期播客' : '一首歌'}',
+                      headerText,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -654,29 +690,35 @@ class ChatMusicHandoverCard extends StatelessWidget {
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
                     ),
-                    onPressed: () {
-                      unawaited(() async {
-                        final result = isPending
-                            ? await music.acceptHandoverEnqueueNext(handover)
-                            : await music.enqueueNext(handover.toTrackView());
-                        if (!context.mounted) return;
-                        final text = switch (result) {
-                          MusicEnqueueNextResult.added => '已将《${handover.title}》加入下一首',
-                          MusicEnqueueNextResult.playedNow => '已开始播放《${handover.title}》',
-                          MusicEnqueueNextResult.alreadyCurrent => '正在播放《${handover.title}》',
-                          MusicEnqueueNextResult.failed => '暂时无法加入《${handover.title}》，请稍后重试',
-                        };
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(text),
-                            duration: const Duration(seconds: 2),
-                            behavior: SnackBarBehavior.floating,
-                          ),
-                        );
-                      }());
-                    },
+                    onPressed: isQueuedNext
+                        ? null
+                        : () {
+                            unawaited(() async {
+                              final result = isPending
+                                  ? await music.acceptHandoverEnqueueNext(handover)
+                                  : await music.enqueueNext(handover.toTrackView());
+                              if (!context.mounted) return;
+                              final text = switch (result) {
+                                MusicEnqueueNextResult.added =>
+                                  '已将《${handover.title}》加入下一首',
+                                MusicEnqueueNextResult.playedNow =>
+                                  '已开始播放《${handover.title}》',
+                                MusicEnqueueNextResult.alreadyCurrent =>
+                                  '正在播放《${handover.title}》',
+                                MusicEnqueueNextResult.failed =>
+                                  '暂时无法加入《${handover.title}》，请稍后重试',
+                              };
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(text),
+                                  duration: const Duration(seconds: 2),
+                                  behavior: SnackBarBehavior.floating,
+                                ),
+                              );
+                            }());
+                          },
                     icon: const Icon(PhosphorIconsLight.queue, size: 13),
-                    label: const Text('下一首'),
+                    label: Text(isQueuedNext ? '已在下一首' : '下一首'),
                   ),
                   if (isPending)
                     TextButton(

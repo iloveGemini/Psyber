@@ -79,9 +79,12 @@ import type {
   StoredEvent,
 } from "../store/events.ts";
 import type {
+  CinemaProposalCardRecord,
   DeskCardRecord,
+  DrawerRequestCardRecord,
   ExpressionPayload,
   MusicHandoverCardRecord,
+  ScheduleCardRecord,
   PendingDoorNote,
   PendingDoorUpdate,
   PendingSystemNotice,
@@ -277,6 +280,9 @@ export interface TurnStreamCallbacks {
   onExpression?: (payload: ExpressionPayload) => void;
   onDeskCard?: (card: DeskCardRecord) => void;
   onMusicHandoverCard?: (card: MusicHandoverCardRecord) => void;
+  onDrawerRequestCard?: (card: DrawerRequestCardRecord) => void;
+  onScheduleCard?: (card: ScheduleCardRecord) => void;
+  onCinemaProposalCard?: (card: CinemaProposalCardRecord) => void;
   onDeskUpdated?: (info: { action: string; path?: string }) => void;
   onDrawerUpdated?: (info: { scope: "mine" | "resident" | "collections"; id?: string }) => void;
   onDrawerRequestUpdated?: (request: Record<string, unknown>) => void;
@@ -859,6 +865,9 @@ export interface TurnCheckpoint {
   shares: ShareCardRecord[];
   deskCards?: DeskCardRecord[];
   musicHandovers?: MusicHandoverCardRecord[];
+  drawerRequests?: DrawerRequestCardRecord[];
+  scheduleCards?: ScheduleCardRecord[];
+  cinemaProposals?: CinemaProposalCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
   pendingDoorNotes?: PendingDoorNote[];
@@ -4310,6 +4319,14 @@ export class DirectEngine {
       shares: cp ? [...cp.shares] : [],
       deskCards: cp?.deskCards ? cp.deskCards.map((c) => ({ ...c })) : [],
       musicHandovers: cp?.musicHandovers ? cp.musicHandovers.map((c) => ({ ...c })) : [],
+      drawerRequests: cp?.drawerRequests ? cp.drawerRequests.map((c) => ({ ...c })) : [],
+      scheduleCards: cp?.scheduleCards
+        ? cp.scheduleCards.map((c) => ({
+            ...c,
+            ...(c.summaryLines ? { summaryLines: [...c.summaryLines] } : {}),
+          }))
+        : [],
+      cinemaProposals: cp?.cinemaProposals ? cp.cinemaProposals.map((c) => ({ ...c })) : [],
       pendingDoorUpdates: cp?.pendingDoorUpdates ? cp.pendingDoorUpdates.map((u) => ({ ...u })) : [],
       pendingSystemNotices: cp?.pendingSystemNotices
         ? cp.pendingSystemNotices.map((n) => ({
@@ -4322,6 +4339,9 @@ export class DirectEngine {
       onExpression: (p) => opts.callbacks?.onExpression?.(p),
       onDeskCard: (card) => opts.callbacks?.onDeskCard?.(card),
       onMusicHandoverCard: (card) => opts.callbacks?.onMusicHandoverCard?.(card),
+      onDrawerRequestCard: (card) => opts.callbacks?.onDrawerRequestCard?.(card),
+      onScheduleCard: (card) => opts.callbacks?.onScheduleCard?.(card),
+      onCinemaProposalCard: (card) => opts.callbacks?.onCinemaProposalCard?.(card),
       onDeskUpdated: (info) => opts.callbacks?.onDeskUpdated?.(info),
       onDrawerUpdated: (info) => opts.callbacks?.onDrawerUpdated?.(info),
       onDrawerRequestUpdated: (req) => opts.callbacks?.onDrawerRequestUpdated?.(req),
@@ -4711,6 +4731,20 @@ export class DirectEngine {
           : {}),
         ...(toolCtx.musicHandovers && toolCtx.musicHandovers.length > 0
           ? { musicHandovers: toolCtx.musicHandovers.map((c) => ({ ...c })) }
+          : {}),
+        ...(toolCtx.drawerRequests && toolCtx.drawerRequests.length > 0
+          ? { drawerRequests: toolCtx.drawerRequests.map((c) => ({ ...c })) }
+          : {}),
+        ...(toolCtx.scheduleCards && toolCtx.scheduleCards.length > 0
+          ? {
+              scheduleCards: toolCtx.scheduleCards.map((c) => ({
+                ...c,
+                ...(c.summaryLines ? { summaryLines: [...c.summaryLines] } : {}),
+              })),
+            }
+          : {}),
+        ...(toolCtx.cinemaProposals && toolCtx.cinemaProposals.length > 0
+          ? { cinemaProposals: toolCtx.cinemaProposals.map((c) => ({ ...c })) }
           : {}),
         ...(toolCtx.pendingDoorUpdates && toolCtx.pendingDoorUpdates.length > 0
           ? { pendingDoorUpdates: toolCtx.pendingDoorUpdates.map((u) => ({ ...u })) }
@@ -5501,6 +5535,9 @@ export class DirectEngine {
       const shareCount = toolCtx.shares?.length ?? 0;
       const deskCardCount = toolCtx.deskCards?.length ?? 0;
       const musicHandoverCount = toolCtx.musicHandovers?.length ?? 0;
+      const drawerRequestCount = toolCtx.drawerRequests?.length ?? 0;
+      const scheduleCardCount = toolCtx.scheduleCards?.length ?? 0;
+      const cinemaProposalCount = toolCtx.cinemaProposals?.length ?? 0;
 
       // wake [SILENT] 判定
       const isSilent =
@@ -5512,7 +5549,10 @@ export class DirectEngine {
             toolCtx.expressions.length === 0 &&
             shareCount === 0 &&
             deskCardCount === 0 &&
-            musicHandoverCount === 0));
+            musicHandoverCount === 0 &&
+            drawerRequestCount === 0 &&
+            scheduleCardCount === 0 &&
+            cinemaProposalCount === 0));
 
       // Spec 01 §2.2：只要交互/唤醒轮正常完成（含 wake [SILENT]），推进 door_notes_read 游标
       if (!lastError && !aborted && injectedDoorNoteMaxId) {
@@ -5627,6 +5667,16 @@ export class DirectEngine {
         if (activeModelId) silentMeta.model = activeModelId;
         if (lastUsage) silentMeta.usage = lastUsage;
         if (recallCount > 0) silentMeta.recallCount = recallCount;
+        // 静默唤醒轮仍可能触发过通知类工具并已发出实时 SSE，账本元数据需同步留痕以免前后端状态脱节
+        if (drawerRequestCount > 0 && toolCtx.drawerRequests) {
+          silentMeta.drawerRequests = toolCtx.drawerRequests.slice(0, 10);
+        }
+        if (scheduleCardCount > 0 && toolCtx.scheduleCards) {
+          silentMeta.scheduleCards = toolCtx.scheduleCards.slice(0, 10);
+        }
+        if (cinemaProposalCount > 0 && toolCtx.cinemaProposals) {
+          silentMeta.cinemaProposals = toolCtx.cinemaProposals.slice(0, 10);
+        }
         const { event: silentEvent } = this.deps.events.append({
           sessionId: turnSessionId,
           turnId,
@@ -5668,7 +5718,10 @@ export class DirectEngine {
         (rawFullText.trim().length > 0 ||
           toolCtx.expressions.length > 0 ||
           shareCount > 0 ||
-          musicHandoverCount > 0)
+          musicHandoverCount > 0 ||
+          drawerRequestCount > 0 ||
+          scheduleCardCount > 0 ||
+          cinemaProposalCount > 0)
       ) {
         flushWakeStart();
         emitParsedPieces(stickerParser.flush(), true);
@@ -5691,6 +5744,9 @@ export class DirectEngine {
           shareCount > 0 ||
           deskCardCount > 0 ||
           musicHandoverCount > 0 ||
+          drawerRequestCount > 0 ||
+          scheduleCardCount > 0 ||
+          cinemaProposalCount > 0 ||
           recordedToolCalls.length > 0);
       if (producedNonSilentTurn && injectedNoticeMaxId) {
         this.deps.events.setCursor("events_notice", injectedNoticeMaxId);
@@ -5757,6 +5813,9 @@ export class DirectEngine {
           shareCount > 0 ||
           deskCardCount > 0 ||
           musicHandoverCount > 0 ||
+          drawerRequestCount > 0 ||
+          scheduleCardCount > 0 ||
+          cinemaProposalCount > 0 ||
           recordedToolCalls.length > 0 ||
           fullThinking.length > 0 ||
           aborted)
@@ -5784,6 +5843,15 @@ export class DirectEngine {
         if (deskCardCount > 0 && toolCtx.deskCards) metadata.deskCards = toolCtx.deskCards.slice(0, 20);
         if (musicHandoverCount > 0 && toolCtx.musicHandovers) {
           metadata.musicHandovers = toolCtx.musicHandovers.slice(0, 10);
+        }
+        if (drawerRequestCount > 0 && toolCtx.drawerRequests) {
+          metadata.drawerRequests = toolCtx.drawerRequests.slice(0, 10);
+        }
+        if (scheduleCardCount > 0 && toolCtx.scheduleCards) {
+          metadata.scheduleCards = toolCtx.scheduleCards.slice(0, 10);
+        }
+        if (cinemaProposalCount > 0 && toolCtx.cinemaProposals) {
+          metadata.cinemaProposals = toolCtx.cinemaProposals.slice(0, 10);
         }
         if (recordedToolCalls.length > 0) metadata.toolCalls = recordedToolCalls;
         if (toolSummary.length > 0) metadata.toolSummary = toolSummary;

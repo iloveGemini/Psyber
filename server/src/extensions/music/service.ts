@@ -6,7 +6,7 @@ import {
   type NeteaseAudioQuality,
   type PsyberConfig,
 } from "../../core/config.ts";
-import type { ToolRegistry } from "../../tools/registry.ts";
+import type { MusicHandoverCardRecord, ToolRegistry } from "../../tools/registry.ts";
 import { LocalMusicProvider, type LocalTrackFile } from "./local_provider.ts";
 import { getLyricWindow } from "./lyrics.ts";
 import {
@@ -143,6 +143,22 @@ function sanitizeStreamUrl(raw: unknown): string | undefined {
     return trimmed;
   }
   return undefined;
+}
+
+/**
+ * 网易云单曲/播客等外链签名直链有短时效（约 20–30 分钟过期），
+ * 不可在队列或 knownTracks 缓存里被跨时段复用；本地曲库 `/api/v1/music/local/` 不会过期。
+ */
+function isEphemeralStreamTrack(track: MusicTrack): boolean {
+  if (track.source === "local" || track.id.startsWith("local:")) return false;
+  if (track.streamUrl?.startsWith("/api/v1/music/local/")) return false;
+  return true;
+}
+
+function stripEphemeralStreamUrl(track: MusicTrack): MusicTrack {
+  if (!track.streamUrl || !isEphemeralStreamTrack(track)) return track;
+  const { streamUrl: _dropped, ...rest } = track;
+  return rest;
 }
 
 function escapeMusicTagText(raw: string): string {
@@ -500,7 +516,7 @@ export class MusicService {
 
   handOverTrack(track: MusicTrack, note?: string): MusicHandoverItem {
     const store = this.requireResidentStore();
-    const mergedTrack = mergeTrackMeta(this.knownTracks.get(track.id), track);
+    const mergedTrack = stripEphemeralStreamUrl(mergeTrackMeta(this.knownTracks.get(track.id), track));
     this.knownTracks.set(mergedTrack.id, mergedTrack);
     const handover = store.createHandover({
       track: mergedTrack,
@@ -787,7 +803,10 @@ export class MusicService {
     if (!baseTrack) {
       throw new MusicError("INVALID_TRACK", "曲目信息不完整或格式无效", 400);
     }
-    const mergedBase = mergeTrackMeta(this.knownTracks.get(baseTrack.id), baseTrack);
+    // 剥离过期的外链签名 streamUrl，避免把 Psyber 先前独自听歌或旧缓存里的失效直链带入接力队列/直接起播
+    const mergedBase = stripEphemeralStreamUrl(
+      mergeTrackMeta(this.knownTracks.get(baseTrack.id), baseTrack),
+    );
     const enriched: MusicTrack = {
       ...mergedBase,
       addedBy: opts.actor,
@@ -805,9 +824,11 @@ export class MusicService {
     const emitter: "client" | "agent" = opts.actor === "resident" ? "agent" : "client";
 
     if (!cur.currentTrack || cur.soundTrackMode !== "music") {
-      const resolved = enriched.streamUrl
-        ? enriched
-        : await this.resolveTrack(enriched.id, enriched);
+      const resolved = isEphemeralStreamTrack(enriched)
+        ? await this.resolveTrack(enriched.id, enriched)
+        : enriched.streamUrl
+          ? enriched
+          : await this.resolveTrack(enriched.id, enriched);
       const finalTrack: MusicTrack = {
         ...resolved,
         addedBy: opts.actor,
@@ -1763,11 +1784,49 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         }
 
         if (delivery === "queue_next") {
+          const curBefore = service.getState();
+          const wasIdle = !curBefore.currentTrack || curBefore.soundTrackMode !== "music";
           const nextState = await service.enqueueNextTrack(targetTrack, {
             actor: "resident",
             note,
           });
-          const startedNow = nextState.currentTrack?.id === targetTrack.id;
+          // 必须基于入队前是否空闲判断：若当前本就在播同一首歌，enqueueNextTrack 只会插到下一首而非"直接放上"
+          const startedNow = wasIdle && nextState.currentTrack?.id === targetTrack.id;
+          const queuedTrack =
+            (startedNow
+              ? nextState.currentTrack
+              : nextState.queue.find((t) => t.id === targetTrack.id)) ?? targetTrack;
+          if (ctx) {
+            const card: MusicHandoverCardRecord = {
+              id: `qn_${nextState.updatedAt}_${Math.random().toString(36).slice(2, 8)}`,
+              trackId: queuedTrack.id,
+              resourceType:
+                queuedTrack.resourceType ??
+                (queuedTrack.id.startsWith("netease_dj:") || queuedTrack.id.startsWith("rss_ep:")
+                  ? "program"
+                  : "song"),
+              title: queuedTrack.title,
+              artist: queuedTrack.artist,
+              ...(queuedTrack.album ? { album: queuedTrack.album } : {}),
+              ...(queuedTrack.coverUrl ? { coverUrl: queuedTrack.coverUrl } : {}),
+              ...(queuedTrack.durationSec !== undefined
+                ? { durationSec: queuedTrack.durationSec }
+                : {}),
+              ...(queuedTrack.mainTrackId ? { mainTrackId: queuedTrack.mainTrackId } : {}),
+              note: note ?? "",
+              status: "accepted",
+              delivery: "queue_next",
+              startedNow,
+              createdAt: nextState.updatedAt,
+              expiresAt: nextState.updatedAt,
+              handledAt: nextState.updatedAt,
+            };
+            ctx.musicHandovers ??= [];
+            if (!ctx.musicHandovers.some((item) => item.id === card.id)) {
+              ctx.musicHandovers.push({ ...card });
+            }
+            ctx.onMusicHandoverCard?.({ ...card });
+          }
           return {
             ok: true,
             output: startedNow

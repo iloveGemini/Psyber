@@ -17,6 +17,38 @@ class LrcLine {
 }
 
 final RegExp _lrcTagRegex = RegExp(r'\[(\d{1,3}):(\d{1,2})(?:\.(\d{1,3}))?\]');
+final RegExp _neteaseSignedUrlExpiryRegex = RegExp(
+  r'music\.126\.net/(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/',
+  caseSensitive: false,
+);
+
+/// 检测网易云签名直链（路径首段为东八区 `YYYYMMDDHHmmss` 到期时间戳）是否已过期或临近过期。
+bool isExpiredNeteaseStreamUrl(String? rawUrl, {DateTime? nowUtc}) {
+  if (rawUrl == null || rawUrl.isEmpty) return false;
+  final m = _neteaseSignedUrlExpiryRegex.firstMatch(rawUrl);
+  if (m == null) return false;
+  final year = int.tryParse(m.group(1) ?? '');
+  final month = int.tryParse(m.group(2) ?? '');
+  final day = int.tryParse(m.group(3) ?? '');
+  final hour = int.tryParse(m.group(4) ?? '');
+  final minute = int.tryParse(m.group(5) ?? '');
+  final second = int.tryParse(m.group(6) ?? '');
+  if (year == null ||
+      month == null ||
+      day == null ||
+      hour == null ||
+      minute == null ||
+      second == null) {
+    return false;
+  }
+  // 网易云签名时间戳以北京时间（UTC+8）编码，转为 UTC 后预留 60 秒安全余量
+  final expiresAtUtc =
+      DateTime.utc(year, month, day, hour, minute, second).subtract(
+    const Duration(hours: 8, seconds: 60),
+  );
+  final currentUtc = (nowUtc ?? DateTime.now().toUtc()).toUtc();
+  return !currentUtc.isBefore(expiresAtUtc);
+}
 
 /// 解析标准 `[mm:ss.xx]` / `[mm:ss.xxx]` LRC 歌词文本。
 List<LrcLine> parseLrc(String? raw) {
@@ -272,6 +304,7 @@ class MusicController extends ChangeNotifier {
   double _volume = 1.0;
   double _lastNonZeroVolume = 0.8;
   int _playGen = 0;
+  bool _streamErrorRetryAttempted = false;
   String? _loadedTrackAudioId;
   String? _errorMessage;
   bool _busy = false;
@@ -458,6 +491,7 @@ class MusicController extends ChangeNotifier {
       if (_disposed) return;
       _pendingHandovers = page.handovers;
       if (_bannerHandover != null &&
+          !_bannerHandover!.isQueueNext &&
           !_pendingHandovers.any((h) => h.id == _bannerHandover!.id)) {
         _bannerHandover = null;
         _bannerAutoHideTimer?.cancel();
@@ -492,7 +526,8 @@ class MusicController extends ChangeNotifier {
     unawaited(refreshResidentState());
   }
 
-  /// 处理 SSE `music.handover`：同步待收递歌队列，并按需在非唱片机页短暂弹出暖纸轻提示条。
+  /// 处理 SSE `music.handover` / `turn.music_handover`：
+  /// 同步待收递歌队列，并按需在非唱片机页短暂弹出暖纸轻提示条（含「一起听」插播通知）。
   void handleSseHandover({
     required MusicHandoverView handover,
     bool showBanner = false,
@@ -514,6 +549,16 @@ class MusicController extends ChangeNotifier {
           }
         });
       }
+    } else if (handover.isQueueNext && showBanner) {
+      _bannerHandover = handover;
+      _bannerAutoHideTimer?.cancel();
+      _bannerAutoHideTimer = Timer(const Duration(seconds: 8), () {
+        if (_disposed) return;
+        if (_bannerHandover?.id == handover.id) {
+          _bannerHandover = null;
+          notifyListeners();
+        }
+      });
     } else if (_bannerHandover?.id == handover.id) {
       _bannerHandover = null;
       _bannerAutoHideTimer?.cancel();
@@ -1688,12 +1733,18 @@ class MusicController extends ChangeNotifier {
     ConnectionProfile profile,
     MusicTrackView track, {
     double positionSec = 0,
+    bool forceRefresh = false,
+    bool isRetry = false,
   }) async {
     final myGen = ++_playGen;
+    _streamErrorRetryAttempted = isRetry;
     MusicTrackView resolved = track;
-    if (resolved.streamUrl == null ||
+    final needsParse = forceRefresh ||
+        resolved.streamUrl == null ||
         resolved.streamUrl!.isEmpty ||
-        resolved.lrcText == null) {
+        resolved.lrcText == null ||
+        isExpiredNeteaseStreamUrl(resolved.streamUrl);
+    if (needsParse) {
       try {
         final parsed = await _api.parseMusicTrack(profile, track.id);
         if (_disposed || _playGen != myGen) return null;
@@ -1702,7 +1753,9 @@ class MusicController extends ChangeNotifier {
           coverUrl: (parsedCover != null && parsedCover.isNotEmpty)
               ? parsedCover
               : track.coverUrl,
-          streamUrl: parsed.streamUrl ?? track.streamUrl,
+          streamUrl: forceRefresh
+              ? parsed.streamUrl
+              : (parsed.streamUrl ?? track.streamUrl),
           lrcText: parsed.lrcText ?? track.lrcText,
           tlyricText: parsed.tlyricText ?? track.tlyricText,
           durationSec: parsed.durationSec > 0 ? parsed.durationSec : track.durationSec,
@@ -1955,11 +2008,21 @@ class MusicController extends ChangeNotifier {
         break;
       case 'error':
         final msg = (event['message'] as String?) ?? '音频播放出错';
+        final profile = _getProfile();
+        final curTrack = state.currentTrack;
+        final canRetryRefresh = !_streamErrorRetryAttempted &&
+            profile != null &&
+            state.soundTrackMode == 'music' &&
+            curTrack != null &&
+            (curTrack.source == 'netease' || curTrack.source == 'netease_dj');
+        if (canRetryRefresh) {
+          unawaited(_retryTrackAfterPlaybackError(profile, curTrack, msg));
+          break;
+        }
         _errorMessage = msg;
         _localPlaying = false;
         _patchLocalState(isPlaying: false);
         notifyListeners();
-        final profile = _getProfile();
         if (profile != null) {
           unawaited(_pushStatePatch(profile, {'isPlaying': false}));
         }
@@ -1967,9 +2030,39 @@ class MusicController extends ChangeNotifier {
     }
   }
 
+  /// 原生播放器报流错误（如网易云签名直链过期触发 AVPlayer Operation Stopped）时，自动强制刷新直链重播一次。
+  Future<void> _retryTrackAfterPlaybackError(
+    ConnectionProfile profile,
+    MusicTrackView track,
+    String originalError,
+  ) async {
+    final started = await _startTrackPlayback(
+      profile,
+      track.copyWith(clearStreamUrl: true),
+      positionSec: _localPositionSec,
+      forceRefresh: true,
+      isRetry: true,
+    );
+    if (started == null || _disposed) return;
+    if (started) {
+      await _pushStatePatch(profile, {
+        'soundTrackMode': 'music',
+        'isPlaying': true,
+        'currentTrack': (_overview.state.currentTrack ?? track).toJson(),
+      });
+    } else {
+      if (_errorMessage == null || _errorMessage!.isEmpty) {
+        _errorMessage = originalError;
+        notifyListeners();
+      }
+      await _pushStatePatch(profile, {'isPlaying': false});
+    }
+  }
+
   /// 断开账号/切实例时停止音频并重置状态，避免后台漏音。
   void reset() {
     _playGen += 1;
+    _streamErrorRetryAttempted = false;
     _busy = false;
     _streamMode = 'normal';
     _intelligencePlaylistId = null;

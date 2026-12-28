@@ -17,7 +17,13 @@ import {
   synthesizeLegacyCapabilities,
 } from "../llm/modality_router.ts";
 import type { EventStore } from "../store/events.ts";
-import type { ToolRegistry, ToolResult, ToolResultAudio, ToolResultImage } from "../tools/registry.ts";
+import type {
+  CinemaProposalCardRecord,
+  ToolRegistry,
+  ToolResult,
+  ToolResultAudio,
+  ToolResultImage,
+} from "../tools/registry.ts";
 import { InProcessCoWatchBridge } from "./cinema/cowatch/in_process_bridge.ts";
 import { isPlaceholderCinemaTitle, normalizeMatchKey, parseScreenProgress } from "./hub/types.ts";
 
@@ -1306,6 +1312,26 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
   listProposals(): CinemaCharacterProposal[] {
     return this.characterProposals.map((p) => ({ ...p }));
+  }
+
+  private toProposalCard(proposal: CinemaCharacterProposal): CinemaProposalCardRecord {
+    return {
+      id: proposal.id,
+      kind: proposal.kind,
+      drama: proposal.drama,
+      name: proposal.name,
+      ...(proposal.oldName ? { oldName: proposal.oldName } : {}),
+      aliases: proposal.aliases,
+      visualTraits: proposal.visualTraits,
+      currentOutfit: proposal.currentOutfit,
+      speechRelations: proposal.speechRelations,
+      previewUrl: proposal.previewUrl ?? null,
+      hasExistingAvatar: proposal.hasExistingAvatar,
+      existingAvatarUrl: proposal.existingAvatarUrl ?? null,
+      sourceProgress: proposal.sourceProgress ?? null,
+      ...(proposal.fromPanel !== undefined ? { fromPanel: proposal.fromPanel } : {}),
+      createdAt: proposal.createdAt,
+    };
   }
 
   private emitProposalsUpdated(): void {
@@ -4857,6 +4883,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           this.characterProposals.push(proposal);
           this.emitProposalsUpdated();
         });
+        const proposalCard = this.toProposalCard(proposal);
+        if (!ctx.cinemaProposals) ctx.cinemaProposals = [];
+        const existingCardIdx = ctx.cinemaProposals.findIndex((c) => c.id === proposalCard.id);
+        if (existingCardIdx >= 0) ctx.cinemaProposals[existingCardIdx] = proposalCard;
+        else ctx.cinemaProposals.push(proposalCard);
+        ctx.onCinemaProposalCard?.({ ...proposalCard });
 
         const hasPreviewAvatar = Boolean(previewId || previewMediaHash);
         const msg =
@@ -4969,6 +5001,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           this.characterProposals.push(proposal);
           this.emitProposalsUpdated();
         });
+        const proposalCard = this.toProposalCard(proposal);
+        if (!ctx.cinemaProposals) ctx.cinemaProposals = [];
+        const existingCardIdx = ctx.cinemaProposals.findIndex((c) => c.id === proposalCard.id);
+        if (existingCardIdx >= 0) ctx.cinemaProposals[existingCardIdx] = proposalCard;
+        else ctx.cinemaProposals.push(proposalCard);
+        ctx.onCinemaProposalCard?.({ ...proposalCard });
 
         return {
           ok: true,

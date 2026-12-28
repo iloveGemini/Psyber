@@ -2884,17 +2884,23 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       await runtime.music.updateState({ queue: [trackA, trackB] }, { emitter: "client" });
       await runtime.music.updateState({ queue: [trackA] }, { emitter: "client" });
       const noticesBeforeAgentQueue = runtime.events.listUnnoticedEvents(20).length;
+      const streamedQueueCards: import("../src/tools/registry.ts").MusicHandoverCardRecord[] = [];
+      const queueCtx = {
+        mode: "chat" as const,
+        sessionId: "main",
+        turnId: "t-p4",
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+        musicHandovers: [] as NonNullable<import("../src/tools/registry.ts").ToolExecutionContext["musicHandovers"]>,
+        onMusicHandoverCard: (card: import("../src/tools/registry.ts").MusicHandoverCardRecord) => {
+          streamedQueueCards.push(card);
+        },
+      };
       const playRes = await runtime.registry.invoke(
         "music_play",
         { id: "netease:1002", note: "下一首听这个" },
-        {
-          mode: "chat",
-          sessionId: "main",
-          turnId: "t-p4",
-          touchedMemoryPaths: new Set(),
-          expressionCount: 0,
-          expressions: [],
-        },
+        queueCtx,
       );
       expect(playRes.ok).toBe(true);
       expect(playRes.output).toContain("悄悄插到接力队列下一首");
@@ -2902,8 +2908,33 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       expect(runtime.music.getState().queue[1]?.id).toBe("netease:1002");
       expect(runtime.music.getState().queue[1]?.addedBy).toBe("resident");
       expect(runtime.music.getState().queue[1]?.addedNote).toBe("下一首听这个");
+      // 插播音乐同样推送前端点歌通知卡片（delivery=queue_next，不写入持久化待收递歌表）
+      expect(queueCtx.musicHandovers.length).toBe(1);
+      expect(queueCtx.musicHandovers[0]?.trackId).toBe("netease:1002");
+      expect(queueCtx.musicHandovers[0]?.delivery).toBe("queue_next");
+      expect(queueCtx.musicHandovers[0]?.status).toBe("accepted");
+      expect(queueCtx.musicHandovers[0]?.startedNow).toBe(false);
+      expect(queueCtx.musicHandovers[0]?.note).toBe("下一首听这个");
+      expect(streamedQueueCards.length).toBe(1);
+      expect(runtime.music.countPendingHandovers()).toBe(0);
       // Psyber 插播不增加任何 unnoticed 锚点
       expect(runtime.events.listUnnoticedEvents(20).length).toBe(noticesBeforeAgentQueue);
+
+      // 3b) 对“当前正在播放”的同一首歌再调 queue_next：startedNow 必须为 false，不能误报“当前没有在播歌曲”
+      const savedQueueBeforeSameSong = runtime.music.getState().queue.map((t) => ({ ...t }));
+      const sameSongRes = await runtime.registry.invoke(
+        "music_play",
+        { id: "netease:1001", delivery: "queue_next", note: "再来一遍" },
+        queueCtx,
+      );
+      expect(sameSongRes.ok).toBe(true);
+      expect(sameSongRes.output).toContain("悄悄插到接力队列下一首");
+      expect(sameSongRes.output).not.toContain("当前没有在播歌曲");
+      expect(queueCtx.musicHandovers.length).toBe(2);
+      expect(queueCtx.musicHandovers[1]?.trackId).toBe("netease:1001");
+      expect(queueCtx.musicHandovers[1]?.startedNow).toBe(false);
+      // 原样还原队列（保留 trackB 的 addedBy/addedNote 元数据）供后续步骤断言
+      await runtime.music.updateState({ queue: savedQueueBeforeSameSong }, { emitter: "client" });
 
       // 4) 用户通过 POST /api/v1/music/relay/next 悄悄插播 trackC，写入一条 music.relay_queued 锚点
       const relayRes = await runtime.app.request("/api/v1/music/relay/next", {
@@ -3128,6 +3159,67 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
         excludeKinds: ["music.listen_together", "music.relay_queued"],
       });
       expect(pulseEvents.some((e) => e.kind === "door_note.opened")).toBe(true);
+
+      // 8) 过期签名直链防护：knownTracks / resident_state 曾缓存旧的网易云签名直链时，
+      //    enqueueNextTrack 队列插播必须剥离 streamUrl，空播直接起播必须重新解析拿新直链
+      let urlCallSeq = 0;
+      const origSongUrlV1 = mockNcm.song_url_v1;
+      mockNcm.song_url_v1 = async ({ id }: { id: string | number }) => {
+        urlCallSeq += 1;
+        return {
+          body: {
+            data: [{ url: `http://localhost/audio/fresh_${urlCallSeq}/${id}.mp3` }],
+          },
+        };
+      };
+      try {
+        runtime.music.setResidentPlaybackState({
+          id: "netease:16139392",
+          source: "netease",
+          title: "Near Light",
+          artist: "Ólafur Arnalds",
+          durationSec: 209,
+          streamUrl: "http://localhost/audio/stale_token/16139392.mp3",
+          lrcText: "[00:00.00]纯音乐，请欣赏",
+        });
+
+        // 正在播歌时插播：队列中绝不带入过期 streamUrl
+        const afterRelay = await runtime.music.enqueueNextTrack(
+          {
+            id: "netease:16139392",
+            source: "netease",
+            title: "Near Light",
+            artist: "Ólafur Arnalds",
+          },
+          { actor: "resident", note: "接力插播" },
+        );
+        const queuedNearLight = afterRelay.queue.find((t) => t.id === "netease:16139392");
+        expect(queuedNearLight).toBeDefined();
+        expect(queuedNearLight?.streamUrl).toBeUndefined();
+        expect(queuedNearLight?.addedBy).toBe("resident");
+        expect(queuedNearLight?.addedNote).toBe("接力插播");
+
+        // 空播放器直接起播：必须调用 resolveTrack 拿到新直链，绝不复用旧直链
+        await runtime.music.updateState(
+          { soundTrackMode: "silent", isPlaying: false, currentTrack: null, queue: [] },
+          { emitter: "client" },
+        );
+        const afterDirectStart = await runtime.music.enqueueNextTrack(
+          {
+            id: "netease:16139392",
+            source: "netease",
+            title: "Near Light",
+            artist: "Ólafur Arnalds",
+            streamUrl: "http://localhost/audio/stale_token/16139392.mp3",
+          },
+          { actor: "resident" },
+        );
+        expect(afterDirectStart.currentTrack?.id).toBe("netease:16139392");
+        expect(afterDirectStart.currentTrack?.streamUrl).toContain("fresh_1");
+        expect(afterDirectStart.currentTrack?.streamUrl).not.toContain("stale_token");
+      } finally {
+        mockNcm.song_url_v1 = origSongUrlV1;
+      }
     } finally {
       unsub();
       await runtime.stop();

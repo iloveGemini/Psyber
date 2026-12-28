@@ -10,7 +10,7 @@ import {
   type ResidentScheduleStore,
   type ResidentTriggerRule,
 } from "../mood/schedule.ts";
-import type { ToolRegistry } from "../tools/registry.ts";
+import type { ScheduleCardRecord, ToolRegistry } from "../tools/registry.ts";
 
 export interface RegisterScheduleToolDeps {
   clock: Clock;
@@ -395,7 +395,7 @@ export function registerScheduleTool(
         },
       },
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       const hasAddAlarm = args.addAlarm !== undefined && args.addAlarm !== null;
       const hasSchedule = args.schedule !== undefined && args.schedule !== null;
 
@@ -423,10 +423,23 @@ export function registerScheduleTool(
             timeZone: cfg.timezone,
           });
           deps.onScheduleUpdated();
+          const atText = localDateTime(created.at, cfg.timezone);
+          const card: ScheduleCardRecord = {
+            kind: "add_alarm",
+            alarmId: created.id,
+            at: created.at,
+            atText,
+            mode: created.mode ?? "chat",
+            note: created.note,
+            updatedAt: nowMs,
+          };
+          if (!ctx.scheduleCards) ctx.scheduleCards = [];
+          ctx.scheduleCards.push(card);
+          ctx.onScheduleCard?.({ ...card });
           const modeTag = created.mode === "solitude" ? "（独处自约）" : "";
           return {
             ok: true,
-            output: `已新增临时闹钟 [${created.id}]${modeTag}：${localDateTime(created.at, cfg.timezone)}｜${created.note}\n\n${formatScheduleView(deps)}`,
+            output: `已新增临时闹钟 [${created.id}]${modeTag}：${atText}｜${created.note}\n\n${formatScheduleView(deps)}`,
           };
         } catch (err) {
           if (err instanceof ScheduleError) {
@@ -449,12 +462,55 @@ export function registerScheduleTool(
       const nowMs = deps.clock.now();
       try {
         const parsed = parseResidentSchedule(args.schedule, nowMs, cfg.timezone);
+        const trimmedWhy = why.slice(0, 240);
         deps.scheduleStore.saveRecord({
           schedule: parsed,
-          why: why.slice(0, 240),
+          why: trimmedWhy,
           updatedAt: nowMs,
         });
         deps.onScheduleUpdated();
+        const dailyList = parsed.daily ?? [];
+        const alarmsList = parsed.alarms ?? [];
+        const dndList = parsed.dnd ?? [];
+        const triggersList = parsed.triggers ?? [];
+        const summaryLines: string[] = [];
+        if (dailyList.length > 0) {
+          summaryLines.push(
+            `每天定点：${dailyList.map((d) => `${d.at}${d.note ? ` ${d.note}` : ""}`).join("；")}`,
+          );
+        }
+        if (alarmsList.length > 0) {
+          summaryLines.push(
+            `一次性闹钟：${alarmsList
+              .map((a) => `${localDateTime(a.at, cfg.timezone)}${a.mode === "solitude" ? " [独处]" : ""} ${a.note}`)
+              .join("；")}`,
+          );
+        }
+        if (dndList.length > 0) {
+          summaryLines.push(
+            `勿扰时段：${dndList
+              .map((r) => `${r.when.time.from}–${r.when.time.to}${r.note ? ` ${r.note}` : ""}`)
+              .join("；")}`,
+          );
+        }
+        if (triggersList.length > 0) {
+          summaryLines.push(
+            `感知触发：${triggersList.map((t) => `${t.on}${t.note ? ` ${t.note}` : ""}`).join("；")}`,
+          );
+        }
+        const card: ScheduleCardRecord = {
+          kind: "update_schedule",
+          why: trimmedWhy,
+          summaryLines: summaryLines.slice(0, 4),
+          dailyCount: dailyList.length,
+          alarmsCount: alarmsList.length,
+          dndCount: dndList.length,
+          triggersCount: triggersList.length,
+          updatedAt: nowMs,
+        };
+        if (!ctx.scheduleCards) ctx.scheduleCards = [];
+        ctx.scheduleCards.push(card);
+        ctx.onScheduleCard?.({ ...card, summaryLines: card.summaryLines ? [...card.summaryLines] : undefined });
         return {
           ok: true,
           output: `作息已更新。\n\n${formatScheduleView(deps)}`,

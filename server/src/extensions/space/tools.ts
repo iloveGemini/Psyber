@@ -1,8 +1,33 @@
 import type { Clock } from "../../core/clock.ts";
 import { ulid } from "../../core/ulid.ts";
-import type { ToolRegistry } from "../../tools/registry.ts";
+import type {
+  DrawerRequestCardRecord,
+  ToolExecutionContext,
+  ToolRegistry,
+} from "../../tools/registry.ts";
 import type { SpaceService } from "./service.ts";
-import type { DrawerAccessDecision } from "./types.ts";
+import type { DrawerAccessDecision, DrawerAccessRequestRecord } from "./types.ts";
+
+function emitDrawerRequestCard(ctx: ToolExecutionContext, req: DrawerAccessRequestRecord): void {
+  const card: DrawerRequestCardRecord = {
+    id: req.id,
+    requester: req.requester,
+    targetOwner: req.targetOwner,
+    targetId: req.targetId,
+    targetTitle: req.targetTitle,
+    reason: req.reason,
+    status: req.status,
+    replyNote: req.replyNote,
+    createdAt: req.createdAt,
+    decidedAt: req.decidedAt ?? null,
+    deskPath: req.deskPath ?? null,
+  };
+  if (!ctx.drawerRequests) ctx.drawerRequests = [];
+  const idx = ctx.drawerRequests.findIndex((item) => item.id === card.id);
+  if (idx >= 0) ctx.drawerRequests[idx] = card;
+  else ctx.drawerRequests.push(card);
+  ctx.onDrawerRequestCard?.({ ...card });
+}
 
 export interface RegisterSpaceToolsDeps {
   space: SpaceService;
@@ -75,6 +100,7 @@ export function registerSpaceTools(
       try {
         const req = await space.createRequestByResident({ noteId, reason });
         ctx.onDrawerRequestUpdated?.(req as unknown as Record<string, unknown>);
+        emitDrawerRequestCard(ctx, req);
         return {
           ok: true,
           output: `已向对方发出查阅请求（request_id=${req.id}），询问是否可以看《${req.targetTitle}》。结果会等对方决定后通知你。`,
@@ -169,6 +195,7 @@ export function registerSpaceTools(
           };
         }
 
+        emitDrawerRequestCard(ctx, res.request);
         return {
           ok: true,
           output: `已婉拒对《${res.request.targetTitle}》的查阅请求（正文未泄露）。`,

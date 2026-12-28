@@ -5072,6 +5072,27 @@ void main() {
       await tester.pumpAndSettle();
       expect(api.settingsPatches.length, greaterThanOrEqualTo(2));
 
+      await tester.tap(find.byKey(const Key('chat_context_limit_120000')));
+      await tester.pumpAndSettle();
+      expect(
+        api.settingsPatches.last,
+        equals({
+          'llm': {
+            'contextLimits': {'chat': 120000},
+          },
+        }),
+      );
+      await tester.tap(find.byKey(const Key('chat_context_limit_auto')));
+      await tester.pumpAndSettle();
+      expect(
+        api.settingsPatches.last,
+        equals({
+          'llm': {
+            'contextLimits': {'chat': null},
+          },
+        }),
+      );
+
       await tester.tap(find.byKey(const Key('settings_nav_modelProviders')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('test_llm_button')));

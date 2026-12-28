@@ -1178,6 +1178,9 @@ class TimelineItem {
     this.shares = const <ShareCardItem>[],
     this.deskCards = const <DeskCardItem>[],
     this.musicHandovers = const <MusicHandoverView>[],
+    this.drawerRequests = const <DrawerAccessRequestItem>[],
+    this.scheduleCards = const <ScheduleCardItem>[],
+    this.cinemaProposals = const <CinemaCharacterProposal>[],
     this.userShare,
     this.toolSummary = const <ToolSummaryItem>[],
     this.journalSteps = const <TurnJournalStep>[],
@@ -1222,6 +1225,9 @@ class TimelineItem {
   final List<ShareCardItem> shares;
   final List<DeskCardItem> deskCards;
   final List<MusicHandoverView> musicHandovers;
+  final List<DrawerAccessRequestItem> drawerRequests;
+  final List<ScheduleCardItem> scheduleCards;
+  final List<CinemaCharacterProposal> cinemaProposals;
   final UserShareCardItem? userShare;
   final List<ToolSummaryItem> toolSummary;
   final List<TurnJournalStep> journalSteps;
@@ -1354,6 +1360,44 @@ class TimelineItem {
         }
       }
     }
+    final rawDrawerRequests =
+        json['drawerRequests'] ?? metaMap['drawerRequests'];
+    final drawerRequests = <DrawerAccessRequestItem>[];
+    if (rawDrawerRequests is List<dynamic>) {
+      for (final item in rawDrawerRequests) {
+        if (item is Map<String, dynamic>) {
+          final parsed = DrawerAccessRequestItem.fromJson(item);
+          if (parsed.id.isNotEmpty) {
+            drawerRequests.add(parsed);
+          }
+        }
+      }
+    }
+    final rawScheduleCards = json['scheduleCards'] ?? metaMap['scheduleCards'];
+    final scheduleCards = <ScheduleCardItem>[];
+    if (rawScheduleCards is List<dynamic>) {
+      for (final item in rawScheduleCards) {
+        if (item is Map<String, dynamic>) {
+          final parsed = ScheduleCardItem.fromJson(item);
+          if (parsed.kind.isNotEmpty) {
+            scheduleCards.add(parsed);
+          }
+        }
+      }
+    }
+    final rawCinemaProposals =
+        json['cinemaProposals'] ?? metaMap['cinemaProposals'];
+    final cinemaProposals = <CinemaCharacterProposal>[];
+    if (rawCinemaProposals is List<dynamic>) {
+      for (final item in rawCinemaProposals) {
+        if (item is Map<String, dynamic>) {
+          final parsed = CinemaCharacterProposal.fromJson(item);
+          if (parsed.id.isNotEmpty) {
+            cinemaProposals.add(parsed);
+          }
+        }
+      }
+    }
     final rawUserShare = json['userShare'] ?? metaMap['userShare'];
     final userShare = rawUserShare is Map<String, dynamic>
         ? UserShareCardItem.fromJson(rawUserShare)
@@ -1444,6 +1488,11 @@ class TimelineItem {
       shares: retracted ? const <ShareCardItem>[] : shares,
       deskCards: retracted ? const <DeskCardItem>[] : deskCards,
       musicHandovers: retracted ? const <MusicHandoverView>[] : musicHandovers,
+      drawerRequests:
+          retracted ? const <DrawerAccessRequestItem>[] : drawerRequests,
+      scheduleCards: retracted ? const <ScheduleCardItem>[] : scheduleCards,
+      cinemaProposals:
+          retracted ? const <CinemaCharacterProposal>[] : cinemaProposals,
       userShare: retracted ? null : userShare,
       toolSummary: retracted ? const <ToolSummaryItem>[] : toolSummary,
       journalSteps: retracted ? const <TurnJournalStep>[] : journalSteps,
@@ -1484,6 +1533,7 @@ class TimelineItem {
     bool clearOpenedAt = false,
     bool? readByResident,
     List<ShareCardItem>? shares,
+    List<DrawerAccessRequestItem>? drawerRequests,
     String? attachmentDigest,
     String? attachmentDigestStatus,
     CinemaTurnSnapshot? cinemaSnapshot,
@@ -1511,6 +1561,9 @@ class TimelineItem {
       shares: shares ?? this.shares,
       deskCards: deskCards,
       musicHandovers: musicHandovers,
+      drawerRequests: drawerRequests ?? this.drawerRequests,
+      scheduleCards: scheduleCards,
+      cinemaProposals: cinemaProposals,
       userShare: userShare,
       toolSummary: toolSummary,
       journalSteps: journalSteps,
@@ -4348,6 +4401,69 @@ class CinemaCharacterProposal {
   }
 }
 
+/// 聊天时间线内嵌的自主作息/临时闹钟通知卡。
+@immutable
+class ScheduleCardItem {
+  const ScheduleCardItem({
+    required this.kind,
+    this.alarmId,
+    this.at,
+    this.atText,
+    this.mode,
+    this.note,
+    this.why,
+    this.summaryLines = const <String>[],
+    this.dailyCount,
+    this.alarmsCount,
+    this.dndCount,
+    this.triggersCount,
+    this.updatedAt = 0,
+  });
+
+  final String kind; // add_alarm | update_schedule
+  final String? alarmId;
+  final int? at;
+  final String? atText;
+  final String? mode; // chat | solitude
+  final String? note;
+  final String? why;
+  final List<String> summaryLines;
+  final int? dailyCount;
+  final int? alarmsCount;
+  final int? dndCount;
+  final int? triggersCount;
+  final int updatedAt;
+
+  bool get isAddAlarm => kind == 'add_alarm';
+  bool get isSolitude => mode == 'solitude';
+
+  factory ScheduleCardItem.fromJson(Map<String, dynamic> json) {
+    final rawLines = json['summaryLines'];
+    final lines = rawLines is List<dynamic>
+        ? rawLines
+            .whereType<String>()
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
+    return ScheduleCardItem(
+      kind: (json['kind'] as String? ?? '').trim(),
+      alarmId: (json['alarmId'] as String?)?.trim(),
+      at: (json['at'] as num?)?.toInt(),
+      atText: (json['atText'] as String?)?.trim(),
+      mode: (json['mode'] as String?)?.trim(),
+      note: (json['note'] as String?)?.trim(),
+      why: (json['why'] as String?)?.trim(),
+      summaryLines: lines,
+      dailyCount: (json['dailyCount'] as num?)?.toInt(),
+      alarmsCount: (json['alarmsCount'] as num?)?.toInt(),
+      dndCount: (json['dndCount'] as num?)?.toInt(),
+      triggersCount: (json['triggersCount'] as num?)?.toInt(),
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 /// 观影角色表与待确认提案快照。
 @immutable
 class CinemaCharactersSnapshot {
@@ -6263,6 +6379,8 @@ class MusicHandoverView {
     this.mainTrackId,
     this.note = '',
     this.status = 'pending',
+    this.delivery = 'hand_over',
+    this.startedNow = false,
     this.createdAt = 0,
     this.expiresAt = 0,
     this.handledAt,
@@ -6279,11 +6397,14 @@ class MusicHandoverView {
   final String? mainTrackId;
   final String note;
   final String status; // 'pending' | 'accepted' | 'dismissed'
+  final String delivery; // 'hand_over' | 'queue_next' | 'direct'
+  final bool startedNow;
   final int createdAt;
   final int expiresAt;
   final int? handledAt;
 
   bool get isPending => status == 'pending';
+  bool get isQueueNext => delivery == 'queue_next';
   bool get isPodcast =>
       resourceType == 'program' || trackId.startsWith('netease_dj:');
 
@@ -6301,6 +6422,7 @@ class MusicHandoverView {
       );
 
   factory MusicHandoverView.fromJson(Map<String, dynamic> json) {
+    final rawDelivery = (json['delivery'] as String?)?.trim();
     return MusicHandoverView(
       id: json['id'] as String? ?? '',
       trackId: json['trackId'] as String? ?? '',
@@ -6313,6 +6435,10 @@ class MusicHandoverView {
       mainTrackId: (json['mainTrackId'] as String?)?.trim(),
       note: json['note'] as String? ?? '',
       status: json['status'] as String? ?? 'pending',
+      delivery: (rawDelivery != null && rawDelivery.isNotEmpty)
+          ? rawDelivery
+          : 'hand_over',
+      startedNow: json['startedNow'] == true,
       createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
       expiresAt: (json['expiresAt'] as num?)?.toInt() ?? 0,
       handledAt: (json['handledAt'] as num?)?.toInt(),

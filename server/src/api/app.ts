@@ -36,7 +36,7 @@ import type { McpManager } from "../extensions/mcp.ts";
 import type { MusicService } from "../extensions/music/service.ts";
 import type { WorldWebcamService } from "../extensions/world_webcam.ts";
 import type { SpaceService } from "../extensions/space/service.ts";
-import type { UserSharePayload } from "../extensions/space/types.ts";
+import type { DrawerAccessRequestRecord, UserSharePayload } from "../extensions/space/types.ts";
 import type { ModelProbeCacheStore } from "../llm/capabilities.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
 import type { ChatModelClient } from "../llm/client.ts";
@@ -143,7 +143,16 @@ function parseVideoClip(raw: unknown): VideoClipMeta | undefined {
 
 export { hashBearerToken };
 
-export function toTimelineItem(ev: StoredEvent, events: EventStore) {
+export interface ToTimelineItemOptions {
+  space?: SpaceService;
+  drawerRequestMap?: ReadonlyMap<string, DrawerAccessRequestRecord>;
+}
+
+export function toTimelineItem(
+  ev: StoredEvent,
+  events: EventStore,
+  opts?: ToTimelineItemOptions,
+) {
   const meta = ev.metadata ?? {};
   if (ev.status === "retracted") {
     const retractedBy =
@@ -256,6 +265,41 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
   const shares = Array.isArray(meta.shares) ? meta.shares : undefined;
   const deskCards = Array.isArray(meta.deskCards) ? meta.deskCards : undefined;
   const musicHandovers = Array.isArray(meta.musicHandovers) ? meta.musicHandovers : undefined;
+  const rawDrawerRequests = Array.isArray(meta.drawerRequests) ? meta.drawerRequests : undefined;
+  let drawerRequests = rawDrawerRequests;
+  if (rawDrawerRequests && rawDrawerRequests.length > 0 && (opts?.drawerRequestMap || opts?.space)) {
+    const liveMap =
+      opts.drawerRequestMap ??
+      new Map(
+        opts.space!
+          .listRequestsByIds(
+            rawDrawerRequests
+              .map((item) =>
+                item && typeof item === "object" && !Array.isArray(item)
+                  ? String((item as Record<string, unknown>).id ?? "").trim()
+                  : "",
+              )
+              .filter(Boolean),
+          )
+          .map((r) => [r.id, r]),
+      );
+    drawerRequests = rawDrawerRequests.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      const live = id ? liveMap.get(id) : undefined;
+      if (!live) return item;
+      return {
+        ...rec,
+        status: live.status,
+        replyNote: live.replyNote,
+        decidedAt: live.decidedAt ?? null,
+        deskPath: live.deskPath ?? null,
+      };
+    });
+  }
+  const scheduleCards = Array.isArray(meta.scheduleCards) ? meta.scheduleCards : undefined;
+  const cinemaProposals = Array.isArray(meta.cinemaProposals) ? meta.cinemaProposals : undefined;
   const userShare =
     meta.userShare && typeof meta.userShare === "object" && !Array.isArray(meta.userShare)
       ? meta.userShare
@@ -309,6 +353,9 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     ...(shares !== undefined ? { shares } : {}),
     ...(deskCards !== undefined ? { deskCards } : {}),
     ...(musicHandovers !== undefined ? { musicHandovers } : {}),
+    ...(drawerRequests !== undefined ? { drawerRequests } : {}),
+    ...(scheduleCards !== undefined ? { scheduleCards } : {}),
+    ...(cinemaProposals !== undefined ? { cinemaProposals } : {}),
     ...(userShare !== undefined ? { userShare } : {}),
     ...(blocks !== undefined ? { blocks } : {}),
     ...(openedAt !== undefined ? { openedAt } : {}),
@@ -545,6 +592,12 @@ export function createApp(deps: AppDeps): Hono {
             deps.sse?.emit("turn.desk_card", { turnId: activeTurnId, card }),
           onMusicHandoverCard: (card) =>
             deps.sse?.emit("turn.music_handover", { turnId: activeTurnId, card }),
+          onDrawerRequestCard: (card) =>
+            deps.sse?.emit("turn.drawer_request", { turnId: activeTurnId, card }),
+          onScheduleCard: (card) =>
+            deps.sse?.emit("turn.schedule_card", { turnId: activeTurnId, card }),
+          onCinemaProposalCard: (card) =>
+            deps.sse?.emit("turn.cinema_proposal", { turnId: activeTurnId, card }),
           onDeskUpdated: (info) =>
             deps.sse?.emit("desk.updated", { ...info }),
           onDrawerUpdated: (info) =>
@@ -587,7 +640,7 @@ export function createApp(deps: AppDeps): Hono {
             ) {
               deps.sse?.purgeTurnStreamFrames(activeTurnId);
             }
-            const item = toTimelineItem(ev, deps.events);
+            const item = toTimelineItem(ev, deps.events, { space: deps.space });
             if (opts.groupId) {
               deps.sse?.emit("message.updated", {
                 action: "version",
@@ -975,9 +1028,28 @@ export function createApp(deps: AppDeps): Hono {
     const identity = deps.dataDir
       ? await readIdentityProfile(deps.dataDir, deps.clock.now(), deps.getConfig().timezone)
       : undefined;
+    const drawerRequestIds = new Set<string>();
+    if (deps.space) {
+      for (const ev of page.items) {
+        const rawReqs = ev.metadata?.drawerRequests;
+        if (!Array.isArray(rawReqs)) continue;
+        for (const req of rawReqs) {
+          if (req && typeof req === "object" && !Array.isArray(req)) {
+            const id = typeof (req as Record<string, unknown>).id === "string"
+              ? String((req as Record<string, unknown>).id).trim()
+              : "";
+            if (id) drawerRequestIds.add(id);
+          }
+        }
+      }
+    }
+    const drawerRequestMap =
+      deps.space && drawerRequestIds.size > 0
+        ? new Map(deps.space.listRequestsByIds(Array.from(drawerRequestIds)).map((r) => [r.id, r]))
+        : undefined;
     return c.json({
       ...page,
-      items: page.items.map((ev) => toTimelineItem(ev, deps.events)),
+      items: page.items.map((ev) => toTimelineItem(ev, deps.events, { drawerRequestMap })),
       activeSessionId: deps.getActiveSessionId(),
       activeTurnId,
       ...(activeTurn ? { activeTurn } : {}),

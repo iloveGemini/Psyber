@@ -6155,6 +6155,11 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                       ),
                       if (_chatParamsExpanded) ...[
                         const SizedBox(height: 8),
+                        Text(
+                          '思考深度',
+                          style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                        ),
+                        const SizedBox(height: 5),
                         Row(
                           children: [
                             for (final entry in const [
@@ -6209,6 +6214,84 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                                 ),
                               ),
                           ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Text(
+                              '上下文换段上限',
+                              style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                            ),
+                            if (snap?.chatContextLimit != null &&
+                                !const [60000, 120000, 150000, 200000]
+                                    .contains(snap!.chatContextLimit)) ...[
+                              const Spacer(),
+                              Text(
+                                '当前自定义 ${_formatTokenCount(snap.chatContextLimit)}',
+                                style: TextStyle(fontSize: 10.5, color: colors.inkFaint),
+                              ),
+                            ],
+                          ],
+                        ),
+                        const SizedBox(height: 5),
+                        Row(
+                          children: [
+                            for (final entry in const <(int?, String, String)>[
+                              (60000, '60K', 'chat_context_limit_60000'),
+                              (120000, '120K', 'chat_context_limit_120000'),
+                              (150000, '150K', 'chat_context_limit_150000'),
+                              (200000, '200K', 'chat_context_limit_200000'),
+                              (null, '跟随模型', 'chat_context_limit_auto'),
+                            ])
+                              Expanded(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                                  child: InkWell(
+                                    key: Key(entry.$3),
+                                    borderRadius: BorderRadius.circular(8),
+                                    onTap: () => unawaited(
+                                      widget.controller.patchSettings({
+                                        'llm': {
+                                          'contextLimits': {
+                                            'chat': entry.$1,
+                                          },
+                                        },
+                                      }),
+                                    ),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(vertical: 6),
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: snap?.chatContextLimit == entry.$1
+                                            ? colors.accentSoft
+                                            : colors.mineralCanvas,
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(
+                                          color: snap?.chatContextLimit == entry.$1
+                                              ? colors.accentBorder
+                                              : colors.hairline,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        entry.$2,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: snap?.chatContextLimit == entry.$1
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                          color: colors.inkDeep,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '达到上限时触发 /wrap 存记忆换段（取模型窗口 75% 与此项的较小值）',
+                          style: TextStyle(fontSize: 10.5, color: colors.inkFaint),
                         ),
                       ],
                       const SizedBox(height: 10),

@@ -7,6 +7,7 @@ import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/features/hub/hub_models.dart';
 import 'package:psyber_app/features/hub/shelf_page.dart';
+import 'package:psyber_app/features/music/music_handover_card.dart';
 import 'package:psyber_app/shared/theme.dart';
 
 import 'psyber_app_test.dart';
@@ -15,9 +16,14 @@ class _TestMusicBridge implements MusicPlatformBridge {
   int playTrackCalls = 0;
   int pauseCalls = 0;
   String? lastPlayedIdTitle;
+  String? lastPlayedUrl;
+  final List<String> playedUrls = <String>[];
+  void Function(Map<String, dynamic> event)? eventHandler;
 
   @override
-  void setEventHandler(void Function(Map<String, dynamic> event)? handler) {}
+  void setEventHandler(void Function(Map<String, dynamic> event)? handler) {
+    eventHandler = handler;
+  }
 
   @override
   Future<void> playTrack({
@@ -35,6 +41,8 @@ class _TestMusicBridge implements MusicPlatformBridge {
   }) async {
     playTrackCalls += 1;
     lastPlayedIdTitle = title;
+    lastPlayedUrl = url;
+    playedUrls.add(url);
   }
 
   @override
@@ -86,6 +94,20 @@ class _RelayTestApiClient extends FakePsyberApiClient {
   bool failUpdateState = false;
   List<MusicTrackView>? serverQueueOverride;
   int relayCallCount = 0;
+  int parseCallCount = 0;
+  MusicTrackView Function(String trackId, int callIndex)? parseOverride;
+
+  @override
+  Future<MusicTrackView> parseMusicTrack(
+    ConnectionProfile profile,
+    String trackId,
+  ) async {
+    parseCallCount += 1;
+    if (parseOverride != null) {
+      return parseOverride!(trackId, parseCallCount);
+    }
+    return super.parseMusicTrack(profile, trackId);
+  }
 
   @override
   Future<MusicPlaybackStateView> enqueueMusicRelayNext(
@@ -344,5 +366,209 @@ void main() {
     api.failUpdateState = true;
     await music.setListenTogether(false);
     expect(music.listenTogether, true);
+  });
+
+  test('网易云过期签名直链起播前自动刷新，且 AVPlayer 报 Operation Stopped 时自动重解析重播一次', () async {
+    final signedSample = Uri.https(
+      'm701.music.126.net',
+      '/20261228102551/abc/song.mp3',
+    ).toString();
+    final plainSample = Uri.https(
+      'm701.music.126.net',
+      '/1001.mp3',
+    ).toString();
+    // 1) 过期时间戳判定（东八区 YYYYMMDDHHmmss）
+    expect(
+      isExpiredNeteaseStreamUrl(
+        signedSample,
+        nowUtc: DateTime.utc(2026, 12, 28, 3, 7, 55), // 11:07:55 CST
+      ),
+      isTrue,
+    );
+    expect(
+      isExpiredNeteaseStreamUrl(
+        signedSample,
+        nowUtc: DateTime.utc(2026, 12, 28, 2, 10, 0), // 10:10:00 CST
+      ),
+      isFalse,
+    );
+    expect(
+      isExpiredNeteaseStreamUrl(plainSample),
+      isFalse,
+    );
+
+    final api = _RelayTestApiClient();
+    final bridge = _TestMusicBridge();
+    api.parseOverride = (trackId, callIndex) => MusicTrackView(
+          id: trackId,
+          source: 'netease',
+          externalId: trackId.replaceFirst('netease:', ''),
+          title: 'Near Light',
+          artist: 'Ólafur Arnalds',
+          streamUrl: Uri.https(
+            'm701.music.126.net',
+            '/20991231235959/fresh_$callIndex/song.mp3',
+          ).toString(),
+          lrcText: '[00:00.00]纯音乐，请欣赏',
+          durationSec: 209,
+        );
+    api.musicOverview = const MusicOverviewView(
+      enabled: true,
+      state: MusicPlaybackStateView(
+        soundTrackMode: 'music',
+        isPlaying: false,
+        listenTogether: true,
+      ),
+    );
+
+    final controller = await _bootController(api, bridge);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+    final music = controller.musicController;
+
+    // 2) 队列中携带已过期的网易云签名直链与歌词 -> 起播前主动调 parseMusicTrack，绝不把旧直链交给 AVPlayer
+    final expiredTrack = MusicTrackView(
+      id: 'netease:16139392',
+      source: 'netease',
+      externalId: '16139392',
+      title: 'Near Light',
+      artist: 'Ólafur Arnalds',
+      streamUrl: Uri.https(
+        'm701.music.126.net',
+        '/20200101000000/expired/song.mp3',
+      ).toString(),
+      lrcText: '[00:00.00]纯音乐，请欣赏',
+      durationSec: 209,
+    );
+    final ok = await music.playTrack(expiredTrack);
+    expect(ok, isTrue);
+    expect(api.parseCallCount, 1);
+    expect(bridge.lastPlayedUrl, contains('fresh_1'));
+    expect(music.errorMessage, isNull);
+
+    // 3) 若 AVPlayer 仍报 Operation Stopped -> 自动强制刷新直链重播一次，不展示错误条
+    bridge.eventHandler?.call(<String, dynamic>{
+      'type': 'error',
+      'message': 'Operation Stopped',
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(api.parseCallCount, 2);
+    expect(bridge.lastPlayedUrl, contains('fresh_2'));
+    expect(music.isPlaying, isTrue);
+    expect(music.errorMessage, isNull);
+
+    // 4) 重试后仍失败 -> 不再死循环，停止播放并展示错误信息
+    bridge.eventHandler?.call(<String, dynamic>{
+      'type': 'error',
+      'message': 'Operation Stopped',
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(api.parseCallCount, 2);
+    expect(music.isPlaying, isFalse);
+    expect(music.errorMessage, 'Operation Stopped');
+  });
+
+  testWidgets('queue_next 插播走前端点歌通知横幅与聊天气泡卡且不污染待收递歌队列', (tester) async {
+    final api = _RelayTestApiClient();
+    final bridge = _TestMusicBridge();
+    const songA = MusicTrackView(
+      id: 'netease:1001',
+      source: 'netease',
+      externalId: '1001',
+      title: '晴天',
+      artist: '周杰伦',
+      streamUrl: 'https://m701.music.126.net/1001.mp3',
+      lrcText: '[00:01.00]故事的小黄花',
+    );
+    const songB = MusicTrackView(
+      id: 'netease:1002',
+      source: 'netease',
+      externalId: '1002',
+      title: '夜曲',
+      artist: '周杰伦',
+      streamUrl: 'https://m701.music.126.net/1002.mp3',
+      lrcText: '[00:01.00]一群嗜血的蚂蚁',
+    );
+    api.musicOverview = const MusicOverviewView(
+      enabled: true,
+      state: MusicPlaybackStateView(
+        soundTrackMode: 'music',
+        isPlaying: true,
+        listenTogether: true,
+        currentTrack: songA,
+        queue: [songA, songB],
+      ),
+    );
+
+    final controller = await _bootController(api, bridge);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+    final music = controller.musicController;
+
+    final card = MusicHandoverView.fromJson(const <String, dynamic>{
+      'id': 'qn_2000_abc123',
+      'trackId': 'netease:1002',
+      'resourceType': 'song',
+      'title': '夜曲',
+      'artist': '周杰伦',
+      'note': '下一首听这个',
+      'status': 'accepted',
+      'delivery': 'queue_next',
+      'startedNow': false,
+      'createdAt': 2000,
+      'expiresAt': 2000,
+      'handledAt': 2000,
+    });
+    expect(card.isQueueNext, isTrue);
+    expect(card.isPending, isFalse);
+    expect(card.startedNow, isFalse);
+
+    // 1) 非唱片机页收到插播通知：弹出顶部横幅但不进入 pendingHandovers，refreshHandovers 也不会误清
+    music.handleSseHandover(handover: card, showBanner: true);
+    expect(music.pendingHandovers, isEmpty);
+    expect(music.bannerHandover?.id, card.id);
+    await music.refreshHandovers();
+    expect(music.bannerHandover?.id, card.id);
+
+    // 2) 聊天气泡卡与顶部提示条均展示插播文案；聊天气泡卡识别「已在下一首」
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: Stack(
+            children: [
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: ChatMusicHandoverCard(
+                  handover: card,
+                  controller: controller,
+                ),
+              ),
+              MusicHandoverToastBanner(
+                controller: controller,
+                handover: card,
+                onOpenTurntable: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('插播一首歌到下一首'), findsOneWidget);
+    expect(find.text('已在下一首'), findsOneWidget);
+    expect(find.textContaining('插播了《夜曲》到下一首'), findsOneWidget);
+
+    // 3) 点击顶部提示条播放按钮直接走 playTrack 而非 acceptHandoverAndPlay，并收起横幅
+    await tester.tap(find.byKey(Key('handover_toast_play_${card.id}')));
+    await tester.pumpAndSettle();
+    expect(music.bannerHandover, isNull);
+    expect(bridge.playTrackCalls, 1);
+    expect(bridge.lastPlayedIdTitle, '夜曲');
   });
 }

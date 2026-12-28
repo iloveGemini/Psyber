@@ -206,6 +206,8 @@ class AppController {
       ValueNotifier<List<CinemaCharacterItem>>(const <CinemaCharacterItem>[]);
   final ValueNotifier<List<CinemaCharacterProposal>> cinemaProposalsNotifier =
       ValueNotifier<List<CinemaCharacterProposal>>(const <CinemaCharacterProposal>[]);
+  final ValueNotifier<bool> cinemaProposalsLoadedNotifier =
+      ValueNotifier<bool>(false);
 
   /// 生活空间（书架 / 唱片机 / 影院）实时变更版本号与分品类未看角标。
   final ValueNotifier<int> hubRevisionNotifier = ValueNotifier<int>(0);
@@ -904,6 +906,7 @@ class AppController {
     cinemaBridgeNotifier.value = null;
     cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
     cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+    cinemaProposalsLoadedNotifier.value = false;
     pendingApprovalNotifier.value = null;
     _askUserEpoch += 1;
     pendingAskUserNotifier.value = null;
@@ -1220,6 +1223,7 @@ class AppController {
       } else {
         cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
         cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+        cinemaProposalsLoadedNotifier.value = true;
       }
     } catch (_) {
       // Ring 1 后端未挂载 /activities 或网络抖动时静默忽略
@@ -1769,6 +1773,7 @@ class AppController {
       if (!_disposed) {
         cinemaCharactersNotifier.value = snap.characters;
         cinemaProposalsNotifier.value = snap.proposals;
+        cinemaProposalsLoadedNotifier.value = true;
       }
       return snap;
     } catch (_) {
@@ -1799,6 +1804,7 @@ class AppController {
     );
     if (!_disposed) {
       cinemaProposalsNotifier.value = remaining;
+      cinemaProposalsLoadedNotifier.value = true;
       unawaited(refreshCinemaCharacters());
     }
   }
@@ -1924,6 +1930,7 @@ class AppController {
         unawaited(refreshCinemaCharacters());
       } else {
         cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+        cinemaProposalsLoadedNotifier.value = true;
       }
       unawaited(refreshCinemaBridgeStatus());
     }
@@ -1975,6 +1982,7 @@ class AppController {
           activeActivityNotifier.value = null;
           cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
           cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+          cinemaProposalsLoadedNotifier.value = true;
           unawaited(refreshCinemaBridgeStatus());
         }
       } finally {
@@ -2776,6 +2784,7 @@ class AppController {
       decision: decision,
       replyNote: replyNote,
     );
+    _updateDrawerRequestInTimeline(req);
     drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
     if (decision == 'move_to_desk') {
       deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
@@ -3707,14 +3716,18 @@ class AppController {
           if (parsed.isEnded) {
             cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
             cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+            cinemaProposalsLoadedNotifier.value = true;
             pendingCinemaAudioNotifier.value = null;
           } else if (parsed.slug == 'cinema') {
+            cinemaProposalsLoadedNotifier.value = false;
             unawaited(refreshCinemaBridgeStatus());
+            unawaited(refreshCinemaCharacters());
           }
         } else {
           activeActivityNotifier.value = null;
           cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
           cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+          cinemaProposalsLoadedNotifier.value = true;
           pendingCinemaAudioNotifier.value = null;
         }
         return;
@@ -3726,6 +3739,7 @@ class AppController {
               .map(CinemaCharacterProposal.fromJson)
               .where((p) => p.id.isNotEmpty)
               .toList(growable: false);
+          cinemaProposalsLoadedNotifier.value = true;
         }
         return;
       case 'music.updated':
@@ -3779,17 +3793,59 @@ class AppController {
       case 'turn.music_handover':
         final rawCard = frame.data['card'];
         if (rawCard is Map<String, dynamic>) {
+          final parsed = MusicHandoverView.fromJson(rawCard);
+          final showBanner =
+              parsed.isQueueNext && activeRoomSpaceNotifier.value != 'turntable';
           musicController.handleSseHandover(
-            handover: MusicHandoverView.fromJson(rawCard),
-            showBanner: false,
+            handover: parsed,
+            showBanner: showBanner,
           );
         }
         unawaited(refreshSpaceUnseen());
+        return;
+      case 'turn.drawer_request':
+        final rawCard = frame.data['card'];
+        if (rawCard is Map<String, dynamic>) {
+          final parsed = DrawerAccessRequestItem.fromJson(rawCard);
+          if (parsed.id.isNotEmpty) {
+            _updateDrawerRequestInTimeline(parsed);
+          }
+        }
+        // drawer.request.updated 已紧随此前触发 revision 与徽标计数刷新，此处不再重复拉取
+        return;
+      case 'turn.schedule_card':
+        unawaited(loadSettings(syncMemoryMcp: false));
+        return;
+      case 'turn.cinema_proposal':
+        final rawCard = frame.data['card'];
+        if (rawCard is Map<String, dynamic>) {
+          final parsed = CinemaCharacterProposal.fromJson(rawCard);
+          if (parsed.id.isNotEmpty) {
+            final next = List<CinemaCharacterProposal>.from(
+              cinemaProposalsNotifier.value,
+            );
+            final idx = next.indexWhere((p) => p.id == parsed.id);
+            if (idx >= 0) {
+              next[idx] = parsed;
+            } else {
+              next.add(parsed);
+            }
+            cinemaProposalsNotifier.value =
+                List<CinemaCharacterProposal>.unmodifiable(next);
+          }
+        }
         return;
       case 'drawer.updated':
         drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
         return;
       case 'drawer.request.updated':
+        final rawRequest = frame.data['request'];
+        if (rawRequest is Map<String, dynamic>) {
+          final parsed = DrawerAccessRequestItem.fromJson(rawRequest);
+          if (parsed.id.isNotEmpty) {
+            _updateDrawerRequestInTimeline(parsed);
+          }
+        }
         drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
         unawaited(refreshDrawerRequestCount());
         return;
@@ -3873,6 +3929,24 @@ class AppController {
       return item.copyWith(
         shares: item.shares
             .map((s) => s.id == shareId ? s.copyWith(openedAt: openedAt) : s)
+            .toList(growable: false),
+      );
+    }).toList(growable: false);
+    if (changed) {
+      timelineNotifier.value = List<TimelineItem>.unmodifiable(next);
+    }
+  }
+
+  void _updateDrawerRequestInTimeline(DrawerAccessRequestItem updated) {
+    var changed = false;
+    final next = timelineNotifier.value.map((item) {
+      if (item.drawerRequests.isEmpty) return item;
+      final hasTarget = item.drawerRequests.any((r) => r.id == updated.id);
+      if (!hasTarget) return item;
+      changed = true;
+      return item.copyWith(
+        drawerRequests: item.drawerRequests
+            .map((r) => r.id == updated.id ? updated : r)
             .toList(growable: false),
       );
     }).toList(growable: false);
@@ -4126,6 +4200,7 @@ class AppController {
     cinemaBridgeNotifier.dispose();
     cinemaCharactersNotifier.dispose();
     cinemaProposalsNotifier.dispose();
+    cinemaProposalsLoadedNotifier.dispose();
     hubRevisionNotifier.dispose();
     hubUnseenCountNotifier.dispose();
     bookUnseenCountNotifier.dispose();
