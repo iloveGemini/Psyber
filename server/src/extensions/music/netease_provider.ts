@@ -301,6 +301,16 @@ export interface NcmApiClient {
   voice_lyric?: (q: Record<string, unknown>) => Promise<{
     body?: { code?: number; data?: { lyric?: string }; lrc?: { lyric?: string } };
   }>;
+  // 盲抽 / 相似发现（simi_song / simi_playlist / top_playlist）
+  simi_song?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; songs?: NcmSongItem[] };
+  }>;
+  simi_playlist?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; playlists?: NcmPlaylistItem[] };
+  }>;
+  top_playlist?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; playlists?: NcmPlaylistItem[]; total?: number; more?: boolean };
+  }>;
 }
 
 function forceHttps(url: string | undefined): string | undefined {
@@ -1010,6 +1020,91 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       trackCount: Number(r.trackCount || 0),
       coverUrl: forceHttps(r.picUrl || r.coverImgUrl),
       copywriter: r.copywriter,
+    }));
+  }
+
+  /** 按单曲捞取网易云相似歌曲（simi_song，支持未登录场景） */
+  async getSimilarSongs(trackId: string, limit = 10): Promise<MusicTrack[]> {
+    this.assertEnabled();
+    const rawId = normalizeNeteaseSongId(trackId);
+    if (!rawId || !/^\d+$/.test(rawId)) return [];
+    const ncm = this.getClient();
+    if (!ncm.simi_song) return [];
+    const cookie = await this.readCookie();
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const res = await ncm.simi_song({ id: rawId, limit: safeLimit, offset: 0, cookie });
+    assertNcmApiCode(res.body?.code, "SIMI_SONG_ERROR", "拉取相似歌曲失败");
+    const songs = res.body?.songs;
+    if (!Array.isArray(songs)) return [];
+    return songs.slice(0, safeLimit).map(normalizeTrack);
+  }
+
+  /** 按单曲捞取包含该曲目的相似野生歌单（simi_playlist） */
+  async getSimilarPlaylists(
+    trackId: string,
+    limit = 10,
+  ): Promise<Array<MusicPlaylistSummary & { creator?: string; playCount?: number; description?: string; tags?: string[] }>> {
+    this.assertEnabled();
+    const rawId = normalizeNeteaseSongId(trackId);
+    if (!rawId || !/^\d+$/.test(rawId)) return [];
+    const ncm = this.getClient();
+    if (!ncm.simi_playlist) return [];
+    const cookie = await this.readCookie();
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const res = await ncm.simi_playlist({ id: rawId, limit: safeLimit, offset: 0, cookie });
+    assertNcmApiCode(res.body?.code, "SIMI_PLAYLIST_ERROR", "拉取相似歌单失败");
+    const playlists = res.body?.playlists;
+    if (!Array.isArray(playlists)) return [];
+    return playlists.slice(0, safeLimit).map((r) => ({
+      id: `netease:${String(r.id)}`,
+      name: r.name || "未命名歌单",
+      source: "netease",
+      trackCount: Number(r.trackCount || 0),
+      ...(forceHttps(r.coverImgUrl || r.picUrl) ? { coverUrl: forceHttps(r.coverImgUrl || r.picUrl) } : {}),
+      ...(r.creator?.nickname?.trim() ? { creator: r.creator.nickname.trim() } : {}),
+      ...(typeof r.playCount === "number" && Number.isFinite(r.playCount) ? { playCount: r.playCount } : {}),
+      ...(r.copywriter?.trim() ? { copywriter: r.copywriter.trim() } : {}),
+      ...(r.description?.trim() ? { description: r.description.trim() } : {}),
+      ...(Array.isArray(r.tags) && r.tags.length > 0 ? { tags: r.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0) } : {}),
+    }));
+  }
+
+  /** 按风格标签随机翻页抽野生歌单池（top_playlist） */
+  async getTopPlaylists(opts?: {
+    cat?: string;
+    order?: "hot" | "new";
+    limit?: number;
+    offset?: number;
+  }): Promise<Array<MusicPlaylistSummary & { creator?: string; playCount?: number; description?: string; tags?: string[] }>> {
+    this.assertEnabled();
+    const ncm = this.getClient();
+    if (!ncm.top_playlist) return [];
+    const cookie = await this.readCookie();
+    const cat = opts?.cat?.trim() || "全部";
+    const order = opts?.order === "new" ? "new" : "hot";
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(opts?.limit ?? 20)));
+    const safeOffset = Math.max(0, Math.floor(opts?.offset ?? 0));
+    const res = await ncm.top_playlist({
+      cat,
+      order,
+      limit: safeLimit,
+      offset: safeOffset,
+      cookie,
+    });
+    assertNcmApiCode(res.body?.code, "TOP_PLAYLIST_ERROR", "拉取野生歌单失败");
+    const playlists = res.body?.playlists;
+    if (!Array.isArray(playlists)) return [];
+    return playlists.slice(0, safeLimit).map((r) => ({
+      id: `netease:${String(r.id)}`,
+      name: r.name || "未命名歌单",
+      source: "netease",
+      trackCount: Number(r.trackCount || 0),
+      ...(forceHttps(r.coverImgUrl || r.picUrl) ? { coverUrl: forceHttps(r.coverImgUrl || r.picUrl) } : {}),
+      ...(r.creator?.nickname?.trim() ? { creator: r.creator.nickname.trim() } : {}),
+      ...(typeof r.playCount === "number" && Number.isFinite(r.playCount) ? { playCount: r.playCount } : {}),
+      ...(r.copywriter?.trim() ? { copywriter: r.copywriter.trim() } : {}),
+      ...(r.description?.trim() ? { description: r.description.trim() } : {}),
+      ...(Array.isArray(r.tags) && r.tags.length > 0 ? { tags: r.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0) } : {}),
     }));
   }
 

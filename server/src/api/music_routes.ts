@@ -746,6 +746,7 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
       positionSec?: unknown;
       durationSec?: unknown;
       completed?: unknown;
+      note?: unknown;
     };
     const programId = typeof body.programId === "string" ? body.programId.trim() : "";
     if (!programId) {
@@ -754,7 +755,7 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
     const positionSec =
       typeof body.positionSec === "number" && Number.isFinite(body.positionSec)
         ? Math.max(0, Math.floor(body.positionSec))
-        : 0;
+        : undefined;
     const durationSec =
       typeof body.durationSec === "number" && Number.isFinite(body.durationSec)
         ? Math.max(0, Math.floor(body.durationSec))
@@ -766,7 +767,8 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
         radioId: typeof body.radioId === "string" ? body.radioId.trim() : undefined,
         positionSec,
         durationSec,
-        completed: body.completed === true,
+        completed: typeof body.completed === "boolean" ? body.completed : undefined,
+        note: typeof body.note === "string" ? body.note : undefined,
       });
       return c.json({ ok: true, progress });
     } catch (err) {

@@ -202,6 +202,19 @@ export class ResidentMusicStore {
     return rows.map((r) => this.mapLikeRow(r));
   }
 
+  listAllHeardTrackIds(): Set<string> {
+    const ids = new Set<string>();
+    const likes = this.db
+      .query("SELECT DISTINCT track_id FROM resident_music_likes")
+      .all() as Array<{ track_id: string }>;
+    for (const r of likes) ids.add(r.track_id);
+    const hist = this.db
+      .query("SELECT DISTINCT track_id FROM resident_music_history")
+      .all() as Array<{ track_id: string }>;
+    for (const r of hist) ids.add(r.track_id);
+    return ids;
+  }
+
   countLikes(): number {
     const row = this.db.query("SELECT COUNT(*) AS cnt FROM resident_music_likes").get() as {
       cnt: number;
@@ -552,46 +565,68 @@ export class ResidentMusicStore {
     actor: "user" | "resident";
     programId: string;
     radioId?: string;
-    positionSec: number;
+    positionSec?: number;
     durationSec?: number;
     completed?: boolean;
+    note?: string;
   }): MusicPodcastProgressItem {
     const actor = input.actor === "resident" ? "resident" : "user";
     const programId = input.programId.trim();
     if (!programId) {
       throw new MusicError("MISSING_PROGRAM_ID", "缺少播客单集 ID", 400);
     }
-    const radioId = cleanRequiredText(input.radioId, 160);
-    const positionSec =
-      Number.isFinite(input.positionSec) && input.positionSec >= 0 ? Math.floor(input.positionSec) : 0;
-    const durationSec =
-      typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec >= 0
-        ? Math.floor(input.durationSec)
-        : 0;
-    const explicitCompleted = input.completed === true ? 1 : 0;
-    const completed =
-      explicitCompleted === 1 || (durationSec > 15 && durationSec - positionSec <= 15) ? 1 : 0;
+    const existing = this.getPodcastProgress(actor, programId);
+    const radioId = cleanRequiredText(input.radioId, 160) || existing?.radioId || "";
+    const hasPosition =
+      typeof input.positionSec === "number" && Number.isFinite(input.positionSec) && input.positionSec >= 0;
+    const hasDuration =
+      typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0;
+    const durationSec = hasDuration ? Math.floor(input.durationSec!) : (existing?.durationSec ?? 0);
+    // 显式重置为未听完且未传新断点时，若旧断点位于结尾区间，自动归零防下次无 completed 上报因 nearEnd 翻回已听完
+    const existingNearEnd = Boolean(
+      existing &&
+        (durationSec > 15
+          ? durationSec - existing.positionSec <= 15
+          : existing.completed && existing.durationSec > 0 && existing.positionSec >= existing.durationSec),
+    );
+    const positionSec = hasPosition
+      ? Math.floor(input.positionSec!)
+      : input.completed === false && existingNearEnd
+        ? 0
+        : (existing?.positionSec ?? 0);
+    const nearEnd = durationSec > 15 && durationSec - positionSec <= 15;
+    let completed: number;
+    if (input.completed === true) {
+      completed = 1;
+    } else if (input.completed === false) {
+      completed = 0;
+    } else if (nearEnd) {
+      completed = 1;
+    } else {
+      completed = existing?.completed ? 1 : 0;
+    }
+    let noteValue: string | null;
+    if (input.note !== undefined) {
+      noteValue = cleanOptionalText(input.note, 240) ?? null;
+    } else {
+      noteValue = existing?.note ?? null;
+    }
     const nowMs = this.clock.now();
 
     this.db
       .query(
         `INSERT INTO music_podcast_progress
-          (actor, program_id, radio_id, position_sec, duration_sec, completed, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+          (actor, program_id, radio_id, position_sec, duration_sec, completed, note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(actor, program_id) DO UPDATE SET
-          radio_id = CASE WHEN excluded.radio_id != '' THEN excluded.radio_id ELSE music_podcast_progress.radio_id END,
+          radio_id = excluded.radio_id,
           position_sec = excluded.position_sec,
-          duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE music_podcast_progress.duration_sec END,
-          completed = CASE
-            WHEN ? = 1 THEN 1
-            WHEN (CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE music_podcast_progress.duration_sec END) > 15
-              AND (CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE music_podcast_progress.duration_sec END) - excluded.position_sec <= 15
-            THEN 1
-            ELSE 0
-          END,
+          duration_sec = excluded.duration_sec,
+          completed = excluded.completed,
+          note = excluded.note,
           updated_at = excluded.updated_at`,
       )
-      .run(actor, programId, radioId, positionSec, durationSec, completed, nowMs, explicitCompleted);
+      .run(actor, programId, radioId, positionSec, durationSec, completed, noteValue, nowMs);
 
     return this.getPodcastProgress(actor, programId)!;
   }
@@ -599,7 +634,7 @@ export class ResidentMusicStore {
   getPodcastProgress(actor: "user" | "resident", programId: string): MusicPodcastProgressItem | null {
     const row = this.db
       .query(
-        `SELECT actor, program_id, radio_id, position_sec, duration_sec, completed, updated_at
+        `SELECT actor, program_id, radio_id, position_sec, duration_sec, completed, note, updated_at
          FROM music_podcast_progress WHERE actor = ? AND program_id = ?`,
       )
       .get(actor, programId.trim()) as Record<string, unknown> | null;
@@ -610,11 +645,64 @@ export class ResidentMusicStore {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = this.db
       .query(
-        `SELECT actor, program_id, radio_id, position_sec, duration_sec, completed, updated_at
+        `SELECT actor, program_id, radio_id, position_sec, duration_sec, completed, note, updated_at
          FROM music_podcast_progress WHERE actor = ? ORDER BY updated_at DESC LIMIT ?`,
       )
       .all(actor, safeLimit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapPodcastProgressRow(r));
+  }
+
+  listPodcastProgressForPrograms(programIds: string[]): {
+    user: Map<string, MusicPodcastProgressItem>;
+    resident: Map<string, MusicPodcastProgressItem>;
+  } {
+    const user = new Map<string, MusicPodcastProgressItem>();
+    const resident = new Map<string, MusicPodcastProgressItem>();
+    const cleanIds = Array.from(
+      new Set(programIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+    );
+    if (cleanIds.length === 0) return { user, resident };
+    const placeholders = cleanIds.map(() => "?").join(", ");
+    const rows = this.db
+      .query(
+        `SELECT actor, program_id, radio_id, position_sec, duration_sec, completed, note, updated_at
+         FROM music_podcast_progress
+         WHERE program_id IN (${placeholders})`,
+      )
+      .all(...cleanIds) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const item = this.mapPodcastProgressRow(row);
+      if (item.actor === "resident") {
+        resident.set(item.programId, item);
+      } else {
+        user.set(item.programId, item);
+      }
+    }
+    return { user, resident };
+  }
+
+  listHistoryByTrackIds(trackIds: string[]): Map<string, ResidentMusicHistoryItem> {
+    const map = new Map<string, ResidentMusicHistoryItem>();
+    const cleanIds = Array.from(
+      new Set(trackIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+    );
+    if (cleanIds.length === 0) return map;
+    const placeholders = cleanIds.map(() => "?").join(", ");
+    const rows = this.db
+      .query(
+        `SELECT id, track_id, resource_type, title, artist, cover_url, duration_sec, listened_at, note
+         FROM resident_music_history
+         WHERE track_id IN (${placeholders})
+         ORDER BY listened_at DESC, id DESC`,
+      )
+      .all(...cleanIds) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const item = this.mapHistoryRow(row);
+      if (!map.has(item.trackId)) {
+        map.set(item.trackId, item);
+      }
+    }
+    return map;
   }
 
   // ==================== 6. 播客文字稿共享缓存（Phase 3 复用） ====================
@@ -1010,6 +1098,7 @@ export class ResidentMusicStore {
       positionSec: Number(row.position_sec ?? 0),
       durationSec: Number(row.duration_sec ?? 0),
       completed: Boolean(row.completed),
+      ...(row.note ? { note: String(row.note) } : {}),
       updatedAt: Number(row.updated_at ?? 0),
     };
   }

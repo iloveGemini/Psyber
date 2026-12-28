@@ -709,4 +709,19 @@ export function runMigrations(db: Database, nowMs: number): void {
     }
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (19, ?)").run(nowMs);
   }
+
+  const v20 = db.query("SELECT 1 FROM _migrations WHERE version = 20").get();
+  if (!v20) {
+    // 播客分集已听短评备忘 + 按节目批量查进度索引
+    const hasProgressNote = db
+      .query("SELECT 1 FROM pragma_table_info('music_podcast_progress') WHERE name = 'note'")
+      .get();
+    if (!hasProgressNote) {
+      db.exec("ALTER TABLE music_podcast_progress ADD COLUMN note TEXT;");
+    }
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_music_podcast_progress_actor_radio ON music_podcast_progress(actor, radio_id, updated_at DESC);",
+    );
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (20, ?)").run(nowMs);
+  }
 }

@@ -203,8 +203,8 @@ CREATE TABLE IF NOT EXISTS music_handovers (
 | :--- | :--- | :--- |
 | `music_search` | 统一搜索网易云 | 新增 `type: "song" \| "playlist" \| "podcast" \| "voice"`（默认 `"song"`），移除 `local` 选项 |
 | `music_listen` | Psyber 自己戴耳机听 | 听完自动写 `resident_music_history`、更新 `resident_playback`，播客单集同步更新 `music_podcast_progress(actor='resident')`。针对长播客采用**双层收听**：支持 `mode: "transcript"`（优先读缓存文字稿并分页/按时间区间浏览，像翻书一样低 token 刷完主线）与 `mode: "audio"`（对感兴趣的时间戳传入 `start_sec` + `duration_sec` 切 1–3 分钟原声细听语调，保留 12 分钟单次原声护栏） |
-| `music_playlist` | 查看 User 或 Psyber 的歌单/红心/播客/最近播放 | 新增 `owner: "user" \| "resident"` 参数；`owner="user"` **默认只读**（查看用户红心、歌单、日推、私人 FM、最近播放、订阅播客），仅在用户明确要求代操作时才允许 `add` 到用户网易云歌单 |
-| `music_resident_library`（新增） | Psyber 自管本地音乐与播客库 | 支持 `action: "like" \| "unlike" \| "create_playlist" \| "add_to_playlist" \| "remove_from_playlist" \| "delete_playlist" \| "subscribe_podcast" \| "unsubscribe_podcast"`，全部读写本地 SQLite 表，绝不误改用户网易云账号 |
+| `music_playlist` | 查看 User 或 Psyber 的歌单/红心/播客/最近播放与盲抽发现 | 支持 `owner: "user" \| "resident"`（`list/view/likes/recent/podcasts` 默认 `user`，`similar/wild_playlist` 默认 `resident`）；`view` 展开播客频道分集时自动附带双人进度与 `resident` 短评备忘；新增 `similar`（按红心或指定 `track_id` 捞相似新曲并排除已听/红心，含全量本地记录与 `owner="user"` 时排除用户已听）与 `wild_playlist`（按红心相似或风格 `tag` 抽野生歌单，可选 `unpack=true` 跳过空歌单顺手拆单）；`owner="user"` **默认只读**，仅在用户明确要求代操作时才允许 `add` 到用户网易云歌单 |
+| `music_resident_library`（新增） | Psyber 自管本地音乐与播客库 | 支持 `action: "like" \| "unlike" \| "create_playlist" \| "add_to_playlist" \| "remove_from_playlist" \| "delete_playlist" \| "subscribe_podcast" \| "unsubscribe_podcast" \| "mark_podcast_episode"`（给播客单集打已听/未听标记或写短评备忘，限播客单集 ID，保留已有断点且 `completed=false` 时归零结尾断点），全部读写本地 SQLite 表，绝不误改用户网易云账号 |
 | `music_comments` | 读取网易云评论 | 新增 `resource_type: "song" \| "program"` 与 `sort: "hot" \| "recommend" \| "latest"`，支持查看播客节目评论 |
 
 ### 3.3 Dynamic Tail `<music>` 上下文升级
@@ -227,10 +227,10 @@ CREATE TABLE IF NOT EXISTS music_handovers (
 | 推荐 / 热门播客 | `dj_recommend` / `dj_personalize_recommend` | `GET /api/v1/music/podcasts/recommend` | 发现页展示 |
 | 最近收听播客/声音 | `record_recent_dj` / `record_recent_voice` | `GET /api/v1/music/podcasts/recent` | 与 `music_podcast_progress(actor='user')` 合并 |
 | 搜索播客 / 声音 | `cloudsearch(type=1009 \| 2000)` / `voicelist_search` | `GET /api/v1/music/search?type=podcast\|voice` | 统一走搜索接口：频道返回 `netease_dj_radio:<rid>`，单集返回 `netease_dj:<programId>` |
-| 播客详情与分集列表 | `dj_detail(rid)` + `dj_program(rid, limit, offset, asc)` | `GET /api/v1/music/podcasts/:rid` / `/programs` | 支持正序/倒序与分页 |
+| 播客详情与分集列表 | `dj_detail(rid)` + `dj_program(rid, limit, offset, asc)` | `GET /api/v1/music/podcasts/:rid` / `/programs` | 支持正序/倒序与分页；`/programs` 附带本地 `userProgress` / `residentProgress`（含 `note` 短评备忘；无进度行时回退老 `resident_music_history` 标为已听完） |
 | 单集播放流解析 | **`dj_program_detail(id)` 兜底 + `song_url_v1(id=mainTrackId)`** | `GET /api/v1/music/parse?id=netease_dj:<programId>` | 核心机制：`dj_program` 的 `mp3Url` 已废弃，优先读已缓存 `mainTrackId`，冷启动/递歌未命中缓存时自动调 `dj_program_detail` 回查 `mainTrackId` 与元信息，再走 `song_url_v1`/`song_url` 拿音频直链 |
 | 播客节目评论 | `comment_new(type=4, id=programId)` | `GET /api/v1/music/comments?resourceType=program&id=...` | **注意**：评论接口必须传剥离前缀后的 `programId`，不可传 `mainTrackId` |
-| 单集断点进度同步 | `music_podcast_progress` | `GET/POST /api/v1/music/podcasts/progress` | 播放中每 15s 节流上报及暂停/切集时保存（支持 `actor`） |
+| 单集断点进度同步 | `music_podcast_progress` | `GET/POST /api/v1/music/podcasts/progress` | 播放中每 15s 节流上报及暂停/切集时保存（支持 `actor`、`note` 短评备忘及省略字段不覆盖旧值的局部更新；显式 `completed=false` 且未传新 `positionSec` 时自动归零位于结尾 `nearEnd` 的旧断点，防下次上报回翻） |
 | 单集文字稿获取/触发 | `music_podcast_transcripts` + `PodcastTranscriber` | `GET/POST /api/v1/music/podcasts/:programId/transcript` | 返回带时间戳分段文字稿，供 AI 与前端共用 |
 
 ### 4.2 播客语音转写策略（优先苹果原生 `SpeechAnalyzer`，不引入 Whisper）

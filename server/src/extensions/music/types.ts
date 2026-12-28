@@ -220,6 +220,7 @@ export interface MusicPodcastProgressItem {
   positionSec: number;
   durationSec: number;
   completed: boolean;
+  note?: string;
   updatedAt: number;
 }
 
@@ -291,6 +292,51 @@ export interface PodcastProgramItem {
   streamUrl?: string;
   isTrial?: boolean;
   requiresVip?: boolean;
+  /** 本地双人播客收听进度与短评备忘（可选附带） */
+  userProgress?: MusicPodcastProgressItem;
+  residentProgress?: MusicPodcastProgressItem;
+}
+
+export interface SimilarTrackSeedSummary {
+  trackId: string;
+  title: string;
+  artist: string;
+}
+
+export interface SimilarTrackDiscoveryItem {
+  track: MusicTrack;
+  fromSeeds: string[];
+}
+
+export interface SimilarTracksDiscoveryResult {
+  seeds: SimilarTrackSeedSummary[];
+  tracks: SimilarTrackDiscoveryItem[];
+  sourceLabel: string;
+}
+
+export interface WildPlaylistDiscoveryItem {
+  id: string;
+  name: string;
+  source: string;
+  trackCount: number;
+  coverUrl?: string;
+  creator?: string;
+  playCount?: number;
+  copywriter?: string;
+  description?: string;
+  tags?: string[];
+  fromSeed?: string;
+}
+
+export interface WildPlaylistDiscoveryResult {
+  mode: "seed_simi" | "tag_pool";
+  tag?: string;
+  seeds: SimilarTrackSeedSummary[];
+  playlists: WildPlaylistDiscoveryItem[];
+  unpacked?: {
+    playlist: WildPlaylistDiscoveryItem;
+    tracks: MusicTrack[];
+  };
 }
 
 export interface PodcastProgramsPage {

@@ -112,6 +112,7 @@ function formatPodcastTranscriptSlice(
   page: number;
   totalPages: number;
   lastEndSec: number;
+  prevPageEndSec: number;
   matchedCount: number;
 } {
   let filtered = segments;
@@ -120,7 +121,14 @@ function formatPodcastTranscriptSlice(
     filtered = segments.filter((seg) => seg.endSec >= opts.startSec! && seg.startSec <= winEnd);
   }
   if (filtered.length === 0) {
-    return { text: "", page: 1, totalPages: 1, lastEndSec: opts.startSec ?? 0, matchedCount: 0 };
+    return {
+      text: "",
+      page: 1,
+      totalPages: 1,
+      lastEndSec: opts.startSec ?? 0,
+      prevPageEndSec: 0,
+      matchedCount: 0,
+    };
   }
   const formattedLines = filtered.map(
     (seg) => `[${formatDurationLabel(seg.startSec)}] ${seg.text}`,
@@ -147,11 +155,13 @@ function formatPodcastTranscriptSlice(
   const totalPages = Math.max(1, pages.length);
   const safePage = Math.max(1, Math.min(totalPages, opts.page));
   const picked = pages[safePage - 1]!;
+  const prevPageEndSec = safePage > 1 ? pages[safePage - 2]!.lastEndSec : 0;
   return {
     text: picked.lines.join("\n"),
     page: safePage,
     totalPages,
     lastEndSec: picked.lastEndSec,
+    prevPageEndSec,
     matchedCount: filtered.length,
   };
 }
@@ -660,20 +670,35 @@ export function registerMusicListenTool(
             durationSec: rawTranscriptWindowSec,
             page: rawPage,
           });
-          service.recordResidentListen(podcastTrack, { recordHistory: true });
+          let reachedTranscriptEnd = false;
+          let progressSaved = false;
           if (service.resident) {
             try {
+              const existingProg = service.getPodcastProgress("resident", targetId);
+              // 空文稿或跳读末页不误标已听完；多页文稿须已读到上一页末尾才算顺序读完
+              reachedTranscriptEnd =
+                rawStartSec === null &&
+                slice.matchedCount > 0 &&
+                slice.page === slice.totalPages &&
+                (slice.totalPages === 1 ||
+                  (existingProg !== null && existingProg.positionSec >= slice.prevPageEndSec));
               service.savePodcastProgress({
                 actor: "resident",
                 programId: targetId,
                 radioId: podcastTrack.radioId,
                 positionSec: slice.lastEndSec,
                 durationSec: podcastTrack.durationSec,
+                ...(reachedTranscriptEnd ? { completed: true } : {}),
               });
+              progressSaved = true;
             } catch {
-              // 进度写入失败不阻断返回
+              // 进度写入失败不阻断返回，且不向 history 写入兜底记录以免被误标已听完
             }
           }
+          // 仅在读完或进度行已落盘（或无 resident store）时记收听历史，防历史兜底误标已听完
+          service.recordResidentListen(podcastTrack, {
+            recordHistory: reachedTranscriptEnd || progressSaved || !service.resident,
+          });
           const header = [
             `播客：${podcastTrack.artist} - 《${podcastTrack.title}》${podcastTrack.album ? `（节目《${podcastTrack.album}》）` : ""}`,
             `时长：${formatDurationLabel(podcastTrack.durationSec)} · 文稿来源：${transcriptStatus.transcript.engine}（第 ${slice.page}/${slice.totalPages} 页）`,
@@ -933,6 +958,7 @@ export function registerMusicListenTool(
             radioId: track.radioId,
             positionSec: isClipped ? clipEndSec : (track.durationSec ?? 0),
             durationSec: track.durationSec,
+            ...(!isClipped && !isTrial ? { completed: true } : {}),
           });
         } catch {
           // 进度写入失败不阻断听歌主流程

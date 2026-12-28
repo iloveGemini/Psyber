@@ -6689,6 +6689,8 @@ class PodcastProgramView {
     this.publishedAt,
     this.listenerCount = 0,
     this.serialNum,
+    this.userProgress,
+    this.residentProgress,
   });
 
   final String id;
@@ -6704,6 +6706,8 @@ class PodcastProgramView {
   final int? publishedAt;
   final int listenerCount;
   final int? serialNum;
+  final PodcastProgressView? userProgress;
+  final PodcastProgressView? residentProgress;
 
   MusicTrackView toTrackView() => MusicTrackView(
         id: id,
@@ -6723,6 +6727,8 @@ class PodcastProgramView {
   factory PodcastProgramView.fromJson(Map<String, dynamic> json) {
     final id = json['id'] as String? ?? '';
     final rawExternal = (json['externalId'] as String?)?.trim();
+    final rawUserProg = json['userProgress'];
+    final rawResidentProg = json['residentProgress'];
     return PodcastProgramView(
       id: id,
       externalId: (rawExternal != null && rawExternal.isNotEmpty)
@@ -6740,6 +6746,12 @@ class PodcastProgramView {
           (json['createTime'] as num?)?.toInt() ?? (json['publishedAt'] as num?)?.toInt(),
       listenerCount: (json['listenerCount'] as num?)?.toInt() ?? 0,
       serialNum: (json['serialNum'] as num?)?.toInt(),
+      userProgress: rawUserProg is Map<String, dynamic>
+          ? PodcastProgressView.fromJson(rawUserProg)
+          : null,
+      residentProgress: rawResidentProg is Map<String, dynamic>
+          ? PodcastProgressView.fromJson(rawResidentProg)
+          : null,
     );
   }
 }
@@ -6823,28 +6835,36 @@ class PodcastRecentItemView {
 @immutable
 class PodcastProgressView {
   const PodcastProgressView({
+    this.actor = 'user',
     required this.programId,
     this.radioId,
     this.positionSec = 0,
     this.durationSec = 0,
     this.completed = false,
+    this.note,
     this.updatedAt = 0,
   });
 
+  final String actor;
   final String programId;
   final String? radioId;
   final double positionSec;
   final double durationSec;
   final bool completed;
+  final String? note;
   final int updatedAt;
 
   factory PodcastProgressView.fromJson(Map<String, dynamic> json) {
+    final rawActor = (json['actor'] as String?)?.trim();
+    final rawNote = (json['note'] as String?)?.trim();
     return PodcastProgressView(
+      actor: (rawActor != null && rawActor.isNotEmpty) ? rawActor : 'user',
       programId: json['programId'] as String? ?? '',
       radioId: (json['radioId'] as String?)?.trim(),
       positionSec: (json['positionSec'] as num?)?.toDouble() ?? 0,
       durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
       completed: json['completed'] == true,
+      note: (rawNote != null && rawNote.isNotEmpty) ? rawNote : null,
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
     );
   }

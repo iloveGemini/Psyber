@@ -1658,7 +1658,7 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       // 2) findStoredTrack 兜底查询 music_handovers
       expect(runtime.music.requireResidentStore().findStoredTrack("netease:400002")?.title).toBe("旧歌");
 
-      // 3) upsertPodcastProgress 省略 durationSec 时仍按库里已有时长判定 completed
+      // 3) upsertPodcastProgress 局部更新：省略 durationSec/completed 时保留已有时长与手动已听状态；须显式传 completed=false 才重置
       const store = runtime.music.requireResidentStore();
       store.upsertPodcastProgress({
         actor: "user",
@@ -1674,10 +1674,18 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       });
       expect(updatedDone.durationSec).toBe(3600);
       expect(updatedDone.completed).toBe(true);
+      const updatedKeepDone = store.upsertPodcastProgress({
+        actor: "user",
+        programId: "netease_dj:88001",
+        positionSec: 1200,
+      });
+      expect(updatedKeepDone.durationSec).toBe(3600);
+      expect(updatedKeepDone.completed).toBe(true);
       const updatedUndo = store.upsertPodcastProgress({
         actor: "user",
         programId: "netease_dj:88001",
         positionSec: 1200,
+        completed: false,
       });
       expect(updatedUndo.durationSec).toBe(3600);
       expect(updatedUndo.completed).toBe(false);

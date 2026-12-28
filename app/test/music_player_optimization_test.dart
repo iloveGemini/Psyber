@@ -1691,6 +1691,9 @@ void main() {
             body: MessageBubbleRow(
               item: parsedItem,
               controller: controller,
+              doorState: DoorState.open,
+              isLatestUserMessage: false,
+              showRecallBar: false,
               isInActiveSession: true,
             ),
           ),
@@ -1772,6 +1775,139 @@ void main() {
       await controller.musicController.playNext(fromEnded: true);
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(api.excludeHistory.length - beforeCalls, 1);
+    },
+  );
+
+  testWidgets(
+    '许愿盒：播客分集页解析双人进度并展示 TA 的已听徽章、用户已听徽章与短评备忘',
+    (tester) async {
+      // 1) JSON 契约：PodcastProgramView.fromJson 解析 userProgress 与 residentProgress（含 note）
+      final parsedProgram = PodcastProgramView.fromJson({
+        'id': 'netease_dj:92001',
+        'radioId': 'netease_dj_radio:9001',
+        'radioTitle': '故事FM',
+        'title': 'E901 深夜出租车司机',
+        'host': '爱哲',
+        'durationSec': 1800,
+        'serialNum': 901,
+        'userProgress': {
+          'actor': 'user',
+          'programId': 'netease_dj:92001',
+          'radioId': 'netease_dj_radio:9001',
+          'positionSec': 1800,
+          'durationSec': 1800,
+          'completed': true,
+          'note': '通勤听完',
+        },
+        'residentProgress': {
+          'actor': 'resident',
+          'programId': 'netease_dj:92001',
+          'radioId': 'netease_dj_radio:9001',
+          'positionSec': 1800,
+          'durationSec': 1800,
+          'completed': true,
+          'note': '昨天刚一起聊过这期，夜班司机那段太戳了',
+        },
+      });
+      expect(parsedProgram.userProgress?.completed, isTrue);
+      expect(parsedProgram.userProgress?.note, '通勤听完');
+      expect(parsedProgram.residentProgress?.completed, isTrue);
+      expect(parsedProgram.residentProgress?.note, '昨天刚一起聊过这期，夜班司机那段太戳了');
+
+      // 2) UI 渲染：PodcastRadioDetailPane 展示 TA 已听徽章、我已听徽章、短评备忘与听到进度徽章
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final api = FakePsyberApiClient();
+      api.musicOverview = const MusicOverviewView(
+        enabled: true,
+        neteaseAuth: NeteaseAuthStatusView(
+          enabled: true,
+          isLoggedIn: true,
+          nickname: 'Joy',
+          userId: 1001,
+        ),
+      );
+      const radio = PodcastRadioView(
+        id: 'netease_dj_radio:9001',
+        externalId: '9001',
+        title: '故事FM',
+        host: '爱哲',
+        category: '人文',
+        programCount: 2,
+        subscribed: true,
+      );
+      const halfListenedProgram = PodcastProgramView(
+        id: 'netease_dj:92002',
+        externalId: '92002',
+        radioId: 'netease_dj_radio:9001',
+        radioTitle: '故事FM',
+        title: 'E900 县城书店十年',
+        host: '爱哲',
+        durationSec: 1500,
+        serialNum: 900,
+        residentProgress: PodcastProgressView(
+          actor: 'resident',
+          programId: 'netease_dj:92002',
+          radioId: 'netease_dj_radio:9001',
+          positionSec: 420,
+          durationSec: 1500,
+          completed: false,
+        ),
+      );
+      api.subscribedPodcasts = const <PodcastRadioView>[radio];
+      api.podcastProgramsByRadio['netease_dj_radio:9001'] = <PodcastProgramView>[
+        parsedProgram,
+        halfListenedProgram,
+      ];
+
+      const profile = ConnectionProfile(
+        baseUrl: 'https://example.com',
+        token: 'tok',
+        deviceId: 'dev-wish-ui',
+        instanceId: 'inst-wish-ui',
+        deviceName: 'Mac',
+      );
+      final controller = AppController(
+        api: api,
+        storage: MemorySessionStorage(profile),
+        musicBridge: _TestMusicBridge(),
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+      await controller.initialize();
+      await controller.musicController.refreshOverview();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: TurntablePlayerPage(
+              controller: controller,
+              isVisible: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('turntable_tab_podcast')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('故事FM').first);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('podcast_program_resident_badge_netease_dj:92001')), findsOneWidget);
+      expect(find.byKey(const Key('podcast_program_user_badge_netease_dj:92001')), findsOneWidget);
+      expect(find.byKey(const Key('podcast_program_resident_note_netease_dj:92001')), findsOneWidget);
+      expect(find.textContaining('昨天刚一起聊过这期'), findsOneWidget);
+      expect(find.byKey(const Key('podcast_program_user_note_netease_dj:92001')), findsOneWidget);
+      expect(find.textContaining('通勤听完'), findsOneWidget);
+      expect(find.textContaining('我已听'), findsOneWidget);
+      expect(find.byKey(const Key('podcast_program_resident_badge_netease_dj:92002')), findsOneWidget);
+      expect(find.textContaining('听到 07:00'), findsOneWidget);
     },
   );
 }

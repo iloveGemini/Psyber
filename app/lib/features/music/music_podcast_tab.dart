@@ -387,9 +387,14 @@ class _PodcastRadioDetailPaneState extends State<PodcastRadioDetailPane> {
   Widget build(BuildContext context) {
     final colors = context.colors;
     return ListenableBuilder(
-      listenable: widget.controller.musicController,
+      listenable: Listenable.merge([
+        widget.controller.musicController,
+        widget.controller.identityNotifier,
+      ]),
       builder: (context, _) {
         final music = widget.controller.musicController;
+        final residentName =
+            widget.controller.identityNotifier.value.displayResidentName;
         final currentId = music.state.currentTrack?.id;
         final isLoggedIn = music.overview.neteaseAuth.isLoggedIn;
         return Column(
@@ -566,9 +571,32 @@ class _PodcastRadioDetailPaneState extends State<PodcastRadioDetailPane> {
                                 }
                                 final prog = _programs[idx];
                                 final isActive = currentId == prog.id;
+                                final resProg = prog.residentProgress;
+                                final userProg = prog.userProgress;
+                                final resNote = resProg?.note?.trim() ?? '';
+                                final userNote = userProg?.note?.trim() ?? '';
+                                final hasResStatus = resProg != null &&
+                                    (resProg.completed ||
+                                        resProg.positionSec > 0 ||
+                                        resNote.isNotEmpty);
+                                final resLabel = resProg == null
+                                    ? ''
+                                    : resProg.completed
+                                        ? '$residentName 已听'
+                                        : resProg.positionSec > 0
+                                            ? '$residentName 听到 ${formatMusicDuration(resProg.positionSec)}'
+                                            : '$residentName 有备忘';
+                                final metaText = [
+                                  if (prog.publishedAt != null && prog.publishedAt! > 0)
+                                    _formatPodcastDate(prog.publishedAt!),
+                                  if (prog.durationSec > 0)
+                                    formatMusicDuration(prog.durationSec),
+                                ].join(' · ');
+
                                 return ListTile(
+                                  key: Key('podcast_program_tile_${prog.id}'),
                                   dense: true,
-                                  contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(10),
                                   ),
@@ -602,18 +630,76 @@ class _PodcastRadioDetailPaneState extends State<PodcastRadioDetailPane> {
                                       color: isActive ? colors.accent : colors.inkDeep,
                                     ),
                                   ),
-                                  subtitle: Text(
-                                    [
-                                      if (prog.publishedAt != null && prog.publishedAt! > 0)
-                                        _formatPodcastDate(prog.publishedAt!),
-                                      if (prog.durationSec > 0)
-                                        formatMusicDuration(prog.durationSec),
-                                    ].join(' · '),
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: colors.inkQuiet,
-                                      fontFeatures: const [FontFeature.tabularFigures()],
-                                    ),
+                                  subtitle: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const SizedBox(height: 2),
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 4,
+                                        crossAxisAlignment: WrapCrossAlignment.center,
+                                        children: [
+                                          if (metaText.isNotEmpty)
+                                            Text(
+                                              metaText,
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                color: colors.inkQuiet,
+                                                fontFeatures: const [FontFeature.tabularFigures()],
+                                              ),
+                                            ),
+                                          if (hasResStatus)
+                                            _PodcastStatusPill(
+                                              key: Key('podcast_program_resident_badge_${prog.id}'),
+                                              label: resLabel,
+                                              completed: resProg.completed,
+                                              bgColor: resProg.completed
+                                                  ? colors.celadonWash
+                                                  : colors.accentSoft,
+                                              fgColor: resProg.completed
+                                                  ? colors.statusSuccess
+                                                  : colors.accent,
+                                            ),
+                                          if (userProg?.completed == true)
+                                            _PodcastStatusPill(
+                                              key: Key('podcast_program_user_badge_${prog.id}'),
+                                              label: '我已听',
+                                              completed: true,
+                                              bgColor: colors.letterSurface,
+                                              fgColor: colors.inkQuiet,
+                                            ),
+                                        ],
+                                      ),
+                                      if (resNote.isNotEmpty) ...[
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          '“$resNote”',
+                                          key: Key('podcast_program_resident_note_${prog.id}'),
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: colors.inkQuiet,
+                                            height: 1.35,
+                                          ),
+                                        ),
+                                      ],
+                                      if (userNote.isNotEmpty) ...[
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          '我：“$userNote”',
+                                          key: Key('podcast_program_user_note_${prog.id}'),
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: colors.inkQuiet,
+                                            height: 1.35,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
                                   trailing: IconButton(
                                     tooltip: '查看节目评论',
@@ -650,6 +736,50 @@ class _PodcastRadioDetailPaneState extends State<PodcastRadioDetailPane> {
           ],
         );
       },
+    );
+  }
+}
+
+class _PodcastStatusPill extends StatelessWidget {
+  const _PodcastStatusPill({
+    super.key,
+    required this.label,
+    required this.completed,
+    required this.bgColor,
+    required this.fgColor,
+  });
+
+  final String label;
+  final bool completed;
+  final Color bgColor;
+  final Color fgColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (completed) ...[
+            Icon(PhosphorIconsFill.checkCircle, size: 11, color: fgColor),
+            const SizedBox(width: 3),
+          ],
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w500,
+              color: fgColor,
+              height: 1.2,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
