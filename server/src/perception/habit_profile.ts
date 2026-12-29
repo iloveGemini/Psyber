@@ -5,7 +5,7 @@
  * - 强绑定 `perception.enabled && perception.habit.enabled`（默认关闭）；关闭时不计算、不落盘、不注入；
  * - 仅读取 `events` 与 `perception_events` 的时间戳/类型，绝不读取消息正文、窗口标题或载荷详情；
  * - 双窗口分桶：`workday` 默认回溯 21 天（样本 >= 7 天）、`offday` 默认回溯 56 天（样本 >= 5 天）；
- * - 防自我强化偏差：统计 `peakChatWindows` 与 `activeStartMin` 时，排除 Psyber 主动唤醒（`kind IN ('wake', 'wake_trigger')`）后 30 分钟内的用户首条回复；
+ * - 防自我强化偏差：统计 `peakChatWindows` 与 `activeStartMin` 时，排除 Psyber 用户可见主动唤醒（`role = 'assistant' AND kind = 'wake' AND content != '[SILENT]'`）后 30 分钟内的用户首条回复；
  * - 稳健统计与拒拟合闸门：本地 04:00 逻辑日界 + 中位数/IQR，跨度 > 180 分钟置 null；
  * - 纯客观中性措辞，绝不默认用户在上班。
  */

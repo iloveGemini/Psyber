@@ -3338,6 +3338,12 @@ class AppController {
     return deleted;
   }
 
+  Future<HabitProfileSummaryView?> recomputeHabitProfile() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.recomputeHabitProfile(profile);
+  }
+
   Future<void> respondToApproval({
     required String decision,
     String scope = 'once',

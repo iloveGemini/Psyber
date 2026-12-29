@@ -166,6 +166,8 @@ class FakePsyberApiClient implements PsyberApiClient {
   final List<Map<String, Object?>> resolvedAskUsers = <Map<String, Object?>>[];
   PerceptionLedgerView perceptionLedger = const PerceptionLedgerView();
   final List<String> clearedPerceptionScopes = <String>[];
+  int recomputeHabitCalls = 0;
+  Future<HabitProfileSummaryView?> Function()? onRecomputeHabit;
   final List<Map<String, dynamic>> reportedPerceptions = <Map<String, dynamic>>[];
   List<McpPresetView> mcpPresets = const [
     McpPresetView(
@@ -1672,6 +1674,17 @@ class FakePsyberApiClient implements PsyberApiClient {
       triggerCount: perceptionLedger.triggerCount,
     );
     return prevCount - remaining.length;
+  }
+
+  @override
+  Future<HabitProfileSummaryView?> recomputeHabitProfile(
+    ConnectionProfile profile,
+  ) async {
+    recomputeHabitCalls += 1;
+    if (onRecomputeHabit != null) {
+      return onRecomputeHabit!();
+    }
+    return perceptionLedger.habitProfile;
   }
 
   @override
@@ -7024,9 +7037,87 @@ void main() {
           of: find.byKey(const Key('perception_habit_profile_card')),
           matching: find.byType(Wrap),
         ),
-        findsNWidgets(2),
+        findsNWidgets(3),
       );
 
+      // 重算进行中禁用外层清空按钮；完成后直接采用接口返回的新画像（无需等额外 GET）；再验证 403 错误展示
+      final recomputeCompleter = Completer<HabitProfileSummaryView?>();
+      api.onRecomputeHabit = () => recomputeCompleter.future;
+      final refreshedProfile = HabitProfileSummaryView.tryFromJson({
+        'updatedAt': 1779200000000,
+        'timeZone': 'Asia/Shanghai',
+        'dataBasis': 'desk_and_chat',
+        'workday': {
+          'bucket': 'workday',
+          'windowDays': 42,
+          'minSampleDays': 7,
+          'sampleDays': 14,
+          'confidence': 'high',
+          'activeStartMin': {
+            'p25Min': 300,
+            'medianMin': 330,
+            'p75Min': 360,
+            'iqrMin': 60,
+            'rangeLabel': ['09:00', '10:00'],
+          },
+          'activeEndMin': null,
+          'peakChatWindows': [
+            {
+              'startLogicalMin': 1020,
+              'endLogicalMin': 1140,
+              'label': '21:00–23:00',
+              'hitRatio': 0.85,
+            },
+          ],
+        },
+        'offday': {
+          'bucket': 'offday',
+          'windowDays': 84,
+          'minSampleDays': 5,
+          'sampleDays': 3,
+          'confidence': 'insufficient',
+          'activeStartMin': null,
+          'activeEndMin': null,
+          'peakChatWindows': [],
+        },
+      });
+      await tester.tap(find.byKey(const Key('perception_habit_card_recompute_btn')));
+      await tester.pump();
+      expect(
+        tester.widget<OutlinedButton>(find.byKey(const Key('perception_clear_habit'))).onPressed,
+        isNull,
+      );
+      expect(
+        tester.widget<OutlinedButton>(find.byKey(const Key('perception_clear_all'))).onPressed,
+        isNull,
+      );
+      recomputeCompleter.complete(refreshedProfile);
+      await tester.pumpAndSettle();
+      expect(api.recomputeHabitCalls, 1);
+      expect(find.textContaining('09:00–10:00'), findsOneWidget);
+
+      api.onRecomputeHabit = () async => throw const ApiException(
+        statusCode: 403,
+        code: 'SOURCE_DISABLED',
+        message: '作息与互动节律基线（habit）未开启',
+      );
+      await tester.tap(find.byKey(const Key('perception_habit_card_recompute_btn')));
+      await tester.pumpAndSettle();
+      expect(api.recomputeHabitCalls, 2);
+      await tester.scrollUntilVisible(
+        find.text('作息与互动节律基线（habit）未开启'),
+        -120,
+        scrollable: perceptionScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('作息与互动节律基线（habit）未开启'), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('perception_habit_card_clear_btn')),
+        120,
+        scrollable: perceptionScrollable,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('perception_habit_card_clear_btn')));
       await tester.pumpAndSettle();
       expect(api.clearedPerceptionScopes, ['habit']);

@@ -2867,6 +2867,68 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
       expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("coding");
       expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(3);
       expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(23);
+
+      // 5) 纯影音段（从未写入 lastBusyEndedAt）在长时间空闲/锁屏后同样清理残留的连续计数
+      const mediaOnlyDataDir = path.join(os.tmpdir(), `psyber-media-clean-${crypto.randomUUID()}`);
+      const mediaOnlyClock = new VirtualClock(Date.UTC(2026, 11, 29, 2, 0, 0), "Asia/Shanghai");
+      const mediaOnlyToken = "tok-media-only";
+      const mediaOnlyRuntime = await bootPsyberRuntime({
+        dataDir: mediaOnlyDataDir,
+        clock: mediaOnlyClock,
+        chatModel: new MockChatModel(),
+        startHeartbeatTimer: false,
+        catchUpMissedBedtime: false,
+      });
+      try {
+        mediaOnlyRuntime.config.auth.devices.push({
+          deviceId: "mac-1",
+          deviceName: "Mac",
+          platform: "macos",
+          tokenHash: hashBearerToken(mediaOnlyToken),
+          createdAt: mediaOnlyClock.now(),
+          lastSeenAt: mediaOnlyClock.now(),
+        });
+        await saveConfig(mediaOnlyDataDir, mediaOnlyRuntime.config);
+        await mediaOnlyRuntime.app.request("/api/v1/settings", {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${mediaOnlyToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            perception: {
+              enabled: true,
+              desk: {
+                enabled: true,
+                localFallback: false,
+                pollIntervalSec: 60,
+                idleThresholdMin: 5,
+                streakGraceMin: 10,
+              },
+            },
+          }),
+        });
+        await mediaOnlyRuntime.perception.ingestDeskSample({
+          idleSec: 0,
+          locked: false,
+          appName: "IINA",
+        });
+        expect(mediaOnlyRuntime.perception.getSnapshot().desk?.dominantCategory).toBe("media");
+        expect(mediaOnlyRuntime.perception.getSnapshot().desk?.lastBusyEndedAt).toBeNull();
+        expect(mediaOnlyRuntime.perception.getSnapshot().desk?.streakStartedAt).not.toBeNull();
+
+        mediaOnlyClock.advance(31 * 60_000);
+        await mediaOnlyRuntime.perception.ingestDeskSample({
+          idleSec: 1860,
+          locked: true,
+          appName: null,
+        });
+        expect(mediaOnlyRuntime.perception.getSnapshot().desk?.streakStartedAt).toBeNull();
+        expect(mediaOnlyRuntime.perception.getSnapshot().desk?.streakCategoryCounts).toEqual({});
+      } finally {
+        await mediaOnlyRuntime.stop();
+        await fs.rm(mediaOnlyDataDir, { recursive: true, force: true });
+      }
     } finally {
       await runtime.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

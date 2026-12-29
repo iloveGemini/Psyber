@@ -109,6 +109,7 @@
 | `POST /api/v1/perception/report` | Ring 2 | 外部设备/客户端/快捷指令上报脱敏语义感知（支持 `place` / `phone` / `desk` / `music` / `routine` / `timezone` / `presence`（含端内 `activity`: `reading`/`listening`/`writing` 与 `activityDetail`） / `calendar_busy`；严格校验 `perception` 采集上限开关，硬拦截原始 GPS 坐标与日历明细字段，命中 Psyber 自设 `schedule.triggers` 时经统一护栏触发唤醒） |
 | `GET /api/v1/perception/ledger` | Ring 2 | 读取「透明感知账本」（支持 `?limit=N`，列出 `perception` 开关状态、Psyber此刻可见的全部余光快照、可选 `habitProfile` 作息/互动节律摘要、近期状态变化与触发器计数） |
 | `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（现行支持 `desk` / `place` / `phone` / `weather` / `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `habit` / `mobile` / `all`；擦除 `habit`/`all` 时同步清空画像缓存、重置冷却并记录清除水位以防旧时间戳立即重算；擦除权永久归用户） |
+| `POST /api/v1/perception/ledger/habit/recompute` | Ring 2 | 手动按当前算法从历史纯时间戳重新计算 `habitProfile`（须开启 `perception.enabled && perception.habit.enabled`；清除 `perception:habit_cleared_at` 水位并刷新缓存，保留当日触发冷却，返回 `{ ok, habitProfile }`） |
 | `GET /api/v1/pulse` | Ring 2 | 只读调试接口（Spec 06）：返回当前 `pulse` 配置、`<dataDir>/logs/pulse.jsonl` 最近 `limit` 条（默认 20，最大 100）脉冲门控判定记录与统计摘要（`total`/`passed`/`blocked`/`skipped`/`shadowPassed`/`replied`/`silent`/`errors`/`fallbacks`），严禁在主聊天 UI 暴露内部打分（NG-4） |
 | `GET /api/v1/backup/status` | Ring 1.5 | 查询本地 SQLite 日备份数量、云端加密快照清单、目标根目录与可写性（逐级向上探测首个存在祖先目录）、`lastRun` 及待重启生效的 `pendingRestore` 摘要 |
 | `POST /api/v1/backup/run` | Ring 1.5 | 手动执行一次云端加密快照与媒体增量镜像（`{ passphrase?, dryRun? }`；与本地热备/导出共享单飞锁，并发返 `409 BACKUP_IN_FLIGHT`） |

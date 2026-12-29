@@ -3115,6 +3115,29 @@ class PerceptionLedgerView {
   int countOf(String domain) => counts[domain] ?? 0;
   int get totalCount => counts.values.fold(0, (a, b) => a + b);
 
+  PerceptionLedgerView copyWith({
+    bool? enabled,
+    Map<String, bool>? sources,
+    Map<String, dynamic>? snapshot,
+    HabitProfileSummaryView? habitProfile,
+    bool clearHabitProfile = false,
+    Map<String, int>? counts,
+    List<PerceptionLedgerEntryView>? recentEvents,
+    int? triggerCount,
+    List<UnclassifiedDeskAppView>? unclassifiedDeskApps,
+  }) {
+    return PerceptionLedgerView(
+      enabled: enabled ?? this.enabled,
+      sources: sources ?? this.sources,
+      snapshot: snapshot ?? this.snapshot,
+      habitProfile: clearHabitProfile ? null : (habitProfile ?? this.habitProfile),
+      counts: counts ?? this.counts,
+      recentEvents: recentEvents ?? this.recentEvents,
+      triggerCount: triggerCount ?? this.triggerCount,
+      unclassifiedDeskApps: unclassifiedDeskApps ?? this.unclassifiedDeskApps,
+    );
+  }
+
   factory PerceptionLedgerView.fromJson(Map<String, dynamic> json) {
     final rawSources = json['sources'];
     final sources = <String, bool>{};

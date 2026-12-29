@@ -411,11 +411,14 @@ abstract class PsyberApiClient {
     int limit = 50,
   });
 
-  /// Ring 2：按域一键彻底擦除感知账本（desk / place / phone / weather / music / routine / ambient / presence / calendar_busy / mobile / all）。
+  /// Ring 2：按域一键彻底擦除感知账本（desk / place / phone / weather / music / routine / ambient / presence / calendar_busy / habit / mobile / all）。
   Future<int> clearPerceptionLedger(
     ConnectionProfile profile,
     String scope,
   );
+
+  /// Ring 2：清除 habit 清除水位并按当前算法从历史纯时间戳重新计算作息与互动节律基线（保留当日触发冷却）。
+  Future<HabitProfileSummaryView?> recomputeHabitProfile(ConnectionProfile profile);
 
   /// Ring 2：客户端主动上报已就地脱敏的伴生余光感知（POST /api/v1/perception/report）。
   Future<void> reportPerception(
@@ -2679,6 +2682,19 @@ class HttpPsyberApiClient implements PsyberApiClient {
       bearerToken: profile.token,
     );
     return (json['deletedCount'] as num?)?.toInt() ?? 0;
+  }
+
+  @override
+  Future<HabitProfileSummaryView?> recomputeHabitProfile(ConnectionProfile profile) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/perception/ledger/habit/recompute',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return HabitProfileSummaryView.tryFromJson(json['habitProfile']);
   }
 
   @override

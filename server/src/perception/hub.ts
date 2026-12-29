@@ -729,8 +729,11 @@ export class PerceptionHub {
               )
             : prev.activeStreakMin;
         lastBusyEndedAt = activeEndMs;
-      } else if (lastBusyEndedAt !== null && nowMs - lastBusyEndedAt > graceMs * 3) {
-        // 久未活跃则清掉历史连续计数
+      } else if (
+        (lastBusyEndedAt !== null && nowMs - lastBusyEndedAt > graceMs * 3) ||
+        (lastBusyEndedAt === null && lastActiveAt !== null && nowMs - lastActiveAt > graceMs * 3)
+      ) {
+        // 久未活跃（含纯影音段从未写入 lastBusyEndedAt）则清掉历史连续计数
         streakStartedAt = null;
         streakCategoryCounts = {};
       }
@@ -1689,6 +1692,36 @@ export class PerceptionHub {
     if (!isEmptyAfterClear) {
       this.deps.cursors.setCursor(CURSOR_HABIT_PROFILE, JSON.stringify(next));
     }
+    return next;
+  }
+
+  /**
+   * 清除 `perception:habit_cleared_at` 水位并按当前算法从历史纯时间戳立即重算画像（保留当日触发冷却，避免重复唤醒）。
+   * 先完成重算再清理水位与写入缓存，避免计算异常时提前抹掉用户的清除水位。
+   * 未开启 `perception.enabled && perception.habit.enabled` 时抛出 403 SOURCE_DISABLED。
+   */
+  recomputeHabitProfile(): HabitProfileSummary {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.habit.enabled) {
+      throw new PerceptionError("SOURCE_DISABLED", "作息与互动节律基线（habit）未开启", 403);
+    }
+    const nowMs = this.deps.clock.now();
+    const tz = this.deps.getConfig().timezone;
+    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+    const next = computeHabitProfile({
+      db: this.deps.db,
+      nowMs,
+      timeZone: tz,
+      region: cfg.ambient.region,
+      calendarOverrides,
+      workdayWindowDays: cfg.habit.workdayWindowDays,
+      offdayWindowDays: cfg.habit.offdayWindowDays,
+      minEventCreatedAtMs: null,
+    });
+    this.habitClearedAtMs = null;
+    this.cachedHabitProfile = next;
+    this.deps.cursors.setCursor(CURSOR_HABIT_CLEARED_AT, "");
+    this.deps.cursors.setCursor(CURSOR_HABIT_PROFILE, JSON.stringify(next));
     return next;
   }
 

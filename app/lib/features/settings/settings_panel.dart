@@ -8619,8 +8619,10 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
 
   PerceptionLedgerView? _ledger;
   bool _loadingLedger = false;
+  int _ledgerRequestSeq = 0;
   String? _ledgerError;
   bool _clearing = false;
+  bool _recomputingHabit = false;
   bool _shortcutHelpExpanded = false;
   String? _copiedHint;
 
@@ -8939,25 +8941,26 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
 
   Future<void> _loadLedger() async {
     if (_loadingLedger) return;
+    final reqSeq = ++_ledgerRequestSeq;
     setState(() {
       _loadingLedger = true;
       _ledgerError = null;
     });
     try {
       final res = await widget.controller.loadPerceptionLedger(limit: 30);
-      if (!mounted) return;
+      if (!mounted || reqSeq != _ledgerRequestSeq) return;
       setState(() {
         _ledger = res;
         _loadingLedger = false;
       });
     } on ApiException catch (e) {
-      if (!mounted) return;
+      if (!mounted || reqSeq != _ledgerRequestSeq) return;
       setState(() {
         _loadingLedger = false;
         _ledgerError = e.isEndpointUnavailable ? '当前服务端版本暂未开启透明感知账本' : e.message;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || reqSeq != _ledgerRequestSeq) return;
       setState(() {
         _loadingLedger = false;
         _ledgerError = '暂时无法读取感知账本';
@@ -8966,7 +8969,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
   }
 
   Future<void> _clearScope(String scope, String label) async {
-    if (_clearing) return;
+    if (_clearing || _recomputingHabit) return;
     if (scope == 'all') {
       final confirmed = await showDialog<bool>(
         context: context,
@@ -8996,7 +8999,10 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
     try {
       final deleted = await widget.controller.clearPerceptionLedger(scope);
       if (!mounted) return;
+      // 作废此前在途的账本 GET，防止旧快照覆盖刚清空的状态
+      _ledgerRequestSeq += 1;
       setState(() {
+        _loadingLedger = false;
         _clearing = false;
         _feedback = '已清空$label（移除 ${deleted ?? 0} 条记录）';
       });
@@ -9012,6 +9018,44 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
       setState(() {
         _clearing = false;
         _error = '擦除账本失败，请稍后重试';
+      });
+    }
+  }
+
+  Future<void> _recomputeHabit() async {
+    if (_recomputingHabit || _clearing) return;
+    setState(() {
+      _recomputingHabit = true;
+      _feedback = null;
+      _error = null;
+    });
+    try {
+      final nextProfile = await widget.controller.recomputeHabitProfile();
+      if (!mounted) return;
+      // 作废此前在途的账本 GET 并直接应用返回值，避免旧响应覆写或被 _loadingLedger 吞掉
+      _ledgerRequestSeq += 1;
+      setState(() {
+        _loadingLedger = false;
+        _recomputingHabit = false;
+        if (_ledger != null && nextProfile != null) {
+          _ledger = _ledger!.copyWith(habitProfile: nextProfile);
+        }
+        _feedback = '已重新纳入历史时间戳并计算作息与互动节律基线（保留当日触发冷却）';
+      });
+      if (_ledger == null || nextProfile == null) {
+        await _loadLedger();
+      }
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _recomputingHabit = false;
+        _error = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _recomputingHabit = false;
+        _error = '重算失败，请稍后重试';
       });
     }
   }
@@ -10076,7 +10120,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                     children: [
                       OutlinedButton(
                         key: const Key('perception_clear_desk'),
-                        onPressed: _clearing ? null : () => unawaited(_clearScope('desk', '桌面记录')),
+                        onPressed: _clearing || _recomputingHabit ? null : () => unawaited(_clearScope('desk', '桌面记录')),
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                           minimumSize: Size.zero,
@@ -10086,7 +10130,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       ),
                       OutlinedButton(
                         key: const Key('perception_clear_mobile'),
-                        onPressed: _clearing ? null : () => unawaited(_clearScope('mobile', '位置/手机/节律记录')),
+                        onPressed: _clearing || _recomputingHabit ? null : () => unawaited(_clearScope('mobile', '位置/手机/节律记录')),
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                           minimumSize: Size.zero,
@@ -10100,7 +10144,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       if (ledger.countOf('music') > 0)
                         OutlinedButton(
                           key: const Key('perception_clear_music'),
-                          onPressed: _clearing ? null : () => unawaited(_clearScope('music', '音乐记录')),
+                          onPressed: _clearing || _recomputingHabit ? null : () => unawaited(_clearScope('music', '音乐记录')),
                           style: OutlinedButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                             minimumSize: Size.zero,
@@ -10111,7 +10155,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       if (ledger.countOf('calendar_busy') > 0)
                         OutlinedButton(
                           key: const Key('perception_clear_calendar'),
-                          onPressed: _clearing ? null : () => unawaited(_clearScope('calendar_busy', '日程忙闲记录')),
+                          onPressed: _clearing || _recomputingHabit ? null : () => unawaited(_clearScope('calendar_busy', '日程忙闲记录')),
                           style: OutlinedButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                             minimumSize: Size.zero,
@@ -10122,7 +10166,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       if (ledger.countOf('ambient') > 0)
                         OutlinedButton(
                           key: const Key('perception_clear_ambient'),
-                          onPressed: _clearing ? null : () => unawaited(_clearScope('ambient', '环境记录')),
+                          onPressed: _clearing || _recomputingHabit ? null : () => unawaited(_clearScope('ambient', '环境记录')),
                           style: OutlinedButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                             minimumSize: Size.zero,
@@ -10132,7 +10176,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                         ),
                       OutlinedButton(
                         key: const Key('perception_clear_weather'),
-                        onPressed: _clearing ? null : () => unawaited(_clearScope('weather', '天气记录')),
+                        onPressed: _clearing || _recomputingHabit ? null : () => unawaited(_clearScope('weather', '天气记录')),
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                           minimumSize: Size.zero,
@@ -10143,7 +10187,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       if (ledger.habitProfile != null || ledger.countOf('habit') > 0)
                         OutlinedButton(
                           key: const Key('perception_clear_habit'),
-                          onPressed: _clearing ? null : () => unawaited(_clearScope('habit', '作息与互动节律基线')),
+                          onPressed: _clearing || _recomputingHabit ? null : () => unawaited(_clearScope('habit', '作息与互动节律基线')),
                           style: OutlinedButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                             minimumSize: Size.zero,
@@ -10153,7 +10197,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                         ),
                       OutlinedButton(
                         key: const Key('perception_clear_all'),
-                        onPressed: _clearing ? null : () => unawaited(_clearScope('all', '全部账本与日志')),
+                        onPressed: _clearing || _recomputingHabit ? null : () => unawaited(_clearScope('all', '全部账本与日志')),
                         style: OutlinedButton.styleFrom(
                           foregroundColor: colors.dangerInk,
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -10177,25 +10221,50 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          Row(
+                          Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 8,
+                            runSpacing: 4,
                             children: [
-                              Expanded(
-                                child: Text(
-                                  '作息与互动节律（统计推算）',
-                                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: colors.inkDeep),
-                                ),
+                              Text(
+                                '作息与互动节律（统计推算）',
+                                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: colors.inkDeep),
                               ),
-                              TextButton(
-                                key: const Key('perception_habit_card_clear_btn'),
-                                onPressed: _clearing
-                                    ? null
-                                    : () => unawaited(_clearScope('habit', '作息与互动节律基线')),
-                                style: TextButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                  minimumSize: Size.zero,
-                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                child: const Text('一键清除', style: TextStyle(fontSize: 11.5)),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Tooltip(
+                                    message: '清除此前删除水位，重新纳入历史纯时间戳计算（保留当日触发冷却）',
+                                    child: TextButton(
+                                      key: const Key('perception_habit_card_recompute_btn'),
+                                      onPressed: _clearing || _recomputingHabit
+                                          ? null
+                                          : () => unawaited(_recomputeHabit()),
+                                      style: TextButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      child: Text(
+                                        _recomputingHabit ? '重算中…' : '重算',
+                                        style: const TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    key: const Key('perception_habit_card_clear_btn'),
+                                    onPressed: _clearing || _recomputingHabit
+                                        ? null
+                                        : () => unawaited(_clearScope('habit', '作息与互动节律基线')),
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    child: const Text('一键清除', style: TextStyle(fontSize: 11.5)),
+                                  ),
+                                ],
                               ),
                             ],
                           ),

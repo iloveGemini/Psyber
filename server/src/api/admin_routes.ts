@@ -2817,6 +2817,24 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     return c.json({ ok: true, scope: rawScope, deletedCount: res.deletedCount });
   });
 
+  app.post("/api/v1/perception/ledger/habit/recompute", (c) => {
+    if (!deps.perception) {
+      return c.json({ error: { code: "PERCEPTION_UNAVAILABLE", message: "感知服务未就绪" } }, 503);
+    }
+    try {
+      const habitProfile = deps.perception.recomputeHabitProfile();
+      return c.json({ ok: true, habitProfile });
+    } catch (err) {
+      if (err instanceof PerceptionError) {
+        return c.json(
+          { error: { code: err.code, message: err.message } },
+          err.status as 400 | 403,
+        );
+      }
+      throw err;
+    }
+  });
+
   // Spec 06 · 周期脉冲唤醒门控只读调试日志（绝不进入主聊天 UI，供开发者离线回放与校准阈值）
   app.get("/api/v1/pulse", async (c) => {
     const rawLimit = Number(c.req.query("limit") ?? 20);

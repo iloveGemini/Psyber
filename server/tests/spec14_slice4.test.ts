@@ -811,6 +811,63 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
 
       const getAfter = (await (await app.request("/api/v1/perception/ledger")).json()) as any;
       expect(getAfter.habitProfile.workday.sampleDays).toBe(0);
+
+      // 重新产生当日冷却后调用 POST /recompute：恢复历史 8 天基线、清掉清除水位、且保留当日触发冷却
+      await env.hub.notifyUserActive("chat");
+      const stateBeforeRecompute = env.events.getCursor(CURSOR_HABIT_STATE);
+      expect(stateBeforeRecompute).toContain("2026-05-20");
+
+      const recomputeRes = await app.request("/api/v1/perception/ledger/habit/recompute", {
+        method: "POST",
+      });
+      expect(recomputeRes.status).toBe(200);
+      const recomputeJson = (await recomputeRes.json()) as any;
+      expect(recomputeJson.ok).toBe(true);
+      expect(recomputeJson.habitProfile.workday.sampleDays).toBe(8);
+      expect(env.events.getCursor(CURSOR_HABIT_CLEARED_AT)).toBe("");
+      expect(env.events.getCursor(CURSOR_HABIT_PROFILE)).toBeTruthy();
+      expect(env.events.getCursor(CURSOR_HABIT_STATE)).toBe(stateBeforeRecompute);
+
+      // 关闭 habit 后调 recompute 返回 403 SOURCE_DISABLED
+      env.setConfig({
+        ...env.getConfig(),
+        perception: {
+          ...env.getConfig().perception!,
+          habit: { ...env.getConfig().perception!.habit!, enabled: false },
+        },
+      });
+      const disabledRecompute = await app.request("/api/v1/perception/ledger/habit/recompute", {
+        method: "POST",
+      });
+      expect(disabledRecompute.status).toBe(403);
+
+      // 重新开启 habit 后清空，再关闭总开关 perception.enabled：recompute 必须返 403 且保留清除水位
+      env.setConfig({
+        ...env.getConfig(),
+        perception: {
+          ...env.getConfig().perception!,
+          habit: { ...env.getConfig().perception!.habit!, enabled: true },
+        },
+      });
+      const delAgain = await app.request("/api/v1/perception/ledger/habit", { method: "DELETE" });
+      expect(delAgain.status).toBe(200);
+      const clearedAtBeforeDisabled = env.events.getCursor(CURSOR_HABIT_CLEARED_AT);
+      expect(clearedAtBeforeDisabled).toBeTruthy();
+
+      env.setConfig({
+        ...env.getConfig(),
+        perception: {
+          ...env.getConfig().perception!,
+          enabled: false,
+          habit: { ...env.getConfig().perception!.habit!, enabled: true },
+        },
+      });
+      const masterDisabledRecompute = await app.request(
+        "/api/v1/perception/ledger/habit/recompute",
+        { method: "POST" },
+      );
+      expect(masterDisabledRecompute.status).toBe(403);
+      expect(env.events.getCursor(CURSOR_HABIT_CLEARED_AT)).toBe(clearedAtBeforeDisabled);
     } finally {
       await env.cleanup();
     }

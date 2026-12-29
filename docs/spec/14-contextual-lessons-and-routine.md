@@ -229,7 +229,7 @@ export interface RecallSituationContext {
    - **`workday` 桶**（普通工作日 + 调休补班日）：默认回溯过去 **`21` 天**，有效样本门槛 `>= 7` 天；
    - **`offday` 桶**（双休日 + 法定节假日）：单独使用更长回溯窗口 **`56` 天（8 周）**，有效样本门槛 **`>= 5` 天**（避免 21 天内仅 6 个周末导致休息日永远 `insufficient`）。
 2. **防自我强化偏差（排除主动唤醒引出的回复）**：
-   - 统计 `peakChatWindows` 与 `activeStartMin` 时，**排除位于 Psyber 主动唤醒消息（`kind IN ('wake', 'wake_trigger')`）之后 `30` 分钟内的用户首条回复**，防止系统主动搭话把该时段越推越“高频”。
+   - 统计 `peakChatWindows` 与 `activeStartMin` 时，**排除位于 Psyber 用户可见主动唤醒消息（`role = 'assistant' AND kind = 'wake' AND content != '[SILENT]'`）之后 `30` 分钟内的用户首条回复**，防止系统主动搭话把该时段越推越“高频”。
 3. **稳健统计与拒拟合闸门**：
    - 使用中位数与四分位距 `[p25, p75]`，以本地 `04:00` 为逻辑日界处理跨零点活跃；
    - 某项 IQR 跨度 `> 180` 分钟时该项置 `null`，宁缺毋滥。
