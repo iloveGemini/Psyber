@@ -658,44 +658,54 @@ export class PerceptionHub {
 
       if (continued && prev?.streakStartedAt !== null) {
         streakStartedAt = prev!.streakStartedAt;
-        if (prev!.state !== "active") {
-          pendingMediaSinceAt = null;
-          pendingNonMediaSinceAt = null;
-        }
         const prevIsMedia = prev!.dominantCategory === "media";
         const curIsMedia = category === "media";
 
-        if (!prevIsMedia && curIsMedia) {
-          // 工作/其他段中切到影音：满 3 分钟才切段，并把之前的非影音段定格到 lastBusyMin
-          const switchStart = pendingMediaSinceAt ?? inputMs;
-          if (nowMs - switchStart >= DESK_MEDIA_SPLIT_MS) {
-            const endedAt = Math.max(prev!.streakStartedAt!, switchStart);
-            lastBusyMin = Math.floor(Math.max(0, endedAt - prev!.streakStartedAt!) / 60_000);
-            lastBusyEndedAt = endedAt;
-            streakStartedAt = switchStart;
-            streakCategoryCounts = { media: 1 };
-            pendingMediaSinceAt = null;
-            pendingNonMediaSinceAt = null;
-          } else {
-            pendingMediaSinceAt = switchStart;
-            pendingNonMediaSinceAt = null;
-          }
-        } else if (prevIsMedia && !curIsMedia) {
-          // 影音段中切回工作/其他：满 3 分钟才切段（影音段本身不写入 lastBusyMin）
-          const switchStart = pendingNonMediaSinceAt ?? inputMs;
-          if (nowMs - switchStart >= DESK_MEDIA_SPLIT_MS) {
-            streakStartedAt = switchStart;
-            streakCategoryCounts = { [category]: 1 };
-            pendingMediaSinceAt = null;
-            pendingNonMediaSinceAt = null;
-          } else {
-            pendingNonMediaSinceAt = switchStart;
-            pendingMediaSinceAt = null;
-          }
-        } else {
+        if (prev!.state !== "active" && prevIsMedia !== curIsMedia) {
+          // 从 idle / locked 恢复且跨越影音边界：直接开启新段，保留已定格的 lastBusyMin/lastBusyEndedAt，
+          // 防止短暂休息后切到影音仍续接旧开发计时并在 3 分钟后虚抬 lastBusyMin
+          streakStartedAt = inputMs;
+          streakCategoryCounts = { [category]: 1 };
           pendingMediaSinceAt = null;
           pendingNonMediaSinceAt = null;
-          streakCategoryCounts[category] = (streakCategoryCounts[category] ?? 0) + 1;
+        } else {
+          if (prev!.state !== "active") {
+            pendingMediaSinceAt = null;
+            pendingNonMediaSinceAt = null;
+          }
+
+          if (!prevIsMedia && curIsMedia) {
+            // 工作/其他段中切到影音：满 3 分钟才切段，并把之前的非影音段定格到 lastBusyMin
+            const switchStart = pendingMediaSinceAt ?? inputMs;
+            if (nowMs - switchStart >= DESK_MEDIA_SPLIT_MS) {
+              const endedAt = Math.max(prev!.streakStartedAt!, switchStart);
+              lastBusyMin = Math.floor(Math.max(0, endedAt - prev!.streakStartedAt!) / 60_000);
+              lastBusyEndedAt = endedAt;
+              streakStartedAt = switchStart;
+              streakCategoryCounts = { media: 1 };
+              pendingMediaSinceAt = null;
+              pendingNonMediaSinceAt = null;
+            } else {
+              pendingMediaSinceAt = switchStart;
+              pendingNonMediaSinceAt = null;
+            }
+          } else if (prevIsMedia && !curIsMedia) {
+            // 影音段中切回工作/其他：满 3 分钟才切段（影音段本身不写入 lastBusyMin）
+            const switchStart = pendingNonMediaSinceAt ?? inputMs;
+            if (nowMs - switchStart >= DESK_MEDIA_SPLIT_MS) {
+              streakStartedAt = switchStart;
+              streakCategoryCounts = { [category]: 1 };
+              pendingMediaSinceAt = null;
+              pendingNonMediaSinceAt = null;
+            } else {
+              pendingNonMediaSinceAt = switchStart;
+              pendingMediaSinceAt = null;
+            }
+          } else {
+            pendingMediaSinceAt = null;
+            pendingNonMediaSinceAt = null;
+            streakCategoryCounts[category] = (streakCategoryCounts[category] ?? 0) + 1;
+          }
         }
       } else {
         streakStartedAt = inputMs;
@@ -714,7 +724,7 @@ export class PerceptionHub {
     } else {
       pendingMediaSinceAt = null;
       pendingNonMediaSinceAt = null;
-      // 从活跃转入 idle / locked 时定格刚刚结束的非影音忙碌时长（扣除已空闲时长或休眠断档）
+      // 从活跃转入 idle / locked 时定格刚刚结束的非影音忙碌时长（扣除已空闲时长或休眠断档，不复用含空闲等待的 prev.activeStreakMin）
       if (prev?.state === "active" && prev.dominantCategory !== "media") {
         const sampleGapExceeded =
           prev.lastActiveAt !== null && nowMs - prev.lastActiveAt > maxSampleGapMs;
@@ -723,19 +733,16 @@ export class PerceptionHub {
           prev.streakStartedAt !== null ? Math.max(prev.streakStartedAt, rawEndMs) : rawEndMs;
         lastBusyMin =
           prev.streakStartedAt !== null
-            ? Math.max(
-                prev.activeStreakMin,
-                Math.floor(Math.max(0, activeEndMs - prev.streakStartedAt) / 60_000),
-              )
+            ? Math.floor(Math.max(0, activeEndMs - prev.streakStartedAt) / 60_000)
             : prev.activeStreakMin;
         lastBusyEndedAt = activeEndMs;
-      } else if (
-        (lastBusyEndedAt !== null && nowMs - lastBusyEndedAt > graceMs * 3) ||
-        (lastBusyEndedAt === null && lastActiveAt !== null && nowMs - lastActiveAt > graceMs * 3)
-      ) {
-        // 久未活跃（含纯影音段从未写入 lastBusyEndedAt）则清掉历史连续计数
-        streakStartedAt = null;
-        streakCategoryCounts = {};
+      } else {
+        // 统一按真实最后活跃时间 lastActiveAt 清理，避免混合段（先工作后影音）被旧 lastBusyEndedAt 提前抹掉
+        const staleRefAt = lastActiveAt ?? lastBusyEndedAt;
+        if (staleRefAt !== null && nowMs - staleRefAt > graceMs * 3) {
+          streakStartedAt = null;
+          streakCategoryCounts = {};
+        }
       }
       activeStreakMin = 0;
     }
@@ -767,8 +774,13 @@ export class PerceptionHub {
     this.persistSnapshot();
 
     const signals: PerceptionSignalEvent[] = [];
+    // 仅在非影音段离桌/锁屏时附带上一段非影音忙碌时长，避免切到影音后锁屏把旧开发时长错配给 media
     const recentBusyMin =
-      lastBusyEndedAt !== null && nowMs - lastBusyEndedAt <= graceMs * 2 ? lastBusyMin : 0;
+      prev?.dominantCategory !== "media" &&
+      lastBusyEndedAt !== null &&
+      nowMs - lastBusyEndedAt <= graceMs * 2
+        ? lastBusyMin
+        : 0;
 
     const prevCallFresh = prev !== null && nowMs - prev.updatedAt <= maxSampleGapMs;
     const prevInCall = prevCallFresh && Boolean(prev?.inCall);
@@ -871,7 +883,7 @@ export class PerceptionHub {
           : (DESK_CATEGORY_LABELS[dominantCategory] ?? dominantCategory);
       const summary =
         dominantCategory === "media"
-          ? `影音娱乐已持续约 ${formatDurationMinutes(activeStreakMin)}（${catLabel}）`
+          ? `影音娱乐已持续约 ${formatDurationMinutes(activeStreakMin)}`
           : `连续使用电脑已约 ${formatDurationMinutes(activeStreakMin)}（主要为${catLabel}）`;
       signals.push({
         id: ulid(nowMs),
@@ -1957,6 +1969,7 @@ export class PerceptionHub {
           const catLabel = DESK_CATEGORY_LABELS[d.dominantCategory] ?? d.dominantCategory;
           const appTag = d.appName && !isPsyberSelfApp(d.appName) ? d.appName : null;
           if (d.dominantCategory === "media") {
+            const curCatLabel = DESK_CATEGORY_LABELS[d.category] ?? d.category;
             const mediaStr =
               d.activeStreakMin >= 10
                 ? `影音约 ${formatDurationMinutes(d.activeStreakMin)}`
@@ -1965,7 +1978,9 @@ export class PerceptionHub {
               appTag && d.category === "media"
                 ? appTag
                 : appTag
-                  ? `当前${DESK_CATEGORY_LABELS[d.category] ?? d.category} ${appTag}`
+                  ? d.category === "other"
+                    ? `当前 ${appTag}`
+                    : `当前${curCatLabel} ${appTag}`
                   : null;
             parts.push(mediaDetail ? `桌面：${mediaStr}（${mediaDetail}）` : `桌面：${mediaStr}`);
           } else {
@@ -1974,8 +1989,10 @@ export class PerceptionHub {
               ? catLabel
               : d.dominantCategory === "other"
                 ? appTag
-                : d.category !== d.dominantCategory && d.category !== "other"
-                  ? `主要为${catLabel} · 当前${curCatLabel} ${appTag}`
+                : d.category !== d.dominantCategory
+                  ? d.category === "other"
+                    ? `主要为${catLabel} · 当前 ${appTag}`
+                    : `主要为${catLabel} · 当前${curCatLabel} ${appTag}`
                   : `${catLabel} · ${appTag}`;
             const streakStr =
               d.activeStreakMin >= 10

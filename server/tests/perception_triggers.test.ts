@@ -2854,19 +2854,101 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
       const mediaStreak = mediaSigs.find((s) => s.eventType === "desk.active_streak");
       expect(mediaStreak?.minutes).toBe(10);
       expect(mediaStreak?.summary).toContain("影音娱乐已持续约 10 分钟");
+      expect(mediaStreak?.summary).not.toContain("（影音）");
       expect(mediaStreak?.summary).not.toContain("连续使用电脑");
       const mediaCtx = runtime.perception.renderContextLine({ activeChatRecent: false });
       expect(mediaCtx).toContain("桌面：影音约 10 分钟（IINA）");
       expect(mediaCtx).not.toContain("连续活跃");
 
-      // 4) 从影音切回 Cursor 满 3 分钟后重新开启一段 coding 计时；且影音段锁屏不抬高 lastBusyMin
-      clock.advance(60_000); // 10:46
+      // 3b) 影音段锁屏不抬高 lastBusyMin，且 desk.locked 不把上一段 coding 的 fromBusyMin 错配给 media
+      const lockDuringMedia = await runtime.perception.ingestDeskSample({
+        idleSec: 0,
+        locked: true,
+        appName: null,
+      });
+      const mediaLockSig = lockDuringMedia.find((s) => s.eventType === "desk.locked");
+      expect(mediaLockSig?.dominantCategory).toBe("media");
+      expect(mediaLockSig?.fromBusyMin).toBe(0);
+      expect(mediaLockSig?.summary).toBe("电脑刚锁屏");
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(23);
+
+      // 3c) 混合段（已有旧 lastBusyEndedAt）短暂空闲不超过 lastActiveAt + 3*grace 时不得被提前清空
+      clock.advance(21 * 60_000); // 11:06（距 10:24 lastBusyEndedAt 已超 30m，距 10:45 lastActiveAt 为 21m）
+      await runtime.perception.ingestDeskSample({
+        idleSec: 1260,
+        locked: true,
+        appName: null,
+      });
+      expect(runtime.perception.getSnapshot().desk?.streakStartedAt).not.toBeNull();
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("media");
+
+      // 恢复到新的 coding 段，随后验证：
+      // - 未分类应用（other）不渲染错配的「开发 · 应用名」
+      // - coding -> media 后短暂 idle 再回 media，不续接旧 coding 也不覆盖 lastBusyMin
+      clock.advance(10 * 60_000); // 11:16（距 10:45 已超 30m）
       await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
-      clock.advance(3 * 60_000); // 10:49
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(0);
+      for (let i = 0; i < 12; i++) {
+        clock.advance(60_000);
+        await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      }
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(12); // 11:28
+      await runtime.perception.ingestDeskSample({
+        idleSec: 0,
+        locked: false,
+        appName: "CustomUnclassifiedApp",
+        category: "other",
+      });
+      const otherCtx = runtime.perception.renderContextLine({ activeChatRecent: false });
+      expect(otherCtx).toContain("主要为开发 · 当前 CustomUnclassifiedApp");
+      expect(otherCtx).not.toContain("开发 · CustomUnclassifiedApp");
+
+      // 回到 Cursor（11:29），先验证转入 idle 时 lastBusyMin 不被空闲前等待虚抬（11:16–11:29 = 13m，而非含空闲的 17m）
+      clock.advance(60_000); // 11:29
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      clock.advance(4 * 60_000 + 50_000); // 11:33:50（idleSec=290，仍 active，lastActiveAt=11:29）
+      await runtime.perception.ingestDeskSample({ idleSec: 290, locked: false, appName: "Cursor" });
+      clock.advance(10_000); // 11:34（idleSec=300 -> idle）
+      await runtime.perception.ingestDeskSample({ idleSec: 300, locked: false, appName: "Cursor" });
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(13);
+
+      // 11:35（距 11:29 仅 6m <= 10m grace）从 idle 直接切到 IINA：立即开新影音段且不覆盖 lastBusyMin
+      clock.advance(60_000); // 11:35
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("media");
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(0);
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(13);
+      clock.advance(3 * 60_000); // 11:38
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("media");
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(3);
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(13);
+
+      // 4) 从影音切回 Cursor 满 3 分钟后重新开启一段 coding 计时，且 lastBusyMin 保持 13
+      clock.advance(60_000); // 11:39
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      clock.advance(3 * 60_000); // 11:42
       await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
       expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("coding");
       expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(3);
-      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(23);
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(13);
+
+      // 4b) coding 中切到 IINA 不满 3 分钟就锁屏，再解锁回 IINA 时不续接旧 coding 也不覆盖 lastBusyMin
+      clock.advance(60_000); // 11:43（pendingMediaSinceAt = 11:43）
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      clock.advance(60_000); // 11:44（锁屏定格 lastBusyMin = 5）
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: true, appName: null });
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(5);
+      clock.advance(60_000); // 11:45（解锁直回 IINA）
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("media");
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(0);
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(5);
+      clock.advance(3 * 60_000); // 11:48
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("media");
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(3);
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(5);
 
       // 5) 纯影音段（从未写入 lastBusyEndedAt）在长时间空闲/锁屏后同样清理残留的连续计数
       const mediaOnlyDataDir = path.join(os.tmpdir(), `psyber-media-clean-${crypto.randomUUID()}`);

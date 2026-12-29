@@ -276,8 +276,10 @@ export interface ComputeHabitProfileParams {
 interface DayAccumulator {
   /** 允许计入 activeStartMin 的活跃逻辑分钟（桌面活跃 + 排除主动唤醒 30m 首回后的用户消息） */
   startEligibleMins: number[];
-  /** 所有活跃逻辑分钟（用于 activeEndMin，含 desk.locked 收尾时刻） */
+  /** 真实活跃逻辑分钟（仅聊天与主动桌面事件；决定当天是否计入 sampleDays） */
   allActiveMins: number[];
+  /** 仅用于补齐已有活跃日 activeEndMin 的收尾时刻（如 active -> locked 的 desk.locked） */
+  endOnlyMins: number[];
   /** 排除主动唤醒 30m 首回后的用户聊天逻辑小时（0..23，用于 peakChatWindows） */
   chatLogicalHours: Set<number>;
   /** 每个逻辑小时的自主用户消息计数（用于滑动窗口同率平局破除，绝不读取正文） */
@@ -318,7 +320,8 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
     )
     .all(effectiveSinceMs, params.nowMs) as Array<{ role: string; kind: string; created_at: number }>;
 
-  // 2) 仅读取 perception_events(domain='desk') 的 event_type / created_at（绝不读 summary/payload）
+  // 2) 仅读取 perception_events(domain='desk') 的 event_type / created_at
+  //    （SQL 内仅比对 previousValue != 'idle' 以排除长时间空闲后的自动锁屏，绝不向 JS 返回 summary/payload）
   const deskRows = params.db
     .query(
       `SELECT event_type, created_at
@@ -326,6 +329,10 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
        WHERE domain = 'desk'
          AND created_at >= ?
          AND created_at <= ?
+         AND (
+           event_type != 'desk.locked'
+           OR (CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.previousValue'), '') ELSE '' END) != 'idle'
+         )
        ORDER BY created_at ASC`,
     )
     .all(effectiveSinceMs, params.nowMs) as Array<{ event_type: string; created_at: number }>;
@@ -337,6 +344,7 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
       acc = {
         startEligibleMins: [],
         allActiveMins: [],
+        endOnlyMins: [],
         chatLogicalHours: new Set(),
         chatHourMsgCounts: new Array<number>(24).fill(0),
       };
@@ -389,15 +397,15 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
     if (!isActive && !isEndOnly) continue;
     const { logicalDay, logicalMin } = toLogicalDayAndMin(row.created_at, params.timeZone);
     if (logicalDay >= todayLogicalDay) continue;
-    hasDeskSignal = true;
     const acc = ensureDay(logicalDay);
     if (isActive) {
+      hasDeskSignal = true;
       acc.startEligibleMins.push(logicalMin);
+      acc.allActiveMins.push(logicalMin);
+    } else {
+      acc.endOnlyMins.push(logicalMin);
     }
-    acc.allActiveMins.push(logicalMin);
   }
-
-  const dataBasis: HabitDataBasis = hasDeskSignal ? "desk_and_chat" : "chat_only";
 
   const buildBucket = (
     bucket: HabitBucketKey,
@@ -422,7 +430,12 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
       if (acc.startEligibleMins.length > 0) {
         startMins.push(Math.min(...acc.startEligibleMins));
       }
-      endMins.push(Math.max(...acc.allActiveMins));
+      if (acc.endOnlyMins.length > 0) {
+        hasDeskSignal = true;
+        endMins.push(Math.max(...acc.allActiveMins, ...acc.endOnlyMins));
+      } else {
+        endMins.push(Math.max(...acc.allActiveMins));
+      }
       if (acc.chatLogicalHours.size > 0) {
         chatHoursByDay.set(day, acc.chatLogicalHours);
         for (let h = 0; h < 24; h++) {
@@ -471,12 +484,26 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
     };
   };
 
+  const workday = buildBucket(
+    "workday",
+    workdayWindowDays,
+    HABIT_WORKDAY_MIN_SAMPLES,
+    workdayCutoffDay,
+  );
+  const offday = buildBucket(
+    "offday",
+    offdayWindowDays,
+    HABIT_OFFDAY_MIN_SAMPLES,
+    offdayCutoffDay,
+  );
+  const dataBasis: HabitDataBasis = hasDeskSignal ? "desk_and_chat" : "chat_only";
+
   return {
     updatedAt: params.nowMs,
     timeZone: params.timeZone,
     dataBasis,
-    workday: buildBucket("workday", workdayWindowDays, HABIT_WORKDAY_MIN_SAMPLES, workdayCutoffDay),
-    offday: buildBucket("offday", offdayWindowDays, HABIT_OFFDAY_MIN_SAMPLES, offdayCutoffDay),
+    workday,
+    offday,
   };
 }
 

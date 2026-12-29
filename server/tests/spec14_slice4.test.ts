@@ -906,7 +906,16 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
         // 晚间仅在 22:30 有 desk.locked，应补齐 activeEndMin；早晨 07:30 如有 desk.locked 不得拉早 activeStartMin
         env.insertDeskEvent("desk.locked", tsCN(d, "22:30"));
         env.insertDeskEvent("desk.locked", tsCN(d, "07:30"));
+        // 长时间 idle 后才自动锁屏（previousValue='idle'）的 desk.locked 不得拉晚 activeEndMin
+        env.db
+          .query(
+            `INSERT INTO perception_events (id, domain, event_type, summary, payload, source, created_at)
+             VALUES (?, 'desk', 'desk.locked', 'desk', '{"previousValue":"idle"}', 'client:macos', ?)`,
+          )
+          .run(`pe_idle_lock_${idx}`, tsCN(d, "23:45"));
       });
+      // 空白日（无任何聊天或主动桌面事件，仅一条 desk.locked）不得混入 sampleDays 或稀释高峰命中率
+      env.insertDeskEvent("desk.locked", tsCN("2026-05-05", "23:10"));
 
       const profile = computeHabitProfile({
         db: env.db,
@@ -916,13 +925,35 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
         workdayWindowDays: 21,
         offdayWindowDays: 56,
       });
+      expect(profile.workday.sampleDays).toBe(10);
       // peakChatWindows 应精准锁定 18:00–21:00，不把 09:00–12:00 / 12:00–15:00 平原段误标为高峰
       expect(profile.workday.peakChatWindows.map((w) => w.label)).toEqual(["18:00–21:00"]);
       expect(profile.workday.peakChatWindows[0]!.hitRatio).toBe(1);
-      // desk.locked 补齐收尾至 22:30，且不污染开始时间（不会变成 07:30）
+      // desk.locked 补齐收尾至 22:30（排除 23:45 idle 自动锁屏），且不污染开始时间（不会变成 07:30）
       expect(profile.workday.activeEndMin?.rangeLabel).toEqual(["22:30", "22:30"]);
       expect(profile.workday.activeStartMin).not.toBeNull();
       expect(profile.workday.activeStartMin!.medianMin).toBeGreaterThanOrEqual(5 * 60); // >= 09:00
+
+      // 若全窗口内没有任何活跃日、仅存在空白日 desk.locked，应保持 chat_only 且 sampleDays === 0
+      const lockedOnlyEnv = await setupEnv(tsCN("2026-05-20", "12:00"), {
+        enabled: true,
+        habit: { enabled: true, workdayWindowDays: 21, offdayWindowDays: 56 },
+      });
+      try {
+        lockedOnlyEnv.insertDeskEvent("desk.locked", tsCN("2026-05-19", "23:10"));
+        const lockedOnlyProfile = computeHabitProfile({
+          db: lockedOnlyEnv.db,
+          nowMs: lockedOnlyEnv.clock.now(),
+          timeZone: TZ,
+          region: "CN",
+          workdayWindowDays: 21,
+          offdayWindowDays: 56,
+        });
+        expect(lockedOnlyProfile.workday.sampleDays).toBe(0);
+        expect(lockedOnlyProfile.dataBasis).toBe("chat_only");
+      } finally {
+        await lockedOnlyEnv.cleanup();
+      }
     } finally {
       await env.cleanup();
     }
