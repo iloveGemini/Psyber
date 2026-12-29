@@ -307,7 +307,7 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
     }
   });
 
-  test("5. 中性偏离观察、habit.late_up（每晚限 1 次）与 habit.first_active（每日限 1 次）", async () => {
+  test("5. 中性偏离观察、habit.stay_up_late（每晚限 1 次）与 habit.first_active（每日限 1 次）", async () => {
     // 2026-05-20（周三）23:45，历史工作日通常 22:00 收尾
     const env = await setupEnv(tsCN("2026-05-20", "23:45"), {
       enabled: true,
@@ -343,14 +343,14 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
       expect(ctxLine).toContain("节律观察：已晚于平时最后活跃时段约 105 分钟");
       expect(ctxLine).not.toContain("上班");
 
-      // getSituationSignals 导出 habit.late_up 标签
+      // getSituationSignals 导出 habit.stay_up_late 标签
       const sit = env.hub.getSituationSignals({ activeChatRecent: false });
-      expect(sit.perceptionTags).toContain("habit.late_up");
+      expect(sit.perceptionTags).toContain("habit.stay_up_late");
 
-      // tickHabit 触发 1 次 habit.late_up，且同一逻辑日内不重复触发
+      // tickHabit 触发 1 次 habit.stay_up_late，且同一逻辑日内不重复触发
       const lateSigs1 = await env.hub.tickHabit();
       expect(lateSigs1.length).toBe(1);
-      expect(lateSigs1[0]!.eventType).toBe("habit.late_up");
+      expect(lateSigs1[0]!.eventType).toBe("habit.stay_up_late");
       expect(lateSigs1[0]!.minutes).toBe(105);
       expect(lateSigs1[0]!.category).toBe("coding");
 
@@ -366,7 +366,7 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
           triggers: [
             {
               id: "late_coding",
-              on: "habit.late_up",
+              on: "habit.stay_up_late",
               match: { minMinutes: 90, category: "coding" },
               note: "夜深了还在写代码",
             },
@@ -462,7 +462,8 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
         onScheduleUpdated: () => {},
       });
       expect(schedText).toContain("habit（作息与互动节律基线）");
-      expect(schedText).toContain("habit.late_up");
+      expect(schedText).toContain("habit.stay_up_late");
+      expect(schedText).toContain("熬夜/晚睡");
       expect(schedText).toContain("habit.unusually_quiet");
       expect(schedText).toContain("habit.first_active");
 
@@ -556,7 +557,7 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
         env.insertEvent({ role: "user", kind: "chat", at: tsCN(d, "22:00") });
       }
 
-      // (a) habit.late_up：23:00（+60m）发非 ephemeral 账本信号；23:55 -> 00:00（+120m）发 ephemeral 信号命中 minMinutes:120
+      // (a) habit.stay_up_late：23:00（+60m）发非 ephemeral 账本信号；23:55 -> 00:00（+120m）发 ephemeral 信号命中 minMinutes:120
       env.insertEvent({ role: "user", kind: "chat", at: tsCN("2026-05-20", "22:55") });
       const late60 = await env.hub.tickHabit();
       expect(late60.length).toBe(1);
@@ -572,8 +573,8 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
           alarms: [],
           dnd: [],
           triggers: [
-            { id: "late_60", on: "habit.late_up", match: { minMinutes: 60 }, cooldownMin: 30, note: "晚60" },
-            { id: "late_120", on: "habit.late_up", match: { minMinutes: 120 }, cooldownMin: 30, note: "晚120" },
+            { id: "late_60", on: "habit.stay_up_late", match: { minMinutes: 60 }, cooldownMin: 30, note: "晚60" },
+            { id: "late_120", on: "habit.stay_up_late", match: { minMinutes: 120 }, cooldownMin: 30, note: "晚120" },
             { id: "quiet_240", on: "habit.unusually_quiet", match: { minMinutes: 240 }, cooldownMin: 30, note: "静240" },
           ],
         },
@@ -598,7 +599,7 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
       expect(late120.length).toBe(1);
       expect(late120[0]!.ephemeral).toBe(true);
       expect(late120[0]!.minutes).toBe(120);
-      // 账本中 habit.late_up 仍只有 1 条记录
+      // 账本中 habit.stay_up_late 仍只有 1 条记录
       expect(env.hub.getLedger().counts.habit).toBe(1);
 
       const dec120 = evaluateMatchingTriggers({
@@ -954,6 +955,57 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
       } finally {
         await lockedOnlyEnv.cleanup();
       }
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test("13. 回归：当日早间已活跃、晚间高频窗连续静默满 180 分钟仍触发 habit.unusually_quiet，未满 180 分钟不触发", async () => {
+    const env = await setupEnv(tsCN("2026-05-20", "21:40"), {
+      enabled: true,
+      habit: { enabled: true, workdayWindowDays: 21, offdayWindowDays: 56 },
+    });
+    try {
+      const workdays = [
+        "2026-05-06",
+        "2026-05-07",
+        "2026-05-08",
+        "2026-05-11",
+        "2026-05-12",
+        "2026-05-13",
+        "2026-05-14",
+        "2026-05-15",
+      ];
+      for (const d of workdays) {
+        env.insertEvent({ role: "user", kind: "chat", at: tsCN(d, "08:30") });
+        env.insertEvent({ role: "user", kind: "chat", at: tsCN(d, "21:15") });
+      }
+
+      // 当日早间 08:30 与下午 18:00 均有活跃（距 21:40 已静默 220m >= 180m）
+      env.insertEvent({ role: "user", kind: "chat", at: tsCN("2026-05-20", "08:30") });
+      env.insertEvent({ role: "user", kind: "chat", at: tsCN("2026-05-20", "18:00") });
+
+      const ctxLine = env.hub.renderContextLine({ activeChatRecent: false });
+      expect(ctxLine).toContain("节律观察：平时此时段常有互动，已持续静默约 220 分钟");
+      expect(ctxLine).not.toContain("今日暂未见动静");
+
+      const sigs = await env.hub.tickHabit();
+      expect(sigs.length).toBe(1);
+      expect(sigs[0]!.eventType).toBe("habit.unusually_quiet");
+      expect(sigs[0]!.minutes).toBe(220);
+
+      // 若 20:00 有过活跃（距 21:40 仅 100m < 180m），则不触发
+      env.insertEvent({ role: "user", kind: "chat", at: tsCN("2026-05-20", "20:00") });
+      const devRecent = evaluateHabitDeviation({
+        profile: env.hub.getHabitProfile()!,
+        db: env.db,
+        snapshot: env.hub.getSnapshot(),
+        nowMs: env.clock.now(),
+        timeZone: TZ,
+        region: "CN",
+      });
+      expect(devRecent.unusuallyQuietWindow).toBeNull();
+      expect(devRecent.observationLine).toBeNull();
     } finally {
       await env.cleanup();
     }

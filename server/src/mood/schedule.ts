@@ -59,7 +59,7 @@ export const RESIDENT_TRIGGER_EVENTS = [
   "ambient.timezone_changed",
   "calendar.busy_started",
   "calendar.busy_ended",
-  "habit.late_up",
+  "habit.stay_up_late",
   "habit.unusually_quiet",
   "habit.first_active",
 ] as const;
@@ -286,7 +286,7 @@ const OPPOSING_TRIGGER_EVENTS: Readonly<
   "weather.changed": [],
   "routine.low_battery": [],
   "ambient.timezone_changed": [],
-  "habit.late_up": [],
+  "habit.stay_up_late": [],
   "habit.unusually_quiet": ["habit.first_active"],
   "habit.first_active": ["habit.unusually_quiet"],
 };
@@ -833,7 +833,7 @@ export function evaluateMatchingTriggers(opts: {
     }
 
     if (
-      rule.on === "habit.late_up" &&
+      rule.on === "habit.stay_up_late" &&
       lastFired !== undefined &&
       getHabitLogicalDay(lastFired, timeZone) === getHabitLogicalDay(nowMs, timeZone)
     ) {

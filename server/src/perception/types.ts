@@ -61,7 +61,7 @@ export type PerceptionSignalKind =
   | "ambient.timezone_changed"
   | "calendar.busy_started"
   | "calendar.busy_ended"
-  | "habit.late_up"
+  | "habit.stay_up_late"
   | "habit.unusually_quiet"
   | "habit.first_active";
 

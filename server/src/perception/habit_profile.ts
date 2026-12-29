@@ -38,7 +38,7 @@ export const HABIT_OFFDAY_MIN_SAMPLES = 5;
 export const HABIT_WAKE_BIAS_WINDOW_MS = 30 * 60_000;
 /** IQR 跨度超过 180 分钟则拒拟合置 null */
 export const HABIT_MAX_IQR_MIN = 180;
-/** 默认晚于 activeEndMin[1] 至少 60 分钟判定为 late_up */
+/** 默认晚于 activeEndMin[1] 至少 60 分钟判定为 stay_up_late */
 export const HABIT_DEFAULT_LATE_UP_MIN = 60;
 /** 晚睡触发与观察要求近 15 分钟内存在真实活跃 */
 export const HABIT_LATE_UP_ACTIVE_RECENT_MS = 15 * 60_000;
@@ -588,7 +588,7 @@ export interface HabitDeviationEvaluation {
   observationLine: string | null;
   /** 若晚于平时最后活跃时段 >= 60 分钟且近 15m 活跃，返回超出分钟数 */
   lateUpMin: number | null;
-  /** 若处于高频互动窗后半段且当日尚无互动/活跃，返回命中的高频窗 */
+  /** 若处于高频互动窗后半段且持续静默满 180 分钟，返回命中的高频窗 */
   unusuallyQuietWindow: HabitPeakWindow | null;
   /** 持续静默分钟数（仅当 unusuallyQuietWindow 命中时有效） */
   quietMin: number | null;
@@ -638,12 +638,11 @@ export function evaluateHabitDeviation(params: {
     }
   }
 
-  // 2) 处于高频互动窗后半段、当日尚无互动/活跃且持续静默满 180 分钟（与触发器门槛保持一致；跨时区 48h / 长时间出远门自动暂停）
+  // 2) 处于高频互动窗后半段且持续静默满 180 分钟（即使当日早些时候活跃过也允许评估；跨时区 48h / 长时间出远门自动暂停）
   let unusuallyQuietWindow: HabitPeakWindow | null = null;
   let quietMin: number | null = null;
   if (
     stats.peakChatWindows.length > 0 &&
-    !activity.hasActivityToday &&
     !isHabitQuietPaused(params.snapshot, params.nowMs)
   ) {
     const matchedWindow = stats.peakChatWindows.find((w) => {
@@ -666,7 +665,9 @@ export function evaluateHabitDeviation(params: {
   if (lateUpMin !== null) {
     observationLine = `节律观察：已晚于平时最后活跃时段约 ${lateUpMin} 分钟`;
   } else if (unusuallyQuietWindow !== null) {
-    observationLine = "节律观察：平时此时段常有互动，今日暂未见动静";
+    observationLine = activity.hasActivityToday
+      ? `节律观察：平时此时段常有互动，已持续静默约 ${quietMin} 分钟`
+      : "节律观察：平时此时段常有互动，今日暂未见动静";
   }
 
   return {
@@ -764,7 +765,7 @@ export function evaluateHabitRelativeSignals(params: {
   const signals: PerceptionSignalEvent[] = [];
   let stateChanged = false;
 
-  // 1) habit.late_up：首跨 60 分钟写 1 条账本事件；同逻辑日内分钟数增长时仅发 ephemeral 候选，
+  // 1) habit.stay_up_late：首跨 60 分钟写 1 条账本事件；同逻辑日内分钟数增长时仅发 ephemeral 候选，
   //    确保 Psyber 配置更高 match.minMinutes（如 120）仍可在达标时命中，而 schedule.ts 保证每规则每逻辑日最多响 1 次。
   if (dev.lateUpMin !== null) {
     const isFirstToday = nextState.lastLateUpLogicalDay !== dev.logicalDay;
@@ -784,7 +785,7 @@ export function evaluateHabitRelativeSignals(params: {
       signals.push({
         id: ulid(params.nowMs),
         domain: "habit",
-        eventType: "habit.late_up",
+        eventType: "habit.stay_up_late",
         summary: `已晚于平时最后活跃时段约 ${dev.lateUpMin} 分钟`,
         value: dev.bucket,
         minutes: dev.lateUpMin,
@@ -819,7 +820,7 @@ export function evaluateHabitRelativeSignals(params: {
         id: ulid(params.nowMs),
         domain: "habit",
         eventType: "habit.unusually_quiet",
-        summary: `平时 ${winKey} 常有互动，今日已持续静默约 ${dev.quietMin} 分钟`,
+        summary: `平时 ${winKey} 常有互动，已持续静默约 ${dev.quietMin} 分钟`,
         value: winKey,
         minutes: dev.quietMin,
         ...(sameWindow ? { ephemeral: true } : {}),

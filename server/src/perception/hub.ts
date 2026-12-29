@@ -1773,7 +1773,7 @@ export class PerceptionHub {
     return [sig];
   }
 
-  /** 周期评估 habit.late_up / habit.unusually_quiet 相对触发器 */
+  /** 周期评估 habit.stay_up_late / habit.unusually_quiet 相对触发器 */
   async tickHabit(): Promise<PerceptionSignalEvent[]> {
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.habit.enabled) return [];
@@ -2270,7 +2270,7 @@ export class PerceptionHub {
           region: cfg.ambient.region,
           calendarOverrides,
         });
-        if (dev.lateUpMin !== null) tags.add("habit.late_up");
+        if (dev.lateUpMin !== null) tags.add("habit.stay_up_late");
         if (dev.unusuallyQuietWindow !== null) tags.add("habit.unusually_quiet");
         habitObservationLine = dev.observationLine;
       }

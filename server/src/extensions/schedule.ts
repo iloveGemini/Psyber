@@ -147,7 +147,7 @@ export function formatScheduleView(deps: RegisterScheduleToolDeps): string {
     }
     if (p.habit.enabled) {
       enabledPerception.push("habit（作息与互动节律基线）");
-      availableTriggerEvents.push("habit.late_up", "habit.unusually_quiet", "habit.first_active");
+      availableTriggerEvents.push("habit.stay_up_late", "habit.unusually_quiet", "habit.first_active");
     }
   }
   out.push(
@@ -157,6 +157,11 @@ export function formatScheduleView(deps: RegisterScheduleToolDeps): string {
   );
   if (availableTriggerEvents.length > 0) {
     out.push(`当前可监听的感知事件：${availableTriggerEvents.join(" / ")}`);
+  }
+  if (p.enabled && p.habit.enabled) {
+    out.push(
+      "其中 habit 事件语义：habit.stay_up_late = 晚于平时收尾时段仍在活跃（熬夜/晚睡）；habit.unusually_quiet = 高频互动时段后半段持续静默满 3 小时；habit.first_active = 当日（04:00 起）首次活跃。",
+    );
   }
 
   out.push(

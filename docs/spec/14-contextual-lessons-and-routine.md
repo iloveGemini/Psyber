@@ -26,7 +26,7 @@
    - 尽量少让 Psyber 手写规则字段（对齐 NG-2）：索引层先从 `when_to_recall` 原文 **0-token 自动提取标签**做宽松候选拉取；仅当手写了结构化槽位时才执行严格「同字段内 OR / 跨字段间 AND」。
 5. **习惯画像严守 NG-6 隐私边界，与设备原始信号前缀分家**：
    - 统计推导出的作息/互动习惯属于新生成的「用户画像」，默认与感知总开关绑定，绝不偷偷默认开启，且必须在客户端**感知账本页面**直接展示并支持一键清除；
-   - 推导出的相对边沿信号统一使用 **`habit.*`** 前缀（`habit.late_up` / `habit.unusually_quiet` / `habit.first_active`），与手机快捷指令上报的原始事件 `routine.*` 彻底区分。
+   - 推导出的相对边沿信号统一使用 **`habit.*`** 前缀（`habit.stay_up_late` / `habit.unusually_quiet` / `habit.first_active`），与手机快捷指令上报的原始事件 `routine.*` 彻底区分。
 
 ---
 
@@ -165,7 +165,7 @@ export interface RecallSituationContext {
   timeLabel: string;             // 如 "周六 01:40（深夜 · 休息日）"
   activities: string[];          // 如 ["cowatch"] / ["listening"] / ["reading"] / ["writing"]
   perceptionSummary?: string | null;
-  perceptionTags?: string[];     // 如 ["desk.coding", "place.work", "weather.rain", "habit.late_up"]
+  perceptionTags?: string[];     // 如 ["desk.coding", "place.work", "weather.rain", "habit.stay_up_late"]
   mood?: LessonMood[];           // §3.3 枚举，零额外往返由当轮 Decision 高置信判定（仅用于 lessons/ 拉取）
   situation?: LessonSituation[]; // 同上
 }
@@ -237,7 +237,7 @@ export interface RecallSituationContext {
    - 画像记录 `dataBasis: "desk_and_chat" | "chat_only"`；
    - 仅当明显偏离基线时在 `<perception>` / `<pulse_snapshot>` 注入一句**纯客观中性陈述**（绝不默认对方在上班）：
      - 超过 `activeEndMin[1]` 至少 `60` 分钟且当前仍活跃 → `节律观察：已晚于平时最后活跃时段约 X 分钟`；
-     - 处于 `peakChatWindows` 后半段且当日尚无互动/活跃 → `节律观察：平时此时段常有互动，今日暂未见动静`。
+     - 处于 `peakChatWindows` 后半段且持续静默满 `180` 分钟（即使当日早些时候活跃过也允许评估）→ 当日尚无互动/活跃时为 `节律观察：平时此时段常有互动，今日暂未见动静`，当日曾活跃时为 `节律观察：平时此时段常有互动，已持续静默约 X 分钟`。
 
 ### 6.3 独立前缀 `habit.*` 相对触发器
 
@@ -245,7 +245,7 @@ export interface RecallSituationContext {
 
 | 事件名 | 触发条件与防抖护栏 | 支持的 `match` 参数 |
 | :--- | :--- | :--- |
-| `habit.late_up` | 对应桶 `activeEndMin` 有效，当前晚于 `activeEndMin[1]` 至少 `N` 分钟且近 15m 内有活跃；**每逻辑日（04:00 起）最多触发 1 次** | `minMinutes`（默认 60）、`category`（可选桌面类别） |
+| `habit.stay_up_late` | 对应桶 `activeEndMin` 有效，当前晚于 `activeEndMin[1]` 至少 `N` 分钟且近 15m 内有活跃；**每逻辑日（04:00 起）最多触发 1 次** | `minMinutes`（默认 60）、`category`（可选桌面类别） |
 | `habit.unusually_quiet` | 对应桶 `peakChatWindows` 有效，已过常规高频窗中点且持续静默满 `N` 分钟；**最近 48 小时内发生 `ambient.timezone_changed` 或当前位置长时间处于 `out`/`transit`（出远门）时自动暂停评估** | `minMinutes`（默认 180） |
 | `habit.first_active` | 当日（04:00 逻辑日界后）首次观测到活跃信号（桌面解锁/活跃或首条用户消息，兜底无快捷指令场景）；每日最多触发 1 次 | 无 |
 
@@ -294,4 +294,4 @@ export interface RecallSituationContext {
 - [x] **Slice 4（User Habit 0-Token 基线 + 客户端账本 UI + `habit.*` 触发器）**：
   - 新增 `server/src/perception/habit_profile.ts`（`workday` 21d / `offday` 56d≥5天、排除主动唤醒后 30m 回复、中位数+IQR、中性措辞、`dataBasis` 区分）；
   - 绑定 `perception.enabled` + `perception.habit.enabled`（默认关闭），在 `/api/v1/perception/ledger` 与 Flutter 感知账本页展示并支持一键清除；
-  - 在 `mood/schedule.ts` 与 `extensions/schedule.ts` 注册 `habit.late_up`（每晚限 1 次）、`habit.unusually_quiet`（跨时区/出远门暂停）、`habit.first_active` 并补齐单测。
+  - 在 `mood/schedule.ts` 与 `extensions/schedule.ts` 注册 `habit.stay_up_late`（每晚限 1 次）、`habit.unusually_quiet`（跨时区/出远门暂停）、`habit.first_active` 并补齐单测。

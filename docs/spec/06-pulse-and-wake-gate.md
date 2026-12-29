@@ -137,4 +137,4 @@
   - 复用 `core/open.md` 作为「未完挂念与想做的事」（`## 想做的事` + `## 未完挂念`），Gate 注入上限提至 `800` 字，同步对齐 `prompts/main.md`、`wake.md`、`reflect.md`、`_memory-schema.md` 与 `memory-radar.md`（避免跨周个人计划被误标过时）。
 - [x] **Spec 14 联动增强（公共节日拐点 + `habit.*` 相对触发器）**：
   - `<pulse_snapshot>` 复用 `PerceptionHub.renderContextLine()`，开启 `perception.habit.enabled` 且明显偏离作息/互动基线时附一句中性 `节律观察：...`，同时开启 `perception.ambient.enabled` 时在 `upcomingDates` 透传 `[公共节日]` 拐点预告；
-  - `schedule.triggers` 接入独立前缀 `habit.late_up`、`habit.unusually_quiet`（48h 跨时区或长时间 `out`/`transit` 自动暂停）与 `habit.first_active`（均零预设），`habit.unusually_quiet` 与 `habit.first_active` 互为对立事件并在用户已活跃时自动判陈旧跳过。
+  - `schedule.triggers` 接入独立前缀 `habit.stay_up_late`、`habit.unusually_quiet`（48h 跨时区或长时间 `out`/`transit` 自动暂停）与 `habit.first_active`（均零预设），`habit.unusually_quiet` 与 `habit.first_active` 互为对立事件并在用户已活跃时自动判陈旧跳过。
