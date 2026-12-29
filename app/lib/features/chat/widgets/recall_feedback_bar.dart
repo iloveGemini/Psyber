@@ -118,13 +118,16 @@ class _RecallFeedbackBarState extends State<RecallFeedbackBar> {
   }
 
   void _showFullContentDialog(RecallTraceItem item) {
-    final body = (item.fullContent != null && item.fullContent!.trim().isNotEmpty)
-        ? item.fullContent!.trim()
-        : item.excerpt.trim();
-    if (body.isEmpty) return;
+    final injected = item.excerpt.trim();
+    final full = (item.fullContent ?? '').trim();
+    if (injected.isEmpty && full.isEmpty) return;
     showDialog<void>(
       context: context,
-      builder: (_) => _RecallContentDialog(item: item, content: body),
+      builder: (_) => _RecallContentDialog(
+        item: item,
+        injectedContent: injected,
+        fullContent: full,
+      ),
     );
   }
 
@@ -406,7 +409,7 @@ class _RecallTraceRow extends StatelessWidget {
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
                       child: Text(
-                        item.isVerbatim ? '查看上下文' : '查看全文',
+                        item.isVerbatim ? '对比注入与原文' : '查看全文',
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w500,
@@ -432,16 +435,24 @@ class _RecallTraceRow extends StatelessWidget {
 class _RecallContentDialog extends StatelessWidget {
   const _RecallContentDialog({
     required this.item,
-    required this.content,
+    required this.injectedContent,
+    required this.fullContent,
   });
 
   final RecallTraceItem item;
-  final String content;
+  final String injectedContent;
+  final String fullContent;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
     final displayTitle = item.title.trim().isNotEmpty ? item.title.trim() : item.cardPath;
+    final showBoth = injectedContent.isNotEmpty &&
+        fullContent.isNotEmpty &&
+        injectedContent != fullContent;
+    final singleBody = injectedContent.isNotEmpty ? injectedContent : fullContent;
+    final fullSectionLabel = item.isVerbatim ? '原始上下文参考（未全部注入）' : '卡片全文参考';
+
     return AlertDialog(
       backgroundColor: colors.letterSurface,
       title: Column(
@@ -457,16 +468,67 @@ class _RecallContentDialog extends StatelessWidget {
         ],
       ),
       content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520, maxHeight: 420),
+        constraints: const BoxConstraints(maxWidth: 520, maxHeight: 460),
         child: SingleChildScrollView(
-          child: SelectableText(
-            content,
-            style: TextStyle(
-              fontSize: 13,
-              height: 1.55,
-              color: colors.inkDeep,
-            ),
-          ),
+          child: showBoth
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '实际注入给 Psyber 的内容',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: colors.mineralCanvas,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: colors.hairline),
+                      ),
+                      child: SelectableText(
+                        injectedContent,
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.55,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      fullSectionLabel,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    SelectableText(
+                      fullContent,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.55,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                  ],
+                )
+              : SelectableText(
+                  singleBody,
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.55,
+                    color: colors.inkDeep,
+                  ),
+                ),
         ),
       ),
       actions: [
