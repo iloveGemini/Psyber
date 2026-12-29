@@ -12,7 +12,8 @@ export type PerceptionDomain =
   | "routine"
   | "ambient"
   | "presence"
-  | "calendar_busy";
+  | "calendar_busy"
+  | "habit";
 
 export type PerceptionLedgerScope = PerceptionDomain | "mobile" | "all";
 
@@ -59,7 +60,10 @@ export type PerceptionSignalKind =
   | "routine.low_battery"
   | "ambient.timezone_changed"
   | "calendar.busy_started"
-  | "calendar.busy_ended";
+  | "calendar.busy_ended"
+  | "habit.late_up"
+  | "habit.unusually_quiet"
+  | "habit.first_active";
 
 export interface DeskSample {
   /** 系统键鼠无操作秒数（>= 0） */
@@ -280,6 +284,56 @@ export interface UnclassifiedDeskApp {
   lastSeenAt: number;
 }
 
+export type HabitBucketKey = "workday" | "offday";
+export type HabitDataBasis = "desk_and_chat" | "chat_only";
+export type HabitConfidence = "high" | "medium" | "low" | "insufficient";
+
+export interface HabitTimeRange {
+  /** 相对本地 04:00 逻辑日界的第 25 百分位分钟数（0..1439） */
+  p25Min: number;
+  /** 相对本地 04:00 逻辑日界的中位数分钟数（0..1439） */
+  medianMin: number;
+  /** 相对本地 04:00 逻辑日界的第 75 百分位分钟数（0..1439） */
+  p75Min: number;
+  /** 四分位距跨度（分钟）；> 180 时整项置 null */
+  iqrMin: number;
+  /** 人类可读区间 [p25, p75]，如 ["08:30", "09:45"] */
+  rangeLabel: [string, string];
+}
+
+export interface HabitPeakWindow {
+  /** 窗口起点（相对本地 04:00 逻辑分钟） */
+  startLogicalMin: number;
+  /** 窗口终点（相对本地 04:00 逻辑分钟） */
+  endLogicalMin: number;
+  /** 人类可读区间，如 "21:00–23:00" */
+  label: string;
+  /** 样本天命中比例（0..1） */
+  hitRatio: number;
+}
+
+export interface HabitBucketStats {
+  bucket: HabitBucketKey;
+  windowDays: number;
+  minSampleDays: number;
+  sampleDays: number;
+  confidence: HabitConfidence;
+  /** 典型开始活跃时段（IQR > 180 或样本不足时为 null） */
+  activeStartMin: HabitTimeRange | null;
+  /** 典型最后活跃时段（IQR > 180 或样本不足时为 null） */
+  activeEndMin: HabitTimeRange | null;
+  /** 高频互动时段窗（已排除主动唤醒后 30m 首条用户回复） */
+  peakChatWindows: HabitPeakWindow[];
+}
+
+export interface HabitProfileSummary {
+  updatedAt: number;
+  timeZone: string;
+  dataBasis: HabitDataBasis;
+  workday: HabitBucketStats;
+  offday: HabitBucketStats;
+}
+
 export interface PerceptionLedgerView {
   enabled: boolean;
   sources: {
@@ -292,8 +346,10 @@ export interface PerceptionLedgerView {
     ambient: boolean;
     presence: boolean;
     calendar_busy: boolean;
+    habit: boolean;
   };
   snapshot: PerceptionSnapshot;
+  habitProfile?: HabitProfileSummary | null;
   counts: Record<PerceptionDomain, number>;
   recentEvents: PerceptionLedgerEntry[];
   unclassifiedDeskApps?: UnclassifiedDeskApp[];

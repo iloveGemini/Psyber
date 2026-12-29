@@ -164,6 +164,7 @@ import {
   type NotificationPayload,
 } from "./notifications/hub.ts";
 import { buildAmbientPulseDates, loadCalendarOverridesSync } from "./perception/ambient.ts";
+import { isHabitQuietPaused } from "./perception/habit_profile.ts";
 import { HousePresenceTracker } from "./perception/house_presence.ts";
 import { PerceptionHub } from "./perception/hub.ts";
 import type {
@@ -2131,6 +2132,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       case "routine.bedtime_ready":
         if (snap.routine?.wokeUpAt && snap.routine.wokeUpAt > sig.at) return true;
         return !inSleepWindow && nowMs - sig.at > 15 * 60_000;
+      case "habit.unusually_quiet":
+        return (
+          Boolean(snap.desk && snap.desk.state === "active" && snap.desk.updatedAt > sig.at) ||
+          isHabitQuietPaused(snap, nowMs)
+        );
       default:
         return false;
     }
@@ -2335,6 +2341,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             signal.ephemeral &&
             (d.skipReason === "min_minutes_not_met" ||
               d.skipReason === "cooldown" ||
+              d.skipReason === "habit_once_per_logical_day" ||
               d.skipReason === "desk_away_shared_cooldown")
           )
         ) {
@@ -3818,6 +3825,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       const msgNow = clock.now();
       scheduleStore.clearPendingNotifications();
       scheduleStore.prunePendingTriggers(msgNow, (item) => item.signal.at > msgNow);
+      void perception.notifyUserActive("chat").catch(() => {});
       rescheduleAlarmTimer();
     },
     onSettingsUpdated: () => {

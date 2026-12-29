@@ -368,6 +368,9 @@ class FakePsyberApiClient implements PsyberApiClient {
       final calendarBusy = rawPerception['calendarBusy'] is Map
           ? Map<String, dynamic>.from(rawPerception['calendarBusy'] as Map)
           : const <String, dynamic>{};
+      final habit = rawPerception['habit'] is Map
+          ? Map<String, dynamic>.from(rawPerception['habit'] as Map)
+          : const <String, dynamic>{};
       final nextPerception = PerceptionSettings(
         enabled: rawPerception['enabled'] as bool? ?? cur.enabled,
         deskEnabled: desk['enabled'] as bool? ?? cur.deskEnabled,
@@ -404,6 +407,11 @@ class FakePsyberApiClient implements PsyberApiClient {
         presenceEnabled: presence['enabled'] as bool? ?? cur.presenceEnabled,
         calendarBusyEnabled:
             calendarBusy['enabled'] as bool? ?? cur.calendarBusyEnabled,
+        habitEnabled: habit['enabled'] as bool? ?? cur.habitEnabled,
+        habitWorkdayWindowDays:
+            (habit['workdayWindowDays'] as num?)?.toInt() ?? cur.habitWorkdayWindowDays,
+        habitOffdayWindowDays:
+            (habit['offdayWindowDays'] as num?)?.toInt() ?? cur.habitOffdayWindowDays,
         logEnabled: rawPerception['logEnabled'] as bool? ?? cur.logEnabled,
       );
       settings = SettingsSnapshot(
@@ -6845,6 +6853,184 @@ void main() {
       await tester.pumpAndSettle();
       expect(api.clearedPerceptionScopes, ['mobile']);
       expect(find.textContaining('到达：家'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Spec 14 Slice 4：窄屏下作息与互动节律卡片无溢出、支持开关/窗口步进/一键清除与模型钳制',
+    (tester) async {
+      // 1) 模型解析与窗口钳制
+      final parsedSettings = PerceptionSettings.fromJson({
+        'enabled': true,
+        'habit': {'enabled': true, 'workdayWindowDays': 5, 'offdayWindowDays': 120},
+      });
+      expect(parsedSettings.habitEnabled, isTrue);
+      expect(parsedSettings.habitWorkdayWindowDays, 14);
+      expect(parsedSettings.habitOffdayWindowDays, 90);
+      expect(parsedSettings.activeSourceCount, 1);
+
+      final parsedProfile = HabitProfileSummaryView.tryFromJson({
+        'updatedAt': 1795046400000,
+        'timeZone': 'Asia/Shanghai',
+        'dataBasis': 'desk_and_chat',
+        'workday': {
+          'bucket': 'workday',
+          'windowDays': 21,
+          'minSampleDays': 7,
+          'sampleDays': 12,
+          'confidence': 'medium',
+          'activeStartMin': {'rangeLabel': ['08:30', '09:45'], 'iqrMin': 75},
+          'activeEndMin': {'rangeLabel': ['22:15', '23:30'], 'iqrMin': 75},
+          'peakChatWindows': [
+            {'label': '21:00–23:00', 'hitRatio': 0.75},
+          ],
+        },
+        'offday': {
+          'bucket': 'offday',
+          'windowDays': 56,
+          'minSampleDays': 5,
+          'sampleDays': 3,
+          'confidence': 'insufficient',
+          'activeStartMin': null,
+          'activeEndMin': null,
+          'peakChatWindows': [],
+        },
+      });
+      expect(parsedProfile, isNotNull);
+      expect(parsedProfile!.dataBasis, 'desk_and_chat');
+      expect(parsedProfile.workday.activeStart?.text, '08:30–09:45');
+      expect(parsedProfile.workday.peakChatWindows.first.label, '21:00–23:00');
+      expect(parsedProfile.offday.confidence, 'insufficient');
+
+      // 2) 360px 窄屏直接呼出 showSettingsDialog：自动贴底圆角单栏且全页（含习惯卡片与快捷指令标题）零溢出
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
+      api.settings = SettingsSnapshot(
+        timezone: api.settings.timezone,
+        providers: api.settings.providers,
+        chatSlot: api.settings.chatSlot,
+        circadian: api.settings.circadian,
+        perception: const PerceptionSettings(
+          enabled: true,
+          habitEnabled: false,
+          habitWorkdayWindowDays: 42,
+          habitOffdayWindowDays: 84,
+        ),
+        desktopNotifyEnabled: true,
+        devices: api.settings.devices,
+      );
+      api.perceptionLedger = PerceptionLedgerView(
+        enabled: true,
+        sources: const {'habit': true},
+        habitProfile: parsedProfile,
+        counts: const {'habit': 2},
+      );
+
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'iPhone',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: TextButton(
+                  key: const Key('open_narrow_settings'),
+                  onPressed: () => unawaited(
+                    showSettingsDialog(
+                      ctx,
+                      controller: controller,
+                      initialSection: SettingsSection.perception,
+                    ),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('open_narrow_settings')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings_modal_dialog')), findsOneWidget);
+      final dialog = tester.widget<Dialog>(find.byKey(const Key('settings_modal_dialog')));
+      expect(dialog.alignment, Alignment.bottomCenter);
+
+      final perceptionScrollable = find
+          .descendant(
+            of: find.byKey(const Key('perception_settings_section')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('perception_habit_switch')),
+        120,
+        scrollable: perceptionScrollable,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('perception_habit_switch')));
+      await tester.pumpAndSettle();
+      expect(
+        ((api.settingsPatches.last['perception'] as Map)['habit'] as Map)['enabled'],
+        isTrue,
+      );
+
+      // 步进器对称性：42 -> + -> 45 -> - -> 42
+      await tester.scrollUntilVisible(
+        find.text('42天'),
+        120,
+        scrollable: perceptionScrollable,
+      );
+      await tester.pumpAndSettle();
+      final incButtons = find.byIcon(Icons.add_circle_outline_rounded);
+      final decButtons = find.byIcon(Icons.remove_circle_outline_rounded);
+      await tester.tap(incButtons.first);
+      await tester.pumpAndSettle();
+      expect(find.text('45天'), findsOneWidget);
+      await tester.tap(decButtons.first);
+      await tester.pumpAndSettle();
+      expect(find.text('42天'), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('perception_habit_profile_card')),
+        200,
+        scrollable: perceptionScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('作息与互动节律（统计推算）'), findsOneWidget);
+      expect(find.textContaining('08:30–09:45'), findsOneWidget);
+      expect(find.textContaining('21:00–23:00'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('perception_habit_profile_card')),
+          matching: find.byType(Wrap),
+        ),
+        findsNWidgets(2),
+      );
+
+      await tester.tap(find.byKey(const Key('perception_habit_card_clear_btn')));
+      await tester.pumpAndSettle();
+      expect(api.clearedPerceptionScopes, ['habit']);
+      expect(tester.takeException(), isNull);
     },
   );
 

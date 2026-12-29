@@ -531,6 +531,26 @@ function validatePerceptionPatch(patch: Partial<PerceptionConfig>): string | nul
       return "perception.calendarBusy.enabled 须为布尔值";
     }
   }
+  if (patch.habit !== undefined) {
+    if (!patch.habit || typeof patch.habit !== "object" || Array.isArray(patch.habit)) {
+      return "perception.habit 必须为对象";
+    }
+    if (patch.habit.enabled !== undefined && typeof patch.habit.enabled !== "boolean") {
+      return "perception.habit.enabled 须为布尔值";
+    }
+    if (
+      patch.habit.workdayWindowDays !== undefined &&
+      !isNumInRange(patch.habit.workdayWindowDays, 14, 45)
+    ) {
+      return "perception.habit.workdayWindowDays 须在 14..45 天之间";
+    }
+    if (
+      patch.habit.offdayWindowDays !== undefined &&
+      !isNumInRange(patch.habit.offdayWindowDays, 28, 90)
+    ) {
+      return "perception.habit.offdayWindowDays 须在 28..90 天之间";
+    }
+  }
   return null;
 }
 
@@ -2778,6 +2798,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       "ambient",
       "presence",
       "calendar_busy",
+      "habit",
       "mobile",
       "all",
     ]);
@@ -2786,7 +2807,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         {
           error: {
             code: "INVALID_SCOPE",
-            message: `不支持的擦除域「${rawScope}」，可选：desk / place / phone / weather / music / routine / ambient / presence / calendar_busy / mobile / all`,
+            message: `不支持的擦除域「${rawScope}」，可选：desk / place / phone / weather / music / routine / ambient / presence / calendar_busy / habit / mobile / all`,
           },
         },
         400,

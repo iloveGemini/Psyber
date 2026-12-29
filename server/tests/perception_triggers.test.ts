@@ -580,6 +580,7 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
         ambient: 0,
         presence: 0,
         calendar_busy: 0,
+        habit: 0,
       });
       expect(ledgerAfter.recentEvents).toEqual([]);
     } finally {

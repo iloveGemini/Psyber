@@ -219,7 +219,7 @@ export interface RecallSituationContext {
 - **开关绑定**：新增配置 `perception.habit.enabled`（默认 `false`），且**强依赖 `perception.enabled === true`**；即使用户有聊天记录，只要未显式开启感知总开关与习惯基线子开关，绝不计算、不存储、不注入任何作息/互动画像。
 - **客户端感知账本透明展示与擦除**：
   - `GET /api/v1/perception/ledger` 新增 `habitProfile` 摘要字段（展示工作日/休息日的样本天数、置信度、常规起止与高频时段，零具体对话内容）；
-  - Flutter 感知账本页面新增「作息与互动节律（统计推算）」卡片，支持用户直接查看并**一键清除**（`clearLedger("habit")` 或 `clearLedger("all")` 立即清空 `task_cursors` 中的画像缓存并重置触发冷却）。
+  - Flutter 感知账本页面新增「作息与互动节律（统计推算）」卡片，支持用户直接查看并**一键清除**（`clearLedger("habit")` 或 `clearLedger("all")` 立即清空 `task_cursors` 中的画像缓存、重置触发冷却，并写入 `perception:habit_cleared_at` 水位，此后基线仅统计清除时刻之后的新时间戳，避免旧数据立刻重算回来）。
 
 ### 6.2 滚动统计口径、防偏差与中性措辞
 
@@ -291,7 +291,7 @@ export interface RecallSituationContext {
   - `lesson_slots.ts` / `frontmatter.ts` / `memory/index.ts` 落地 `when_to_recall` 0-token 自动标签提取（仅宽松候选拉入、绝不参与跨字段 AND 拦截）与可选手写槽位（`when_activity` 归一化 `cinema -> cowatch`、`when_time`、`when_perception`、`when_mood`、`when_situation`）严格同字段 OR / 跨字段 AND 匹配；
   - `prompts/recall-gate.md`（v6）新增 `# lesson_relevance`、`# needs_memory` 隔离红线与 10 个枚举槽位双边判据；新增 §3.3 合成夹具（10 枚举 × ≥10 正例 + 4 组易混负例）与手动验收 CLI（`bun run eval:lesson-slots`）、按需单卡“带卡 vs 裸跑”对照 CLI（`bun run eval:lesson-ab`）及 `eval:recall-replay` `situation_hint_only` / `situation_hybrid` 变体（均支持部署者按需手动实跑，不进 CI）；
   - `recall.ts` / `direct.ts` / `perception/hub.ts` / `store/events.ts` 接入 `<lesson_situation>` 严格隔离（`needs_memory = false` 时 0 普通记忆误召回、零额外往返复用单次 Decision）、Segment 2 内部 `lesson_pin` 合并渲染（`<pinned_lesson>` 与首轮前缀字节一致保 KV Cache 与多厂商角色交替，聊天列表 / HTTP / `event_fts` / `verbatim` / 整理话单严格隐藏，reroll/软删联动），已支持 `recall.lessons.enabledMoods` / `enabledSituations` 枚举白名单配置；在部署者实跑 `bun run eval:lesson-slots` 完成真实模型 §3.3 精确率 ≥ 0.9 验收前，默认仍保持 `deliveryMode = "hint_only"`（验收通过后切至 `"hybrid"` 并按需填入达标白名单），已通过 `spec14_slice3.test.ts`（含 100 轮合成离线回放对照 `hybrid` vs `hint_only` 与 0% 安静轮误召回增量）验收。
-- [ ] **Slice 4（User Habit 0-Token 基线 + 客户端账本 UI + `habit.*` 触发器）**：
+- [x] **Slice 4（User Habit 0-Token 基线 + 客户端账本 UI + `habit.*` 触发器）**：
   - 新增 `server/src/perception/habit_profile.ts`（`workday` 21d / `offday` 56d≥5天、排除主动唤醒后 30m 回复、中位数+IQR、中性措辞、`dataBasis` 区分）；
   - 绑定 `perception.enabled` + `perception.habit.enabled`（默认关闭），在 `/api/v1/perception/ledger` 与 Flutter 感知账本页展示并支持一键清除；
   - 在 `mood/schedule.ts` 与 `extensions/schedule.ts` 注册 `habit.late_up`（每晚限 1 次）、`habit.unusually_quiet`（跨时区/出远门暂停）、`habit.first_active` 并补齐单测。

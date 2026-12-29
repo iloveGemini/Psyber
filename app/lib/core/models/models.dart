@@ -2783,6 +2783,9 @@ class PerceptionSettings {
     this.presenceEnabled = false,
     this.housePresenceEnabled = false,
     this.calendarBusyEnabled = false,
+    this.habitEnabled = false,
+    this.habitWorkdayWindowDays = 21,
+    this.habitOffdayWindowDays = 56,
     this.logEnabled = true,
   });
 
@@ -2810,6 +2813,9 @@ class PerceptionSettings {
   final bool presenceEnabled;
   final bool housePresenceEnabled;
   final bool calendarBusyEnabled;
+  final bool habitEnabled;
+  final int habitWorkdayWindowDays;
+  final int habitOffdayWindowDays;
   final bool logEnabled;
 
   int get activeSourceCount {
@@ -2824,6 +2830,7 @@ class PerceptionSettings {
     if (ambientEnabled) count += 1;
     if (presenceEnabled) count += 1;
     if (calendarBusyEnabled) count += 1;
+    if (habitEnabled) count += 1;
     return count;
   }
 
@@ -2857,6 +2864,9 @@ class PerceptionSettings {
         : const <String, dynamic>{};
     final calendarBusy = json['calendarBusy'] is Map
         ? Map<String, dynamic>.from(json['calendarBusy'] as Map)
+        : const <String, dynamic>{};
+    final habit = json['habit'] is Map
+        ? Map<String, dynamic>.from(json['habit'] as Map)
         : const <String, dynamic>{};
     final rawRegion = (ambient['region'] as String? ?? 'CN').trim().toUpperCase();
     final rawAppCats = desk['appCategories'];
@@ -2895,6 +2905,9 @@ class PerceptionSettings {
       presenceEnabled: presence['enabled'] == true,
       housePresenceEnabled: housePresence['enabled'] == true,
       calendarBusyEnabled: calendarBusy['enabled'] == true,
+      habitEnabled: habit['enabled'] == true,
+      habitWorkdayWindowDays: ((habit['workdayWindowDays'] as num?)?.toInt() ?? 21).clamp(14, 45),
+      habitOffdayWindowDays: ((habit['offdayWindowDays'] as num?)?.toInt() ?? 56).clamp(28, 90),
       logEnabled: json['logEnabled'] != false,
     );
   }
@@ -2958,11 +2971,132 @@ class UnclassifiedDeskAppView {
 }
 
 @immutable
+class HabitTimeRangeView {
+  const HabitTimeRangeView({
+    required this.startLabel,
+    required this.endLabel,
+    required this.iqrMin,
+  });
+
+  final String startLabel;
+  final String endLabel;
+  final int iqrMin;
+
+  String get text => '$startLabel–$endLabel';
+
+  static HabitTimeRangeView? tryFromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final labels = raw['rangeLabel'];
+    if (labels is! List || labels.length < 2) return null;
+    final s = (labels[0] as String? ?? '').trim();
+    final e = (labels[1] as String? ?? '').trim();
+    if (s.isEmpty || e.isEmpty) return null;
+    return HabitTimeRangeView(
+      startLabel: s,
+      endLabel: e,
+      iqrMin: (raw['iqrMin'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class HabitPeakWindowView {
+  const HabitPeakWindowView({required this.label, required this.hitRatio});
+
+  final String label;
+  final double hitRatio;
+
+  factory HabitPeakWindowView.fromJson(Map<String, dynamic> json) {
+    return HabitPeakWindowView(
+      label: (json['label'] as String? ?? '').trim(),
+      hitRatio: (json['hitRatio'] as num?)?.toDouble() ?? 0,
+    );
+  }
+}
+
+@immutable
+class HabitBucketStatsView {
+  const HabitBucketStatsView({
+    required this.bucket,
+    required this.windowDays,
+    required this.minSampleDays,
+    required this.sampleDays,
+    required this.confidence,
+    this.activeStart,
+    this.activeEnd,
+    this.peakChatWindows = const <HabitPeakWindowView>[],
+  });
+
+  final String bucket;
+  final int windowDays;
+  final int minSampleDays;
+  final int sampleDays;
+  final String confidence;
+  final HabitTimeRangeView? activeStart;
+  final HabitTimeRangeView? activeEnd;
+  final List<HabitPeakWindowView> peakChatWindows;
+
+  factory HabitBucketStatsView.fromJson(Map<String, dynamic> json) {
+    final rawPeaks = json['peakChatWindows'];
+    final peaks = rawPeaks is List
+        ? rawPeaks
+              .whereType<Map<dynamic, dynamic>>()
+              .map((e) => HabitPeakWindowView.fromJson(Map<String, dynamic>.from(e)))
+              .where((e) => e.label.isNotEmpty)
+              .toList(growable: false)
+        : const <HabitPeakWindowView>[];
+    return HabitBucketStatsView(
+      bucket: (json['bucket'] as String? ?? '').trim(),
+      windowDays: (json['windowDays'] as num?)?.toInt() ?? 21,
+      minSampleDays: (json['minSampleDays'] as num?)?.toInt() ?? 7,
+      sampleDays: (json['sampleDays'] as num?)?.toInt() ?? 0,
+      confidence: (json['confidence'] as String? ?? 'insufficient').trim(),
+      activeStart: HabitTimeRangeView.tryFromJson(json['activeStartMin']),
+      activeEnd: HabitTimeRangeView.tryFromJson(json['activeEndMin']),
+      peakChatWindows: peaks,
+    );
+  }
+}
+
+@immutable
+class HabitProfileSummaryView {
+  const HabitProfileSummaryView({
+    required this.updatedAt,
+    required this.timeZone,
+    required this.dataBasis,
+    required this.workday,
+    required this.offday,
+  });
+
+  final int updatedAt;
+  final String timeZone;
+  final String dataBasis;
+  final HabitBucketStatsView workday;
+  final HabitBucketStatsView offday;
+
+  static HabitProfileSummaryView? tryFromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final map = Map<String, dynamic>.from(raw);
+    final wd = map['workday'];
+    final od = map['offday'];
+    if (wd is! Map || od is! Map) return null;
+    return HabitProfileSummaryView(
+      updatedAt: (map['updatedAt'] as num?)?.toInt() ?? 0,
+      timeZone: (map['timeZone'] as String? ?? '').trim(),
+      dataBasis: (map['dataBasis'] as String? ?? 'chat_only').trim(),
+      workday: HabitBucketStatsView.fromJson(Map<String, dynamic>.from(wd)),
+      offday: HabitBucketStatsView.fromJson(Map<String, dynamic>.from(od)),
+    );
+  }
+}
+
+@immutable
 class PerceptionLedgerView {
   const PerceptionLedgerView({
     this.enabled = false,
     this.sources = const <String, bool>{},
     this.snapshot = const <String, dynamic>{},
+    this.habitProfile,
     this.counts = const <String, int>{},
     this.recentEvents = const <PerceptionLedgerEntryView>[],
     this.triggerCount = 0,
@@ -2972,6 +3106,7 @@ class PerceptionLedgerView {
   final bool enabled;
   final Map<String, bool> sources;
   final Map<String, dynamic> snapshot;
+  final HabitProfileSummaryView? habitProfile;
   final Map<String, int> counts;
   final List<PerceptionLedgerEntryView> recentEvents;
   final int triggerCount;
@@ -3020,6 +3155,7 @@ class PerceptionLedgerView {
       enabled: json['enabled'] == true,
       sources: sources,
       snapshot: snapshot,
+      habitProfile: HabitProfileSummaryView.tryFromJson(json['habitProfile']),
       counts: counts,
       recentEvents: recentEvents,
       triggerCount: (json['triggerCount'] as num?)?.toInt() ?? 0,

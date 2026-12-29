@@ -59,6 +59,9 @@ export const RESIDENT_TRIGGER_EVENTS = [
   "ambient.timezone_changed",
   "calendar.busy_started",
   "calendar.busy_ended",
+  "habit.late_up",
+  "habit.unusually_quiet",
+  "habit.first_active",
 ] as const;
 
 export type ResidentTriggerEventKind = (typeof RESIDENT_TRIGGER_EVENTS)[number];
@@ -283,6 +286,9 @@ const OPPOSING_TRIGGER_EVENTS: Readonly<
   "weather.changed": [],
   "routine.low_battery": [],
   "ambient.timezone_changed": [],
+  "habit.late_up": [],
+  "habit.unusually_quiet": ["habit.first_active"],
+  "habit.first_active": ["habit.unusually_quiet"],
 };
 
 export function pendingTriggerTtlMs(eventType: ResidentTriggerEventKind): number {
@@ -795,6 +801,15 @@ export interface TriggerMatchDecision {
 const DESK_AWAY_TRIGGER_TYPES = new Set<ResidentTriggerEventKind>(["desk.idle", "desk.locked"]);
 /** 离桌同类触发器（desk.idle 与 desk.locked）共享短冷却，避免“先空闲后锁屏”几分钟内背靠背双醒 */
 const DESK_AWAY_SHARED_COOLDOWN_MS = 60 * 60_000;
+/** 单个 habit.unusually_quiet 高频窗最长跨度 150m（3h 窗中点至窗末+60m），最小冷却 180m 防同窗双醒 */
+const HABIT_QUIET_MIN_WINDOW_COOLDOWN_MS = 180 * 60_000;
+
+function getHabitLogicalDay(epochMs: number, timeZone: string): string {
+  const dtStr = localDateTime(epochMs, timeZone); // YYYY-MM-DD HH:mm
+  const dayStr = dtStr.slice(0, 10);
+  const hh = Number(dtStr.slice(11, 13)) || 0;
+  return hh < 4 ? addCalendarDays(dayStr, -1) : dayStr;
+}
 
 export function evaluateMatchingTriggers(opts: {
   record: ResidentScheduleRecord | null;
@@ -817,7 +832,25 @@ export function evaluateMatchingTriggers(opts: {
       continue;
     }
 
-    if (lastFired !== undefined && nowMs - lastFired < rule.cooldownMin * 60_000) {
+    if (
+      rule.on === "habit.late_up" &&
+      lastFired !== undefined &&
+      getHabitLogicalDay(lastFired, timeZone) === getHabitLogicalDay(nowMs, timeZone)
+    ) {
+      decisions.push({
+        rule,
+        firedKey: key,
+        matched: false,
+        skipReason: "habit_once_per_logical_day",
+      });
+      continue;
+    }
+
+    const effectiveCooldownMs =
+      rule.on === "habit.unusually_quiet"
+        ? Math.max(rule.cooldownMin * 60_000, HABIT_QUIET_MIN_WINDOW_COOLDOWN_MS)
+        : rule.cooldownMin * 60_000;
+    if (lastFired !== undefined && nowMs - lastFired < effectiveCooldownMs) {
       decisions.push({ rule, firedKey: key, matched: false, skipReason: "cooldown" });
       continue;
     }

@@ -1947,6 +1947,15 @@ export interface PerceptionCalendarBusyConfig {
   enabled: boolean;
 }
 
+export interface PerceptionHabitConfig {
+  /** 0-token 本地作息/互动节律基线开关（默认 false；强绑定 perception.enabled） */
+  enabled: boolean;
+  /** 工作日桶回溯天数（14..45，默认 21） */
+  workdayWindowDays: number;
+  /** 休息日桶回溯天数（28..90，默认 56） */
+  offdayWindowDays: number;
+}
+
 /**
  * 伴生余光感知总配置（落盘于 <dataDir>/config.json 的 perception 节点）。
  * 严守 NG-6：默认全部关闭，由用户显式划定采集上限；系统绝不内置管家式自动提醒规则。
@@ -1965,6 +1974,8 @@ export interface PerceptionConfig {
   /** 纯可选的「同屋在场感」（独立于桌面监控总开关，仅限 Psyber 屋子内部：书架翻章/唱片机听歌/书桌动笔） */
   housePresence: PerceptionPresenceConfig;
   calendarBusy: PerceptionCalendarBusyConfig;
+  /** 0-token 本地作息/互动节律基线（强绑定 perception.enabled，仅读时间戳，绝不读正文） */
+  habit: PerceptionHabitConfig;
   /** 是否向 <dataDir>/logs/perception.jsonl 追加结构化调试日志（默认 true，超 2MB 自动轮转） */
   logEnabled: boolean;
 }
@@ -2009,6 +2020,11 @@ export const DEFAULT_PERCEPTION_CONFIG: PerceptionConfig = {
   },
   calendarBusy: {
     enabled: false,
+  },
+  habit: {
+    enabled: false,
+    workdayWindowDays: 21,
+    offdayWindowDays: 56,
   },
   logEnabled: true,
 };
@@ -2062,6 +2078,12 @@ export function mergePerceptionConfig(
     : undefined;
   const pCalendarBusy = isPlainRecord(p?.calendarBusy)
     ? (p!.calendarBusy as Partial<PerceptionCalendarBusyConfig>)
+    : undefined;
+  const bHabit = isPlainRecord(b?.habit)
+    ? (b!.habit as Partial<PerceptionHabitConfig>)
+    : undefined;
+  const pHabit = isPlainRecord(p?.habit)
+    ? (p!.habit as Partial<PerceptionHabitConfig>)
     : undefined;
 
   const rawRegion = pAmbient?.region ?? bAmbient?.region;
@@ -2233,6 +2255,35 @@ export function mergePerceptionConfig(
         bCalendarBusy?.enabled,
         pCalendarBusy?.enabled,
         DEFAULT_PERCEPTION_CONFIG.calendarBusy.enabled,
+      ),
+    },
+    habit: {
+      enabled: pickBool(bHabit?.enabled, pHabit?.enabled, DEFAULT_PERCEPTION_CONFIG.habit.enabled),
+      workdayWindowDays: Math.max(
+        14,
+        Math.min(
+          45,
+          Math.floor(
+            pickFinite(
+              bHabit?.workdayWindowDays,
+              pHabit?.workdayWindowDays,
+              DEFAULT_PERCEPTION_CONFIG.habit.workdayWindowDays,
+            ),
+          ),
+        ),
+      ),
+      offdayWindowDays: Math.max(
+        28,
+        Math.min(
+          90,
+          Math.floor(
+            pickFinite(
+              bHabit?.offdayWindowDays,
+              pHabit?.offdayWindowDays,
+              DEFAULT_PERCEPTION_CONFIG.habit.offdayWindowDays,
+            ),
+          ),
+        ),
       ),
     },
     logEnabled: pickBool(b?.logEnabled, p?.logEnabled, DEFAULT_PERCEPTION_CONFIG.logEnabled),

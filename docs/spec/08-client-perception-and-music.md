@@ -209,8 +209,9 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
 - `routine.woke_up` / `routine.bedtime_ready` / `routine.low_battery`
 - `ambient.timezone_changed`
 - `calendar.busy_started` / `calendar.busy_ended`
+- `habit.late_up` / `habit.unusually_quiet` / `habit.first_active`（由 Spec 14 Slice 4 纯时间戳统计基线驱动，需 `perception.enabled && perception.habit.enabled`）
 
-透明感知账本 `DELETE /api/v1/perception/ledger/:scope` 同步支持新作用域 `music` / `routine` / `ambient` / `presence` / `calendar_busy`（`all` 仍一键清空全部）。
+透明感知账本 `GET /api/v1/perception/ledger` 同步返回 `habitProfile` 摘要（工作日/休息日样本天数、置信度、常规起止与高频时段，Flutter 感知账本页展示「作息与互动节律（统计推算）」卡片并支持一键清除）；`DELETE /api/v1/perception/ledger/:scope` 同步支持新作用域 `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `habit`（`habit` 与 `all` 同时清空 `task_cursors` 中的画像缓存、重置触发冷却并记录 `perception:habit_cleared_at` 水位，防止开启状态下历史时间戳被立刻重算回来）。
 
 ---
 

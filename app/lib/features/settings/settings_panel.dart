@@ -57,7 +57,7 @@ extension SettingsSectionMeta on SettingsSection {
       };
 }
 
-/// 桌面端居中双栏设置弹层（不再占据主界面右侧抽屉）。
+/// 桌面端居中双栏设置弹层；窄屏（< 640px）自动转为贴底圆角面板并配合单栏导航，避免内容区被左侧栏挤压溢出。
 Future<void> showSettingsDialog(
   BuildContext context, {
   required AppController controller,
@@ -70,27 +70,43 @@ Future<void> showSettingsDialog(
     barrierColor: Colors.black.withValues(alpha: 0.28),
     builder: (dialogCtx) {
       final colors = dialogCtx.colors;
-      final size = MediaQuery.sizeOf(dialogCtx);
-      final dialogWidth = math.min(760.0, size.width - 48);
-      final dialogHeight = math.min(620.0, size.height * 0.84);
+      final media = MediaQuery.of(dialogCtx);
+      final size = media.size;
+      final isNarrow = size.width < 640;
+      final topInset = math.max(24.0, media.padding.top + 8);
+      final dialogWidth = isNarrow ? size.width : math.min(760.0, size.width - 48);
+      final dialogHeight = isNarrow
+          ? math.min(size.height * 0.9, math.max(0.0, size.height - topInset))
+          : math.min(620.0, size.height * 0.84);
 
       return Dialog(
         key: const Key('settings_modal_dialog'),
+        alignment: isNarrow ? Alignment.bottomCenter : Alignment.center,
         backgroundColor: colors.mineralCanvas,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+        insetPadding: isNarrow
+            ? EdgeInsets.only(top: topInset)
+            : const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: isNarrow
+              ? const BorderRadius.vertical(top: Radius.circular(18))
+              : BorderRadius.circular(16),
           side: BorderSide(color: colors.hairline),
         ),
         clipBehavior: Clip.antiAlias,
         child: SizedBox(
           width: dialogWidth,
           height: dialogHeight,
-          child: SettingsPanelContent(
-            controller: controller,
-            imagePicker: imagePicker,
-            initialSection: initialSection,
-            onClose: () => Navigator.of(dialogCtx).pop(),
+          child: SafeArea(
+            top: false,
+            left: isNarrow,
+            right: isNarrow,
+            bottom: isNarrow,
+            child: SettingsPanelContent(
+              controller: controller,
+              imagePicker: imagePicker,
+              initialSection: initialSection,
+              onClose: () => Navigator.of(dialogCtx).pop(),
+            ),
           ),
         ),
       );
@@ -348,79 +364,89 @@ class _SettingsPanelContentState extends State<SettingsPanelContent> {
   Widget build(BuildContext context) {
     final colors = context.colors;
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // 左侧固定分组导航
-        Container(
-          width: 184,
-          decoration: BoxDecoration(
-            color: colors.letterSurface,
-            border: Border(right: BorderSide(color: colors.hairline)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 18, 14, 14),
-                child: Text(
-                  '偏好与设置',
-                  style: PsyberTheme.editorialSerif.copyWith(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w500,
-                    color: colors.inkDeep,
-                  ),
-                ),
-              ),
-              Expanded(
-                child: ListView(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-                  children: [
-                    for (final section in SettingsSection.values)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: _NavRailTile(
-                          key: Key('settings_nav_${section.name}'),
-                          icon: section.icon,
-                          label: section.title,
-                          selected: _activeSection == section,
-                          onTap: () => setState(() => _activeSection = section),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        // 右侧独立内容区
-        Expanded(
-          child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isCompact = constraints.maxWidth < 560;
+        if (isCompact) {
+          return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SizedBox(
-                height: 54,
+                height: 50,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(22, 0, 12, 0),
+                  padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
                   child: Row(
                     children: [
-                      Text(
-                        _activeSection.title,
-                        style: PsyberTheme.editorialSerif.copyWith(
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.w500,
-                          color: colors.inkDeep,
+                      Expanded(
+                        child: Text(
+                          _activeSection.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: PsyberTheme.editorialSerif.copyWith(
+                            fontSize: 16.5,
+                            fontWeight: FontWeight.w500,
+                            color: colors.inkDeep,
+                          ),
                         ),
                       ),
-                      const Spacer(),
                       IconButton(
                         key: const Key('close_settings_button'),
                         icon: const Icon(PhosphorIconsLight.x, size: 19),
-                        tooltip: '关闭设置 (Esc)',
+                        tooltip: '关闭设置',
                         onPressed: widget.onClose,
                       ),
                     ],
                   ),
+                ),
+              ),
+              SizedBox(
+                height: 44,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
+                  itemCount: SettingsSection.values.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 6),
+                  itemBuilder: (context, index) {
+                    final section = SettingsSection.values[index];
+                    final selected = _activeSection == section;
+                    return Material(
+                      color: selected ? colors.accentSoft : colors.letterSurface,
+                      borderRadius: BorderRadius.circular(10),
+                      child: InkWell(
+                        key: Key('settings_nav_${section.name}'),
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => setState(() => _activeSection = section),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: selected ? colors.accentBorder : colors.hairline,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                section.icon,
+                                size: 14,
+                                color: selected ? colors.inkDeep : colors.inkQuiet,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                section.title,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                                  color: selected ? colors.inkDeep : colors.inkQuiet,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ),
               Divider(height: 1, color: colors.hairline),
@@ -434,9 +460,103 @@ class _SettingsPanelContentState extends State<SettingsPanelContent> {
                 ),
               ),
             ],
-          ),
-        ),
-      ],
+          );
+        }
+
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 左侧固定分组导航
+            Container(
+              width: 184,
+              decoration: BoxDecoration(
+                color: colors.letterSurface,
+                border: Border(right: BorderSide(color: colors.hairline)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 18, 14, 14),
+                    child: Text(
+                      '偏好与设置',
+                      style: PsyberTheme.editorialSerif.copyWith(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w500,
+                        color: colors.inkDeep,
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                      children: [
+                        for (final section in SettingsSection.values)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: _NavRailTile(
+                              key: Key('settings_nav_${section.name}'),
+                              icon: section.icon,
+                              label: section.title,
+                              selected: _activeSection == section,
+                              onTap: () => setState(() => _activeSection = section),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            // 右侧独立内容区
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(
+                    height: 54,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(22, 0, 12, 0),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _activeSection.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: PsyberTheme.editorialSerif.copyWith(
+                                fontSize: 16.5,
+                                fontWeight: FontWeight.w500,
+                                color: colors.inkDeep,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            key: const Key('close_settings_button'),
+                            icon: const Icon(PhosphorIconsLight.x, size: 19),
+                            tooltip: '关闭设置 (Esc)',
+                            onPressed: widget.onClose,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  Divider(height: 1, color: colors.hairline),
+                  Expanded(
+                    child: _SettingsSectionBody(
+                      key: ValueKey(_activeSection),
+                      section: _activeSection,
+                      controller: widget.controller,
+                      imagePicker: widget.imagePicker,
+                      onCloseSettings: widget.onClose,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -8469,6 +8589,9 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
   bool _presenceEnabled = false;
   bool _housePresenceEnabled = false;
   bool _calendarBusyEnabled = false;
+  bool _habitEnabled = false;
+  int _habitWorkdayWindowDays = 21;
+  int _habitOffdayWindowDays = 56;
   bool _logEnabled = true;
   Map<String, String> _deskAppCategories = <String, String>{};
 
@@ -8635,6 +8758,9 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
     _presenceEnabled = p.presenceEnabled;
     _housePresenceEnabled = p.housePresenceEnabled;
     _calendarBusyEnabled = p.calendarBusyEnabled;
+    _habitEnabled = p.habitEnabled;
+    _habitWorkdayWindowDays = p.habitWorkdayWindowDays;
+    _habitOffdayWindowDays = p.habitOffdayWindowDays;
     _logEnabled = p.logEnabled;
   }
 
@@ -8682,6 +8808,11 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
           'presence': {'enabled': _presenceEnabled},
           'housePresence': {'enabled': _housePresenceEnabled},
           'calendarBusy': {'enabled': _calendarBusyEnabled},
+          'habit': {
+            'enabled': _habitEnabled,
+            'workdayWindowDays': _habitWorkdayWindowDays,
+            'offdayWindowDays': _habitOffdayWindowDays,
+          },
           'logEnabled': _logEnabled,
         },
       });
@@ -8895,8 +9026,70 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
         'ambient' => '环境',
         'presence' => '在场',
         'calendar_busy' => '忙闲',
+        'habit' => '习惯',
         _ => domain,
       };
+
+  String _habitConfidenceLabel(String confidence) => switch (confidence) {
+        'high' => '高置信',
+        'medium' => '中置信',
+        'low' => '波动较大',
+        _ => '样本不足',
+      };
+
+  int _stepHabitWindowDays(int current, int delta, int min, int max) {
+    if (delta > 0) {
+      final next = ((current ~/ 7) + 1) * 7;
+      return next.clamp(min, max);
+    }
+    final next = ((current - 1) ~/ 7) * 7;
+    return next.clamp(min, max);
+  }
+
+  Widget _buildHabitBucketRow(BuildContext context, String title, HabitBucketStatsView stats) {
+    final colors = context.colors;
+    final startText = stats.activeStart?.text ?? '—';
+    final endText = stats.activeEnd?.text ?? '—';
+    final peaksText = stats.peakChatWindows.isEmpty
+        ? '暂无显著高频段'
+        : stats.peakChatWindows.map((w) => w.label).join('、');
+    const tabular = [FontFeature.tabularFigures()];
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.mineralCanvas,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                title,
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: colors.inkDeep),
+              ),
+              Text(
+                '近 ${stats.windowDays} 天有效样本 ${stats.sampleDays} 天 · ${_habitConfidenceLabel(stats.confidence)}',
+                style: TextStyle(fontSize: 11, color: colors.inkQuiet, fontFeatures: tabular),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            stats.confidence == 'insufficient'
+                ? '需至少 ${stats.minSampleDays} 天有效活跃样本后再建立基线。'
+                : '常规开始：$startText · 常规收尾：$endText · 高频互动：$peaksText',
+            style: TextStyle(fontSize: 11.5, color: colors.inkDeep, fontFeatures: tabular),
+          ),
+        ],
+      ),
+    );
+  }
 
   List<(String, String)> _buildSnapshotLines(PerceptionLedgerView ledger) {
     final lines = <(String, String)>[];
@@ -9705,6 +9898,86 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                   ),
                   Divider(height: 12, color: colors.hairline),
                   _QuietSwitchTile(
+                    key: const Key('perception_habit_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '本地作息与互动节律基线（0-token 统计）',
+                    subtitle: '仅统计互动与桌面时间戳（绝不读正文），分工作日/休息日推算常规活跃与高频时段；关闭时不计算、不落盘',
+                    value: _habitEnabled,
+                    onChanged: (v) {
+                      setState(() => _habitEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  if (_habitEnabled)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 2, 4, 6),
+                      child: Column(
+                        children: [
+                          _buildStepperRow(
+                            label: '工作日回溯窗口',
+                            valueText: '${_habitWorkdayWindowDays}天',
+                            onDec: _saving || _habitWorkdayWindowDays <= 14
+                                ? null
+                                : () {
+                                    setState(
+                                      () => _habitWorkdayWindowDays = _stepHabitWindowDays(
+                                        _habitWorkdayWindowDays,
+                                        -7,
+                                        14,
+                                        45,
+                                      ),
+                                    );
+                                    unawaited(_savePerception());
+                                  },
+                            onInc: _saving || _habitWorkdayWindowDays >= 45
+                                ? null
+                                : () {
+                                    setState(
+                                      () => _habitWorkdayWindowDays = _stepHabitWindowDays(
+                                        _habitWorkdayWindowDays,
+                                        7,
+                                        14,
+                                        45,
+                                      ),
+                                    );
+                                    unawaited(_savePerception());
+                                  },
+                          ),
+                          _buildStepperRow(
+                            label: '休息日回溯窗口',
+                            valueText: '${_habitOffdayWindowDays}天',
+                            onDec: _saving || _habitOffdayWindowDays <= 28
+                                ? null
+                                : () {
+                                    setState(
+                                      () => _habitOffdayWindowDays = _stepHabitWindowDays(
+                                        _habitOffdayWindowDays,
+                                        -7,
+                                        28,
+                                        90,
+                                      ),
+                                    );
+                                    unawaited(_savePerception());
+                                  },
+                            onInc: _saving || _habitOffdayWindowDays >= 90
+                                ? null
+                                : () {
+                                    setState(
+                                      () => _habitOffdayWindowDays = _stepHabitWindowDays(
+                                        _habitOffdayWindowDays,
+                                        7,
+                                        28,
+                                        90,
+                                      ),
+                                    );
+                                    unawaited(_savePerception());
+                                  },
+                          ),
+                        ],
+                      ),
+                    ),
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
                     key: const Key('perception_log_switch'),
                     contentPadding: const EdgeInsets.symmetric(vertical: 4),
                     title: '记录本地调试日志',
@@ -9867,6 +10140,17 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                         ),
                         child: Text('清天气 (${ledger.countOf('weather')})', style: const TextStyle(fontSize: 11.5)),
                       ),
+                      if (ledger.habitProfile != null || ledger.countOf('habit') > 0)
+                        OutlinedButton(
+                          key: const Key('perception_clear_habit'),
+                          onPressed: _clearing ? null : () => unawaited(_clearScope('habit', '作息与互动节律基线')),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: Text('清习惯 (${ledger.countOf('habit')})', style: const TextStyle(fontSize: 11.5)),
+                        ),
                       OutlinedButton(
                         key: const Key('perception_clear_all'),
                         onPressed: _clearing ? null : () => unawaited(_clearScope('all', '全部账本与日志')),
@@ -9880,6 +10164,54 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       ),
                     ],
                   ),
+                  if (ledger.habitProfile != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      key: const Key('perception_habit_profile_card'),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: colors.mineralCanvas,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: colors.hairline),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '作息与互动节律（统计推算）',
+                                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: colors.inkDeep),
+                                ),
+                              ),
+                              TextButton(
+                                key: const Key('perception_habit_card_clear_btn'),
+                                onPressed: _clearing
+                                    ? null
+                                    : () => unawaited(_clearScope('habit', '作息与互动节律基线')),
+                                style: TextButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: const Text('一键清除', style: TextStyle(fontSize: 11.5)),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            '依据：${ledger.habitProfile!.dataBasis == 'desk_and_chat' ? '桌面活跃 + 对话时间戳' : '仅对话时间戳'}（纯本地 0-token 统计，绝不读取正文）',
+                            style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                          ),
+                          const SizedBox(height: 8),
+                          _buildHabitBucketRow(context, '工作日', ledger.habitProfile!.workday),
+                          const SizedBox(height: 6),
+                          _buildHabitBucketRow(context, '休息日', ledger.habitProfile!.offday),
+                        ],
+                      ),
+                    ),
+                  ],
                   if (ledger.recentEvents.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     Divider(height: 1, color: colors.hairline),
@@ -9939,9 +10271,11 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                         color: colors.inkQuiet,
                       ),
                       const SizedBox(width: 6),
-                      Text(
-                        'iPhone 快捷指令接入（原生动作 10 秒配完 / HTTP 备用）',
-                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: colors.inkDeep),
+                      Expanded(
+                        child: Text(
+                          'iPhone 快捷指令接入（原生动作 10 秒配完 / HTTP 备用）',
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: colors.inkDeep),
+                        ),
                       ),
                     ],
                   ),

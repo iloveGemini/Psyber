@@ -30,6 +30,20 @@ import {
   sampleMacDesk,
 } from "./desk_mac.ts";
 import {
+  CURSOR_HABIT_CLEARED_AT,
+  CURSOR_HABIT_PROFILE,
+  CURSOR_HABIT_STATE,
+  EMPTY_HABIT_TRIGGER_STATE,
+  computeHabitProfile,
+  evaluateHabitDeviation,
+  evaluateHabitRelativeSignals,
+  loadCachedHabitProfile,
+  loadHabitClearedAt,
+  loadHabitTriggerState,
+  toLogicalDayAndMin,
+  type HabitTriggerState,
+} from "./habit_profile.ts";
+import {
   PerceptionError,
   type AmbientSnapshot,
   type CalendarBusySnapshot,
@@ -37,6 +51,7 @@ import {
   type DeskAppCategory,
   type DeskSample,
   type DeskSnapshot,
+  type HabitProfileSummary,
   type MusicSnapshot,
   type PerceptionDomain,
   type PerceptionLedgerEntry,
@@ -253,13 +268,19 @@ function normalizeCalendarWindows(
  * - 全量边沿与触发器判定写入 <dataDir>/logs/perception.jsonl 供离线调试；
  * - 账本独立存 perception_events，支持按域一键彻底擦除。
  */
+const HABIT_PROFILE_CACHE_TTL_MS = 6 * 3600_000;
+
 export class PerceptionHub {
   private snapshot: PerceptionSnapshot;
   private cachedWeatherGeo: ResolvedWeatherGeo | null = null;
   private unclassifiedDeskApps: Map<string, UnclassifiedDeskApp>;
+  private cachedHabitProfile: HabitProfileSummary | null = null;
+  private habitState: HabitTriggerState;
+  private habitClearedAtMs: number | null;
   private deskTimer: ReturnType<typeof setInterval> | null = null;
   private weatherTimer: ReturnType<typeof setInterval> | null = null;
   private calendarTimer: ReturnType<typeof setInterval> | null = null;
+  private habitTimer: ReturnType<typeof setInterval> | null = null;
   private deskInFlight = false;
   private weatherInFlight = false;
   private stopped = false;
@@ -268,6 +289,9 @@ export class PerceptionHub {
     this.snapshot = this.loadSnapshotFromCursor();
     this.cachedWeatherGeo = this.loadGeoFromCursor();
     this.unclassifiedDeskApps = this.loadUnclassifiedFromCursor();
+    this.cachedHabitProfile = loadCachedHabitProfile(this.deps.cursors.getCursor(CURSOR_HABIT_PROFILE));
+    this.habitState = loadHabitTriggerState(this.deps.cursors.getCursor(CURSOR_HABIT_STATE));
+    this.habitClearedAtMs = loadHabitClearedAt(this.deps.cursors.getCursor(CURSOR_HABIT_CLEARED_AT));
   }
 
   getConfig(): PerceptionConfig {
@@ -287,6 +311,7 @@ export class PerceptionHub {
     if (cfg.ambient.enabled) out.push("ambient");
     if (cfg.presence.enabled) out.push("presence");
     if (cfg.calendarBusy.enabled) out.push("calendar_busy");
+    if (cfg.habit.enabled) out.push("habit");
     return out;
   }
 
@@ -500,6 +525,13 @@ export class PerceptionHub {
       }, 60_000);
       this.calendarTimer.unref?.();
     }
+
+    if (cfg.habit.enabled) {
+      this.habitTimer = setInterval(() => {
+        void this.tickHabit().catch(() => {});
+      }, 5 * 60_000);
+      this.habitTimer.unref?.();
+    }
   }
 
   stopTimers(): void {
@@ -514,6 +546,10 @@ export class PerceptionHub {
     if (this.calendarTimer !== null) {
       clearInterval(this.calendarTimer);
       this.calendarTimer = null;
+    }
+    if (this.habitTimer !== null) {
+      clearInterval(this.habitTimer);
+      this.habitTimer = null;
     }
   }
 
@@ -814,6 +850,10 @@ export class PerceptionHub {
 
     if (signals.length > 0 && this.deps.onSignals) {
       await this.deps.onSignals(signals);
+    }
+    if (nextState === "active" && cfg.habit.enabled) {
+      const habitSignals = await this.notifyUserActive("desk");
+      if (habitSignals.length > 0) signals.push(...habitSignals);
     }
     return signals;
   }
@@ -1557,6 +1597,127 @@ export class PerceptionHub {
     return signals;
   }
 
+  /** 读取或按需重算 0-token 本地作息与互动节律基线（关闭总开关或 habit 开关时绝不计算、不落盘） */
+  getHabitProfile(opts?: { forceRefresh?: boolean }): HabitProfileSummary | null {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.habit.enabled) return null;
+    const nowMs = this.deps.clock.now();
+    const tz = this.deps.getConfig().timezone;
+    const cached = this.cachedHabitProfile;
+    const todayLogicalDay = toLogicalDayAndMin(nowMs, tz).logicalDay;
+    const cacheFresh =
+      !opts?.forceRefresh &&
+      cached !== null &&
+      nowMs >= cached.updatedAt &&
+      nowMs - cached.updatedAt < HABIT_PROFILE_CACHE_TTL_MS &&
+      cached.timeZone === tz &&
+      cached.workday.windowDays === cfg.habit.workdayWindowDays &&
+      cached.offday.windowDays === cfg.habit.offdayWindowDays &&
+      toLogicalDayAndMin(cached.updatedAt, tz).logicalDay === todayLogicalDay;
+    if (cacheFresh) return cached;
+
+    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+    const next = computeHabitProfile({
+      db: this.deps.db,
+      nowMs,
+      timeZone: tz,
+      region: cfg.ambient.region,
+      calendarOverrides,
+      workdayWindowDays: cfg.habit.workdayWindowDays,
+      offdayWindowDays: cfg.habit.offdayWindowDays,
+      minEventCreatedAtMs: this.habitClearedAtMs,
+    });
+    this.cachedHabitProfile = next;
+    const isEmptyAfterClear =
+      this.habitClearedAtMs !== null &&
+      next.workday.sampleDays === 0 &&
+      next.offday.sampleDays === 0;
+    if (!isEmptyAfterClear) {
+      this.deps.cursors.setCursor(CURSOR_HABIT_PROFILE, JSON.stringify(next));
+    }
+    return next;
+  }
+
+  /** 记录当日（04:00 逻辑日界后）首次观测到的活跃信号，触发 habit.first_active（每日最多 1 次） */
+  async notifyUserActive(source: "chat" | "desk" = "chat"): Promise<PerceptionSignalEvent[]> {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.habit.enabled) return [];
+    const nowMs = this.deps.clock.now();
+    const tz = this.deps.getConfig().timezone;
+    const { logicalDay } = toLogicalDayAndMin(nowMs, tz);
+    if (this.habitState.lastFirstActiveLogicalDay === logicalDay) return [];
+
+    this.habitState = { ...this.habitState, lastFirstActiveLogicalDay: logicalDay };
+    this.deps.cursors.setCursor(CURSOR_HABIT_STATE, JSON.stringify(this.habitState));
+
+    const sig: PerceptionSignalEvent = {
+      id: ulid(nowMs),
+      domain: "habit",
+      eventType: "habit.first_active",
+      summary: source === "desk" ? "今日首次观测到桌面活跃信号" : "今日首次观测到对话活跃信号",
+      value: source,
+      source: source === "desk" ? "habit_desk" : "habit_chat",
+      at: nowMs,
+    };
+    this.recordLedgerEvent(sig);
+    await this.appendDebugLog({
+      kind: "signal",
+      domain: sig.domain,
+      eventType: sig.eventType,
+      summary: sig.summary,
+      value: sig.value,
+      source: sig.source,
+    });
+    if (this.deps.onSignals) {
+      await this.deps.onSignals([sig]);
+    }
+    return [sig];
+  }
+
+  /** 周期评估 habit.late_up / habit.unusually_quiet 相对触发器 */
+  async tickHabit(): Promise<PerceptionSignalEvent[]> {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.habit.enabled) return [];
+    const profile = this.getHabitProfile();
+    if (!profile) return [];
+    const nowMs = this.deps.clock.now();
+    const tz = this.deps.getConfig().timezone;
+    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+    const { signals, nextState, stateChanged } = evaluateHabitRelativeSignals({
+      profile,
+      state: this.habitState,
+      db: this.deps.db,
+      snapshot: this.snapshot,
+      nowMs,
+      timeZone: tz,
+      region: cfg.ambient.region,
+      calendarOverrides,
+    });
+    if (stateChanged) {
+      this.habitState = nextState;
+      this.deps.cursors.setCursor(CURSOR_HABIT_STATE, JSON.stringify(this.habitState));
+    }
+    for (const sig of signals) {
+      this.recordLedgerEvent(sig);
+      if (!sig.ephemeral) {
+        await this.appendDebugLog({
+          kind: "signal",
+          domain: sig.domain,
+          eventType: sig.eventType,
+          summary: sig.summary,
+          value: sig.value,
+          minutes: sig.minutes,
+          category: sig.category,
+          source: sig.source,
+        });
+      }
+    }
+    if (signals.length > 0 && this.deps.onSignals) {
+      await this.deps.onSignals(signals);
+    }
+    return signals;
+  }
+
   /** 拉取一次天气并在出现显著剧变时发出 weather.changed 边沿事件 */
   async pollWeather(): Promise<PerceptionSignalEvent[]> {
     const cfg = this.getConfig();
@@ -1638,6 +1799,13 @@ export class PerceptionHub {
    * - 正在活跃对话且前台是 Psyber 自己时，不插播“正在用电脑”自引用废话。
    */
   renderContextLine(opts: { activeChatRecent: boolean }): string | null {
+    return this.buildContextLine(opts);
+  }
+
+  private buildContextLine(
+    opts: { activeChatRecent: boolean },
+    precomputedHabitObs?: string | null,
+  ): string | null {
     const cfg = this.getConfig();
     if (!cfg.enabled) return null;
     const nowMs = this.deps.clock.now();
@@ -1827,6 +1995,27 @@ export class PerceptionHub {
       );
     }
 
+    if (precomputedHabitObs !== undefined) {
+      if (precomputedHabitObs) parts.push(precomputedHabitObs);
+    } else if (cfg.habit.enabled) {
+      const profile = this.getHabitProfile();
+      if (profile) {
+        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+        const dev = evaluateHabitDeviation({
+          profile,
+          db: this.deps.db,
+          snapshot: this.snapshot,
+          nowMs,
+          timeZone: tz,
+          region: cfg.ambient.region,
+          calendarOverrides,
+        });
+        if (dev.observationLine) {
+          parts.push(dev.observationLine);
+        }
+      }
+    }
+
     if (parts.length === 0) return null;
     return `<perception>${parts.join(" · ")}</perception>`;
   }
@@ -1945,7 +2134,28 @@ export class PerceptionHub {
       if (w.temperatureC >= 33 || /热|高温|酷暑|heat/.test(cond)) tags.add("weather.hot");
     }
 
-    const line = this.renderContextLine(opts);
+    let habitObservationLine: string | null = null;
+    if (cfg.habit.enabled) {
+      const profile = this.getHabitProfile();
+      if (profile) {
+        const tz = this.deps.getConfig().timezone;
+        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+        const dev = evaluateHabitDeviation({
+          profile,
+          db: this.deps.db,
+          snapshot: this.snapshot,
+          nowMs,
+          timeZone: tz,
+          region: cfg.ambient.region,
+          calendarOverrides,
+        });
+        if (dev.lateUpMin !== null) tags.add("habit.late_up");
+        if (dev.unusuallyQuietWindow !== null) tags.add("habit.unusually_quiet");
+        habitObservationLine = dev.observationLine;
+      }
+    }
+
+    const line = this.buildContextLine(opts, habitObservationLine);
     const summary = line
       ? line.replace(/^<perception>|<\/perception>$/g, "").trim() || null
       : null;
@@ -1991,6 +2201,7 @@ export class PerceptionHub {
       ambient: 0,
       presence: 0,
       calendar_busy: 0,
+      habit: 0,
     };
     for (const r of countRows) {
       if (r.domain in counts) counts[r.domain] = r.n;
@@ -2040,8 +2251,10 @@ export class PerceptionHub {
         ambient: cfg.enabled && cfg.ambient.enabled,
         presence: cfg.enabled && cfg.presence.enabled,
         calendar_busy: cfg.enabled && cfg.calendarBusy.enabled,
+        habit: cfg.enabled && cfg.habit.enabled,
       },
       snapshot: this.getSnapshot(),
+      habitProfile: cfg.enabled && cfg.habit.enabled ? this.getHabitProfile() : null,
       counts,
       recentEvents,
       unclassifiedDeskApps,
@@ -2063,6 +2276,7 @@ export class PerceptionHub {
             "ambient",
             "presence",
             "calendar_busy",
+            "habit",
           ]
         : scope === "mobile"
           ? ["place", "phone", "routine"]
@@ -2074,6 +2288,7 @@ export class PerceptionHub {
       .run(...domains);
 
     for (const d of domains) {
+      if (d === "habit") continue;
       if (d === "calendar_busy") {
         this.snapshot.calendarBusy = null;
       } else {
@@ -2084,6 +2299,15 @@ export class PerceptionHub {
     if (scope === "desk" || scope === "all") {
       this.unclassifiedDeskApps.clear();
       this.persistUnclassified();
+    }
+    if (scope === "habit" || scope === "all") {
+      const clearedAt = this.deps.clock.now();
+      this.habitClearedAtMs = clearedAt;
+      this.cachedHabitProfile = null;
+      this.habitState = { ...EMPTY_HABIT_TRIGGER_STATE };
+      this.deps.cursors.setCursor(CURSOR_HABIT_PROFILE, "");
+      this.deps.cursors.setCursor(CURSOR_HABIT_STATE, "");
+      this.deps.cursors.setCursor(CURSOR_HABIT_CLEARED_AT, String(clearedAt));
     }
 
     if (scope === "all") {

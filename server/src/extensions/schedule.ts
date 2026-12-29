@@ -37,7 +37,7 @@ function formatTriggerSummary(t: ResidentTriggerRule): string {
   return parts.join(" ");
 }
 
-function formatScheduleView(deps: RegisterScheduleToolDeps): string {
+export function formatScheduleView(deps: RegisterScheduleToolDeps): string {
   const cfg = deps.getConfig();
   const c = mergeCircadianConfig(cfg.circadian);
   const p = mergePerceptionConfig(cfg.perception);
@@ -144,6 +144,10 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
     if (p.calendarBusy.enabled) {
       enabledPerception.push("calendar_busy（脱敏日程忙闲）");
       availableTriggerEvents.push("calendar.busy_started", "calendar.busy_ended");
+    }
+    if (p.habit.enabled) {
+      enabledPerception.push("habit（作息与互动节律基线）");
+      availableTriggerEvents.push("habit.late_up", "habit.unusually_quiet", "habit.first_active");
     }
   }
   out.push(

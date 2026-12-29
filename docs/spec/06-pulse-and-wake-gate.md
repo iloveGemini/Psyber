@@ -135,3 +135,6 @@
   - 新增双轨独处脉冲（`pulse.solitude` 配置 + `prompts/wake-gate.md` `# worth_solo_action` + 独立每日额度与冷却 + 静默无离线推送执行）；
   - `extensions/schedule.ts` & `mood/schedule.ts` 新增轻量增量临时闹钟 `addAlarm: { inMinutes?, at?, note, mode?: "chat" | "solitude" }`，支持 Psyber 随时拉醒自己或预约独处而不覆写既有 `daily`/`dnd`/`triggers`；
   - 复用 `core/open.md` 作为「未完挂念与想做的事」（`## 想做的事` + `## 未完挂念`），Gate 注入上限提至 `800` 字，同步对齐 `prompts/main.md`、`wake.md`、`reflect.md`、`_memory-schema.md` 与 `memory-radar.md`（避免跨周个人计划被误标过时）。
+- [x] **Spec 14 联动增强（公共节日拐点 + `habit.*` 相对触发器）**：
+  - `<pulse_snapshot>` 复用 `PerceptionHub.renderContextLine()`，开启 `perception.habit.enabled` 且明显偏离作息/互动基线时附一句中性 `节律观察：...`，同时开启 `perception.ambient.enabled` 时在 `upcomingDates` 透传 `[公共节日]` 拐点预告；
+  - `schedule.triggers` 接入独立前缀 `habit.late_up`、`habit.unusually_quiet`（48h 跨时区或长时间 `out`/`transit` 自动暂停）与 `habit.first_active`（均零预设），`habit.unusually_quiet` 与 `habit.first_active` 互为对立事件并在用户已活跃时自动判陈旧跳过。
