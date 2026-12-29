@@ -815,4 +815,59 @@ describe("Spec 14 Slice 4: User Habit 0-Token 基线、隐私边界与 habit.* �
       await env.cleanup();
     }
   });
+
+  test("12. 优化回归：全天高频用户改用 3h 滑动窗口+突出度筛选抓真高峰，且 desk.locked 仅补齐 activeEndMin", async () => {
+    const env = await setupEnv(tsCN("2026-05-20", "12:00"), {
+      enabled: true,
+      habit: { enabled: true, workdayWindowDays: 21, offdayWindowDays: 56 },
+    });
+    try {
+      const workdays = [
+        "2026-05-06",
+        "2026-05-07",
+        "2026-05-08",
+        "2026-05-11",
+        "2026-05-12",
+        "2026-05-13",
+        "2026-05-14",
+        "2026-05-15",
+        "2026-05-18",
+        "2026-05-19",
+      ];
+      // 模拟全天 12 小时（09:00..21:00）都在聊，且 18:00–21:00 为最稳真高峰（10/10 天）
+      // 其余小时约 6/10 天命中；若按旧算法从 09:00 左端硬切会劈开 18:00–21:00 并误报白天段
+      workdays.forEach((d, idx) => {
+        for (let h = 9; h <= 17; h++) {
+          if ((idx + h) % 10 < 6) {
+            env.insertEvent({ role: "user", kind: "chat", at: tsCN(d, `${String(h).padStart(2, "0")}:15`) });
+          }
+        }
+        // 真高峰 18:00, 19:00, 20:00（10/10 天命中）
+        env.insertEvent({ role: "user", kind: "chat", at: tsCN(d, "18:10") });
+        env.insertEvent({ role: "user", kind: "chat", at: tsCN(d, "19:10") });
+        env.insertEvent({ role: "user", kind: "chat", at: tsCN(d, "20:10") });
+        // 晚间仅在 22:30 有 desk.locked，应补齐 activeEndMin；早晨 07:30 如有 desk.locked 不得拉早 activeStartMin
+        env.insertDeskEvent("desk.locked", tsCN(d, "22:30"));
+        env.insertDeskEvent("desk.locked", tsCN(d, "07:30"));
+      });
+
+      const profile = computeHabitProfile({
+        db: env.db,
+        nowMs: env.clock.now(),
+        timeZone: TZ,
+        region: "CN",
+        workdayWindowDays: 21,
+        offdayWindowDays: 56,
+      });
+      // peakChatWindows 应精准锁定 18:00–21:00，不把 09:00–12:00 / 12:00–15:00 平原段误标为高峰
+      expect(profile.workday.peakChatWindows.map((w) => w.label)).toEqual(["18:00–21:00"]);
+      expect(profile.workday.peakChatWindows[0]!.hitRatio).toBe(1);
+      // desk.locked 补齐收尾至 22:30，且不污染开始时间（不会变成 07:30）
+      expect(profile.workday.activeEndMin?.rangeLabel).toEqual(["22:30", "22:30"]);
+      expect(profile.workday.activeStartMin).not.toBeNull();
+      expect(profile.workday.activeStartMin!.medianMin).toBeGreaterThanOrEqual(5 * 60); // >= 09:00
+    } finally {
+      await env.cleanup();
+    }
+  });
 });

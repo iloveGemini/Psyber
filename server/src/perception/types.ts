@@ -97,7 +97,11 @@ export interface DeskSnapshot {
   streakCategoryCounts: Partial<Record<DeskAppCategory, number>>;
   /** 本段连续活跃的主活动类别 */
   dominantCategory: DeskAppCategory;
-  /** 最近一次活跃时间戳 */
+  /** 非影音段内短暂切到 media 的起始时刻（连续 >= 3m 才切段，防查 1 分钟视频误打断开发） */
+  pendingMediaSinceAt?: number | null;
+  /** 影音段内短暂切到非 media 的起始时刻（连续 >= 3m 才切段，防回 1 分钟消息误打断追剧） */
+  pendingNonMediaSinceAt?: number | null;
+  /** 最近一次活跃时间戳（按真实最后键鼠输入时刻估算：nowMs - idleSec * 1000） */
   lastActiveAt: number | null;
   /** 最近一段完整活跃持续了多少分钟（供 locked / idle 的 fromBusyMin 判定） */
   lastBusyMin: number;

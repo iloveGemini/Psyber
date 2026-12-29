@@ -50,6 +50,12 @@ export const HABIT_TZ_CHANGE_PAUSE_MS = 48 * 3600_000;
 export const HABIT_EXTENDED_OUT_PAUSE_MS = 4 * 3600_000;
 const HABIT_PLACE_STALE_MS = 48 * 3600_000;
 const HABIT_DESK_ACTIVE_TYPES = new Set(["desk.unlocked", "desk.active_streak", "desk.call_started"]);
+/** 仅用于 activeEndMin（收尾时刻），绝不计入 activeStartMin 或“正在活跃”实时判定 */
+const HABIT_DESK_END_ONLY_TYPES = new Set(["desk.locked"]);
+/** 超过该小时数仍达基础门槛时视为全天高频活跃用户，启用相对中位数突出度筛选防切碎峰值 */
+const HABIT_ALL_DAY_ELIGIBLE_HOURS = 10;
+const HABIT_ALL_DAY_MIN_HIT_RATIO = 0.7;
+const HABIT_ALL_DAY_CONTRAST_MARGIN = 0.05;
 
 export interface HabitTriggerState {
   lastLateUpLogicalDay: string | null;
@@ -137,8 +143,17 @@ function computeTimeRange(values: number[]): HabitTimeRange | null {
   };
 }
 
+/**
+ * 计算高频互动时段窗：
+ * - 长度 < 3 的连续达标段保留整段（兼容集中单点/双点型作息）；
+ * - 长度 >= 3 的连续达标段改用 3 小时滑动窗口评估（避免从左端硬切劈开真正高峰）；
+ * - 若全天达标小时 >= 10（全天高频用户），启用突出度门槛 max(0.70, 达标小时中位命中率 + 0.05)，
+ *   防止把几乎整个白天都标成“高频段”导致 `habit.unusually_quiet` 误报；
+ * - 按命中率降序、消息计数降序、起点升序做非重叠贪心挑选，最多保留 3 段。
+ */
 function computePeakChatWindows(
   dayChatHours: Map<string, Set<number>>,
+  hourMsgCounts: readonly number[],
   sampleDays: number,
 ): HabitPeakWindow[] {
   if (sampleDays <= 0) return [];
@@ -150,26 +165,48 @@ function computePeakChatWindows(
     }
   }
 
-  const windows: HabitPeakWindow[] = [];
+  const eligibleRatios: number[] = [];
+  for (let h = 0; h < 24; h++) {
+    if ((hourHits[h] ?? 0) >= minHits) {
+      eligibleRatios.push((hourHits[h] ?? 0) / sampleDays);
+    }
+  }
+  if (eligibleRatios.length === 0) return [];
+
+  interface CandidateWindow {
+    startHour: number;
+    endHourExclusive: number;
+    rawRatio: number;
+    msgScore: number;
+  }
+
+  const candidates: CandidateWindow[] = [];
+  const pushCand = (startHour: number, endHourExclusive: number) => {
+    const width = endHourExclusive - startHour;
+    let hitsSum = 0;
+    let msgScore = 0;
+    for (let h = startHour; h < endHourExclusive; h++) {
+      hitsSum += hourHits[h] ?? 0;
+      msgScore += hourMsgCounts[h] ?? 0;
+    }
+    candidates.push({
+      startHour,
+      endHourExclusive,
+      rawRatio: hitsSum / (width * sampleDays),
+      msgScore,
+    });
+  };
+
   let runStart = -1;
-  const flush = (endHourExclusive: number) => {
+  const flushRun = (endHourExclusive: number) => {
     if (runStart < 0) return;
-    // 过长连续段按 3 小时切分，保持窗口有辨识度
-    let cur = runStart;
-    while (cur < endHourExclusive) {
-      const segEnd = Math.min(endHourExclusive, cur + 3);
-      let segHits = 0;
-      for (let h = cur; h < segEnd; h++) segHits += hourHits[h] ?? 0;
-      const avgRatio = Math.min(1, Number((segHits / ((segEnd - cur) * sampleDays)).toFixed(2)));
-      const startLogicalMin = cur * 60;
-      const endLogicalMin = segEnd * 60;
-      windows.push({
-        startLogicalMin,
-        endLogicalMin,
-        label: `${formatLogicalMin(startLogicalMin)}–${formatLogicalMin(endLogicalMin)}`,
-        hitRatio: avgRatio,
-      });
-      cur = segEnd;
+    const len = endHourExclusive - runStart;
+    if (len <= 3) {
+      pushCand(runStart, endHourExclusive);
+    } else {
+      for (let s = runStart; s + 3 <= endHourExclusive; s++) {
+        pushCand(s, s + 3);
+      }
     }
     runStart = -1;
   };
@@ -178,16 +215,50 @@ function computePeakChatWindows(
     if ((hourHits[h] ?? 0) >= minHits) {
       if (runStart < 0) runStart = h;
     } else {
-      flush(h);
+      flushRun(h);
     }
   }
-  flush(24);
+  flushRun(24);
 
-  // 优先保留命中率最高的最多 3 个窗口，再按时间顺序排列
-  return windows
-    .sort((a, b) => b.hitRatio - a.hitRatio || a.startLogicalMin - b.startLogicalMin)
-    .slice(0, 3)
-    .sort((a, b) => a.startLogicalMin - b.startLogicalMin);
+  let filtered = candidates;
+  if (eligibleRatios.length >= HABIT_ALL_DAY_ELIGIBLE_HOURS) {
+    const sortedRatios = [...eligibleRatios].sort((a, b) => a - b);
+    const medianRatio = percentile(sortedRatios, 0.5);
+    const minPeakRatio = Math.max(
+      HABIT_ALL_DAY_MIN_HIT_RATIO,
+      medianRatio + HABIT_ALL_DAY_CONTRAST_MARGIN,
+    );
+    filtered = candidates.filter((c) => c.rawRatio >= minPeakRatio - 1e-9);
+  }
+
+  filtered.sort(
+    (a, b) =>
+      b.rawRatio - a.rawRatio ||
+      b.msgScore - a.msgScore ||
+      a.startHour - b.startHour,
+  );
+
+  const picked: CandidateWindow[] = [];
+  for (const cand of filtered) {
+    if (picked.length >= 3) break;
+    const overlaps = picked.some(
+      (p) => cand.startHour < p.endHourExclusive && p.startHour < cand.endHourExclusive,
+    );
+    if (!overlaps) picked.push(cand);
+  }
+
+  return picked
+    .sort((a, b) => a.startHour - b.startHour)
+    .map((p) => {
+      const startLogicalMin = p.startHour * 60;
+      const endLogicalMin = p.endHourExclusive * 60;
+      return {
+        startLogicalMin,
+        endLogicalMin,
+        label: `${formatLogicalMin(startLogicalMin)}–${formatLogicalMin(endLogicalMin)}`,
+        hitRatio: Math.min(1, Number(p.rawRatio.toFixed(2))),
+      };
+    });
 }
 
 export interface ComputeHabitProfileParams {
@@ -205,10 +276,12 @@ export interface ComputeHabitProfileParams {
 interface DayAccumulator {
   /** 允许计入 activeStartMin 的活跃逻辑分钟（桌面活跃 + 排除主动唤醒 30m 首回后的用户消息） */
   startEligibleMins: number[];
-  /** 所有活跃逻辑分钟（用于 activeEndMin） */
+  /** 所有活跃逻辑分钟（用于 activeEndMin，含 desk.locked 收尾时刻） */
   allActiveMins: number[];
   /** 排除主动唤醒 30m 首回后的用户聊天逻辑小时（0..23，用于 peakChatWindows） */
   chatLogicalHours: Set<number>;
+  /** 每个逻辑小时的自主用户消息计数（用于滑动窗口同率平局破除，绝不读取正文） */
+  chatHourMsgCounts: number[];
 }
 
 /**
@@ -261,7 +334,12 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
   const ensureDay = (day: string): DayAccumulator => {
     let acc = dayMap.get(day);
     if (!acc) {
-      acc = { startEligibleMins: [], allActiveMins: [], chatLogicalHours: new Set() };
+      acc = {
+        startEligibleMins: [],
+        allActiveMins: [],
+        chatLogicalHours: new Set(),
+        chatHourMsgCounts: new Array<number>(24).fill(0),
+      };
       dayMap.set(day, acc);
     }
     return acc;
@@ -295,19 +373,27 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
       acc.allActiveMins.push(logicalMin);
       if (!isWakeInducedFirstReply) {
         acc.startEligibleMins.push(logicalMin);
-        acc.chatLogicalHours.add(Math.floor(logicalMin / 60));
+        const lh = Math.floor(logicalMin / 60);
+        acc.chatLogicalHours.add(lh);
+        if (lh >= 0 && lh < 24) {
+          acc.chatHourMsgCounts[lh] = (acc.chatHourMsgCounts[lh] ?? 0) + 1;
+        }
       }
     }
   }
 
   let hasDeskSignal = false;
   for (const row of deskRows) {
-    if (!HABIT_DESK_ACTIVE_TYPES.has(row.event_type)) continue;
+    const isActive = HABIT_DESK_ACTIVE_TYPES.has(row.event_type);
+    const isEndOnly = HABIT_DESK_END_ONLY_TYPES.has(row.event_type);
+    if (!isActive && !isEndOnly) continue;
     const { logicalDay, logicalMin } = toLogicalDayAndMin(row.created_at, params.timeZone);
     if (logicalDay >= todayLogicalDay) continue;
     hasDeskSignal = true;
     const acc = ensureDay(logicalDay);
-    acc.startEligibleMins.push(logicalMin);
+    if (isActive) {
+      acc.startEligibleMins.push(logicalMin);
+    }
     acc.allActiveMins.push(logicalMin);
   }
 
@@ -322,6 +408,7 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
     const startMins: number[] = [];
     const endMins: number[] = [];
     const chatHoursByDay = new Map<string, Set<number>>();
+    const totalHourMsgCounts = new Array<number>(24).fill(0);
     let sampleDays = 0;
 
     for (const [day, acc] of dayMap.entries()) {
@@ -338,6 +425,9 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
       endMins.push(Math.max(...acc.allActiveMins));
       if (acc.chatLogicalHours.size > 0) {
         chatHoursByDay.set(day, acc.chatLogicalHours);
+        for (let h = 0; h < 24; h++) {
+          totalHourMsgCounts[h] = (totalHourMsgCounts[h] ?? 0) + (acc.chatHourMsgCounts[h] ?? 0);
+        }
       }
     }
 
@@ -356,7 +446,7 @@ export function computeHabitProfile(params: ComputeHabitProfileParams): HabitPro
 
     const activeStartMin = startMins.length >= minSampleDays ? computeTimeRange(startMins) : null;
     const activeEndMin = endMins.length >= minSampleDays ? computeTimeRange(endMins) : null;
-    const peakChatWindows = computePeakChatWindows(chatHoursByDay, sampleDays);
+    const peakChatWindows = computePeakChatWindows(chatHoursByDay, totalHourMsgCounts, sampleDays);
 
     const validMetrics =
       (activeStartMin ? 1 : 0) + (activeEndMin ? 1 : 0) + (peakChatWindows.length > 0 ? 1 : 0);

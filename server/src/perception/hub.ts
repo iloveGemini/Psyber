@@ -269,6 +269,8 @@ function normalizeCalendarWindows(
  * - 账本独立存 perception_events，支持按域一键彻底擦除。
  */
 const HABIT_PROFILE_CACHE_TTL_MS = 6 * 3600_000;
+/** 工作/其他段与影音段（media）互相连续切换超过该时长后才切分连续活跃计数 */
+const DESK_MEDIA_SPLIT_MS = 3 * 60_000;
 
 export class PerceptionHub {
   private snapshot: PerceptionSnapshot;
@@ -633,44 +635,90 @@ export class PerceptionHub {
     let streakCategoryCounts: Partial<Record<DeskAppCategory, number>> = {
       ...(prev?.streakCategoryCounts ?? {}),
     };
+    let pendingMediaSinceAt = prev?.pendingMediaSinceAt ?? null;
+    let pendingNonMediaSinceAt = prev?.pendingNonMediaSinceAt ?? null;
     let activeStreakMin = 0;
     let lastActiveAt = prev?.lastActiveAt ?? null;
     let lastBusyMin = prev?.lastBusyMin ?? 0;
     let lastBusyEndedAt = prev?.lastBusyEndedAt ?? null;
     let stateSinceAt = prev && prev.state === nextState ? prev.stateSinceAt : nowMs;
+    const inputMs = Math.min(nowMs, nowMs - idleSec * 1000);
 
     if (nextState === "active") {
-      if (
-        prev?.state === "active" &&
-        prev.streakStartedAt !== null &&
-        prev.lastActiveAt !== null &&
-        nowMs - prev.lastActiveAt <= maxSampleGapMs
-      ) {
-        streakStartedAt = prev.streakStartedAt;
-      } else if (
-        prev &&
-        prev.state !== "active" &&
-        prev.streakStartedAt !== null &&
-        prev.lastActiveAt !== null &&
-        nowMs - prev.lastActiveAt <= graceMs
-      ) {
-        // 容错窗内恢复活跃（如倒水/短暂锁屏后回来），延续同一段专注计数
-        streakStartedAt = prev.streakStartedAt;
+      const continued =
+        (prev?.state === "active" &&
+          prev.streakStartedAt !== null &&
+          prev.lastActiveAt !== null &&
+          nowMs - prev.lastActiveAt <= maxSampleGapMs) ||
+        (prev &&
+          prev.state !== "active" &&
+          prev.streakStartedAt !== null &&
+          prev.lastActiveAt !== null &&
+          nowMs - prev.lastActiveAt <= graceMs);
+
+      if (continued && prev?.streakStartedAt !== null) {
+        streakStartedAt = prev!.streakStartedAt;
+        if (prev!.state !== "active") {
+          pendingMediaSinceAt = null;
+          pendingNonMediaSinceAt = null;
+        }
+        const prevIsMedia = prev!.dominantCategory === "media";
+        const curIsMedia = category === "media";
+
+        if (!prevIsMedia && curIsMedia) {
+          // 工作/其他段中切到影音：满 3 分钟才切段，并把之前的非影音段定格到 lastBusyMin
+          const switchStart = pendingMediaSinceAt ?? inputMs;
+          if (nowMs - switchStart >= DESK_MEDIA_SPLIT_MS) {
+            const endedAt = Math.max(prev!.streakStartedAt!, switchStart);
+            lastBusyMin = Math.floor(Math.max(0, endedAt - prev!.streakStartedAt!) / 60_000);
+            lastBusyEndedAt = endedAt;
+            streakStartedAt = switchStart;
+            streakCategoryCounts = { media: 1 };
+            pendingMediaSinceAt = null;
+            pendingNonMediaSinceAt = null;
+          } else {
+            pendingMediaSinceAt = switchStart;
+            pendingNonMediaSinceAt = null;
+          }
+        } else if (prevIsMedia && !curIsMedia) {
+          // 影音段中切回工作/其他：满 3 分钟才切段（影音段本身不写入 lastBusyMin）
+          const switchStart = pendingNonMediaSinceAt ?? inputMs;
+          if (nowMs - switchStart >= DESK_MEDIA_SPLIT_MS) {
+            streakStartedAt = switchStart;
+            streakCategoryCounts = { [category]: 1 };
+            pendingMediaSinceAt = null;
+            pendingNonMediaSinceAt = null;
+          } else {
+            pendingNonMediaSinceAt = switchStart;
+            pendingMediaSinceAt = null;
+          }
+        } else {
+          pendingMediaSinceAt = null;
+          pendingNonMediaSinceAt = null;
+          streakCategoryCounts[category] = (streakCategoryCounts[category] ?? 0) + 1;
+        }
       } else {
-        streakStartedAt = nowMs;
-        streakCategoryCounts = {};
+        streakStartedAt = inputMs;
+        streakCategoryCounts = { [category]: 1 };
+        pendingMediaSinceAt = null;
+        pendingNonMediaSinceAt = null;
       }
-      streakCategoryCounts[category] = (streakCategoryCounts[category] ?? 0) + 1;
-      activeStreakMin = Math.max(0, Math.floor((nowMs - streakStartedAt) / 60_000));
-      lastActiveAt = nowMs;
+
+      activeStreakMin = Math.max(0, Math.floor((nowMs - streakStartedAt!) / 60_000));
+      // 按真实最后键鼠输入时间记录活跃戳，避免“空闲 4m50s + 离桌 9m40s = 14.5m”被误拼成不断链
+      const effectiveInput = Math.max(streakStartedAt!, inputMs);
+      lastActiveAt =
+        continued && prev?.lastActiveAt !== null
+          ? Math.max(prev!.lastActiveAt!, effectiveInput)
+          : effectiveInput;
     } else {
-      // 从活跃转入 idle / locked 时定格刚刚结束的那段忙碌时长（扣除已空闲时长或休眠断档）
-      if (prev?.state === "active") {
+      pendingMediaSinceAt = null;
+      pendingNonMediaSinceAt = null;
+      // 从活跃转入 idle / locked 时定格刚刚结束的非影音忙碌时长（扣除已空闲时长或休眠断档）
+      if (prev?.state === "active" && prev.dominantCategory !== "media") {
         const sampleGapExceeded =
           prev.lastActiveAt !== null && nowMs - prev.lastActiveAt > maxSampleGapMs;
-        const rawEndMs = sampleGapExceeded
-          ? prev.lastActiveAt!
-          : Math.min(nowMs - idleSec * 1000, nowMs);
+        const rawEndMs = sampleGapExceeded ? prev.lastActiveAt! : inputMs;
         const activeEndMs =
           prev.streakStartedAt !== null ? Math.max(prev.streakStartedAt, rawEndMs) : rawEndMs;
         lastBusyMin =
@@ -700,6 +748,8 @@ export class PerceptionHub {
       activeStreakMin,
       streakCategoryCounts,
       dominantCategory,
+      pendingMediaSinceAt,
+      pendingNonMediaSinceAt,
       lastActiveAt,
       lastBusyMin,
       lastBusyEndedAt,
@@ -816,11 +866,15 @@ export class PerceptionHub {
         !isSystemIgnoredDeskApp(appName)
           ? appName
           : (DESK_CATEGORY_LABELS[dominantCategory] ?? dominantCategory);
+      const summary =
+        dominantCategory === "media"
+          ? `影音娱乐已持续约 ${formatDurationMinutes(activeStreakMin)}（${catLabel}）`
+          : `连续使用电脑已约 ${formatDurationMinutes(activeStreakMin)}（主要为${catLabel}）`;
       signals.push({
         id: ulid(nowMs),
         domain: "desk",
         eventType: "desk.active_streak",
-        summary: `连续使用电脑已约 ${formatDurationMinutes(activeStreakMin)}（主要为${catLabel}）`,
+        summary,
         value: dominantCategory,
         minutes: activeStreakMin,
         category,
@@ -1869,16 +1923,33 @@ export class PerceptionHub {
           renderedDeskActive = true;
           const catLabel = DESK_CATEGORY_LABELS[d.dominantCategory] ?? d.dominantCategory;
           const appTag = d.appName && !isPsyberSelfApp(d.appName) ? d.appName : null;
-          const detail = appTag
-            ? d.dominantCategory === "other"
-              ? appTag
-              : `${catLabel} · ${appTag}`
-            : catLabel;
-          const streakStr =
-            d.activeStreakMin >= 10
-              ? `连续活跃约 ${formatDurationMinutes(d.activeStreakMin)}`
-              : "活跃中";
-          parts.push(`桌面：${streakStr}（${detail}）`);
+          if (d.dominantCategory === "media") {
+            const mediaStr =
+              d.activeStreakMin >= 10
+                ? `影音约 ${formatDurationMinutes(d.activeStreakMin)}`
+                : "影音中";
+            const mediaDetail =
+              appTag && d.category === "media"
+                ? appTag
+                : appTag
+                  ? `当前${DESK_CATEGORY_LABELS[d.category] ?? d.category} ${appTag}`
+                  : null;
+            parts.push(mediaDetail ? `桌面：${mediaStr}（${mediaDetail}）` : `桌面：${mediaStr}`);
+          } else {
+            const curCatLabel = DESK_CATEGORY_LABELS[d.category] ?? d.category;
+            const detail = !appTag
+              ? catLabel
+              : d.dominantCategory === "other"
+                ? appTag
+                : d.category !== d.dominantCategory && d.category !== "other"
+                  ? `主要为${catLabel} · 当前${curCatLabel} ${appTag}`
+                  : `${catLabel} · ${appTag}`;
+            const streakStr =
+              d.activeStreakMin >= 10
+                ? `连续活跃约 ${formatDurationMinutes(d.activeStreakMin)}`
+                : "活跃中";
+            parts.push(`桌面：${streakStr}（${detail}）`);
+          }
         }
       }
     }

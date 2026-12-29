@@ -2755,4 +2755,121 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
     expect(isSystemIgnoredDeskApp("活动监视器")).toBe(true);
     expect(isSystemIgnoredDeskApp("Activity Monitor")).toBe(true);
   });
+
+  test("优化回归：真实键鼠输入时间断链、coding↔media 满 3 分钟切段与标签不发生错配", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-desk-opt-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 29, 2, 0, 0), tz); // 10:00 CST
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+    });
+    try {
+      const token = "psyber-desk-opt-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-desk-opt",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          perception: {
+            enabled: true,
+            desk: {
+              enabled: true,
+              localFallback: false,
+              pollIntervalSec: 60,
+              idleThresholdMin: 5,
+              streakGraceMin: 10,
+            },
+          },
+        }),
+      });
+
+      // 1) lastActiveAt 按真实键鼠输入时刻记录：10:04:50 时 idleSec=290 -> lastActiveAt 仍是 10:00:00
+      //    10:12:00 回来时真离桌 12m > streakGraceMin(10m)，必须重置连续活跃而不是被拼成不断链
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      clock.advance(4 * 60_000 + 50_000); // 10:04:50
+      await runtime.perception.ingestDeskSample({ idleSec: 290, locked: false, appName: "Cursor" });
+      expect(runtime.perception.getSnapshot().desk?.lastActiveAt).toBe(
+        Date.UTC(2026, 11, 29, 2, 0, 0),
+      );
+      clock.advance(7 * 60_000 + 10_000); // 10:12:00（距 10:00 已满 12 分钟）
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(0);
+
+      // 2) 开发 20 分钟后短暂切 IINA 1 分钟不切段，且上下文不渲染错配「开发 · IINA」
+      for (let i = 0; i < 20; i++) {
+        clock.advance(60_000);
+        await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      }
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(20);
+
+      clock.advance(60_000); // 10:33 切 IINA 第 0m（开始观察 pendingMediaSinceAt）
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      const ctxBriefSwitch = runtime.perception.renderContextLine({ activeChatRecent: false });
+      expect(ctxBriefSwitch).toContain("主要为开发 · 当前影音 IINA");
+      expect(ctxBriefSwitch).not.toContain("开发 · IINA");
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("coding");
+
+      // 切回 Cursor 取消切段
+      clock.advance(60_000);
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(22);
+      expect(runtime.perception.getSnapshot().desk?.pendingMediaSinceAt).toBeNull();
+
+      // 3) 持续切到 IINA 满 3 分钟后切段：前一段 coding 定格到 lastBusyMin，新段从影音起算并使用中性表述
+      clock.advance(60_000); // t0 = 10:35
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      clock.advance(2 * 60_000); // 10:37（2m，尚未切段）
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("coding");
+
+      clock.advance(60_000); // 10:38（3m，正式切段）
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "IINA" });
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("media");
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(3);
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(23);
+
+      // 继续看剧到 10 分钟，desk.active_streak 和 renderContextLine 都采用中性影音措辞
+      clock.advance(7 * 60_000); // 10:45
+      const mediaSigs = await runtime.perception.ingestDeskSample({
+        idleSec: 0,
+        locked: false,
+        appName: "IINA",
+      });
+      const mediaStreak = mediaSigs.find((s) => s.eventType === "desk.active_streak");
+      expect(mediaStreak?.minutes).toBe(10);
+      expect(mediaStreak?.summary).toContain("影音娱乐已持续约 10 分钟");
+      expect(mediaStreak?.summary).not.toContain("连续使用电脑");
+      const mediaCtx = runtime.perception.renderContextLine({ activeChatRecent: false });
+      expect(mediaCtx).toContain("桌面：影音约 10 分钟（IINA）");
+      expect(mediaCtx).not.toContain("连续活跃");
+
+      // 4) 从影音切回 Cursor 满 3 分钟后重新开启一段 coding 计时；且影音段锁屏不抬高 lastBusyMin
+      clock.advance(60_000); // 10:46
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      clock.advance(3 * 60_000); // 10:49
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Cursor" });
+      expect(runtime.perception.getSnapshot().desk?.dominantCategory).toBe("coding");
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(3);
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(23);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });
