@@ -28,6 +28,7 @@ import {
   getGridKeyframes,
   getLookbackFrames,
   persistKeyframeAndGrids,
+  removeFrameFromIndex,
   reserveKeyframeCopy,
   resetFrameIndex,
   resolveFrameByProgress,
@@ -643,8 +644,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
     this.publishSeq += 1;
     const pubSeq = this.publishSeq;
     const excludedPaths = this.deliveryTracker.deliveredPathsSet();
+    const hasUnpulledKfs = this.unpulledKeyframes.length > 0;
     let gridKfs: KeyframeRecord[];
-    if (this.unpulledKeyframes.length > 0) {
+    if (hasUnpulledKfs) {
       gridKfs = getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
         maxPanels: GRID_MAX_TOTAL_PANELS,
         excludePaths: excludedPaths,
@@ -693,12 +695,16 @@ export class CoWatchEngine implements WindowSwitchTarget {
             helperBin: this.helperBin,
           })
         : [];
+    // 有新帧但拼图失败时清空旧图引用防错配；仅无新帧复用已有 lastGridPanels 时允许保留现有图（兼容离线无 helper 场景）
+    const reuseExistingGrids = !hasUnpulledKfs && gridKfs.length > 0;
     const effectiveGrids =
       gridOuts.length > 0
         ? gridOuts
-        : gridKfs.length <= GRID_MAX_PANELS_PER_IMAGE
-          ? lastGridsSnap.slice(0, 1)
-          : lastGridsSnap;
+        : reuseExistingGrids
+          ? gridKfs.length <= GRID_MAX_PANELS_PER_IMAGE
+            ? lastGridsSnap.slice(0, 1)
+            : lastGridsSnap
+          : [];
     const pack = this.publishPack({
       episodeTitle: epTitleSnap,
       progress: progressSnap,
@@ -716,9 +722,10 @@ export class CoWatchEngine implements WindowSwitchTarget {
       if (gridOuts.length > 0) {
         this.lastGridOuts = gridOuts;
         this.lastGridOut = gridOuts[0]!;
-      } else if (gridKfs.length > 0) {
+      } else if (gridKfs.length > 0 && !reuseExistingGrids) {
         this.lastGridOuts = [];
-      } else if (gridKfs.length <= GRID_MAX_PANELS_PER_IMAGE && this.lastGridOuts.length > 1) {
+        this.lastGridOut = "";
+      } else if (reuseExistingGrids && gridKfs.length <= GRID_MAX_PANELS_PER_IMAGE && this.lastGridOuts.length > 1) {
         this.lastGridOuts = this.lastGridOuts.slice(0, 1);
       }
       this.deliveryTracker.recordPull(gridKfs, {
@@ -1117,10 +1124,18 @@ export class CoWatchEngine implements WindowSwitchTarget {
   resolveGridFile(index = 0): string | null {
     const idx = Number.isFinite(index) ? Math.max(0, Math.trunc(index)) : 0;
     if (idx === 0) {
-      for (const p of [this.lastGridOuts[0], this.lastGridOut, this.config.gridPath]) {
-        if (p && existsSync(p)) return p;
+      if (this.lastGridOuts.length > 0) {
+        const p = this.lastGridOuts[0];
+        return p && existsSync(p) ? p : null;
       }
-      return null;
+      if (this.lastGridOut && existsSync(this.lastGridOut)) {
+        return this.lastGridOut;
+      }
+      // 已生成过面板但拼图失败被清空时，不再回退读磁盘残留的旧 gridPath
+      if (this.lastGridPanels.length > 0) {
+        return null;
+      }
+      return existsSync(this.config.gridPath) ? this.config.gridPath : null;
     }
     // 严格校验当前面板数确实超过单图上限，防止单图轮/异步 IO 窗口/切剧后漏读旧图 2
     if (this.lastGridPanels.length <= GRID_MAX_PANELS_PER_IMAGE) {
@@ -1314,11 +1329,22 @@ export class CoWatchEngine implements WindowSwitchTarget {
     lastGrid: string;
     lastGrids: string[];
     hasWindow: boolean;
+    replacedFramePath?: string;
   }): void {
     this.enqueueIo(() => {
       if (!this.running || this.contextEpoch !== opts.epoch) return;
       downscaleKeyframeInplace(opts.kfPath, this.config, this.helperBin);
       if (!this.running || this.contextEpoch !== opts.epoch) return;
+      if (opts.replacedFramePath) {
+        removeFrameFromIndex(opts.replacedFramePath, opts.curDrama, this.config);
+        if (!opts.protectedPaths.has(opts.replacedFramePath) && existsSync(opts.replacedFramePath)) {
+          try {
+            unlinkSync(opts.replacedFramePath);
+          } catch {
+            // ignore
+          }
+        }
+      }
       const stillLatestPub = this.publishSeq === opts.pubSeq;
       if (!stillLatestPub) {
         appendFrameIndex(opts.kfObj, opts.curDrama, this.config);
@@ -1339,21 +1365,15 @@ export class CoWatchEngine implements WindowSwitchTarget {
         config: this.config,
         helperBin: this.helperBin,
       });
-      const fallbackGrids =
-        opts.gridKfs.length <= GRID_MAX_PANELS_PER_IMAGE
-          ? (opts.lastGrids.length > 0 ? opts.lastGrids : opts.lastGrid ? [opts.lastGrid] : []).slice(0, 1)
-          : opts.lastGrids.length > 0
-            ? opts.lastGrids
-            : opts.lastGrid
-              ? [opts.lastGrid]
-              : [];
-      const finalGrids = gridOuts.length > 0 ? gridOuts : fallbackGrids;
+      const finalGrids =
+        gridOuts.length > 0 ? gridOuts : opts.gridKfs.length > 0 ? [] : opts.lastGrids;
       if (this.contextEpoch === opts.epoch) {
         if (gridOuts.length > 0) {
           this.lastGridOuts = gridOuts;
           this.lastGridOut = gridOuts[0]!;
         } else if (opts.gridKfs.length > 0) {
           this.lastGridOuts = [];
+          this.lastGridOut = "";
         }
       }
       if (this.contextEpoch !== opts.epoch || this.publishSeq !== opts.pubSeq) return;
@@ -1420,6 +1440,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
           }
         } else if (this.contextEpoch === opts.epoch) {
           this.lastGridOuts = [];
+          this.lastGridOut = "";
           finalGrids = [];
         }
       }
@@ -1967,8 +1988,10 @@ export class CoWatchEngine implements WindowSwitchTarget {
                 );
                 this.lastKfPath = kfPath;
                 this.compareRefPath = kfPath;
+                let replacedFramePath = "";
                 if (step.replace_last_keyframe && this.unpulledKeyframes.length > 0) {
                   const replaced = this.unpulledKeyframes.pop();
+                  replacedFramePath = replaced?.path || "";
                   if (
                     replaced?.path &&
                     this.keyframes.length > 0 &&
@@ -2011,6 +2034,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
                   lastGrid: this.lastGridOut,
                   lastGrids: [...this.lastGridOuts],
                   hasWindow: hasWinSnap,
+                  ...(replacedFramePath ? { replacedFramePath } : {}),
                 });
               }
             } else {

@@ -12,7 +12,7 @@ import AVFoundation
 import ScreenCaptureKit
 #endif
 
-// 优酷 / 视频窗口 原生抓取 + Apple Vision OCR + 人脸智能抠图 + 顶栏角色小抄 2x2 四宫格拼图助手
+// 优酷 / 视频窗口 原生抓取 + Apple Vision OCR + 人脸智能抠图 + 顶栏角色小抄动态多格分镜拼图助手
 // 用法:
 //   1. ./youku_helper [输出单帧路径.jpg]
 //      -> 自动查找优酷窗口、截取画面并执行 OCR，输出 JSON
@@ -20,8 +20,8 @@ import ScreenCaptureKit
 //      -> 仅对已有图片执行 OCR，输出 JSON
 //   3. ./youku_helper --crop-face <输入图片路径> <输出头像路径.jpg> [largest|left|right|center]
 //      -> 使用 Vision VNDetectFaceRectanglesRequest 自动检测人脸并外扩包含发髻/衣领，裁成 220x220 头像
-//   4. ./youku_helper --make-grid <输出四宫格路径.jpg> <图1> <标签1> ... [--cast <头像1> <角色名1> <头像2> <角色名2> ...]
-//      -> 将最多 4 张关键帧拼成 1280x720 四宫格；若附带 --cast，则在顶部自动拼接 136px 高的「本剧角色定妆参考栏」
+//   4. ./youku_helper --make-grid <输出分镜图路径.jpg> <图1> <标签1> ... [--cast <头像1> <角色名1> <头像2> <角色名2> ...]
+//      -> 将最多 9 张关键帧按 1×1 / 2×1 / 2×2 / 3×2 / 3×3 自适应拼成分镜图（单格保持 480×270）；若附带 --cast，则在顶部自动拼接角色定妆参考栏（110px / 126px）
 
 func jsonExit(_ dict: [String: Any]) -> Never {
     if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]),
@@ -2120,7 +2120,7 @@ if args.count >= 4 && args[1] == "--crop-face" {
     jsonExit(result)
 }
 
-// 模式 A: 生成 2x2 四宫格拼图 (--make-grid <out.jpg> <img1> <label1> ... [--cast <avatar1> <name1> ...])
+// 模式 A: 生成动态多格分镜拼图（单张最多 9 格，1×1 / 2×1 / 2×2 / 3×2 / 3×3） (--make-grid <out.jpg> <img1> <label1> ... [--cast <avatar1> <name1> ...])
 if args.count >= 5 && args[1] == "--make-grid" {
     let outPath = args[2]
     var pairs: [(String, String)] = []

@@ -5350,6 +5350,8 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     const jpg1 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x01, 0xff, 0xd9]);
     const jpg2 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x02, 0xff, 0xd9]);
     let pullCalls = 0;
+    let failGrid0 = false;
+    let failGrid1 = false;
 
     const mockFetch = (async (input: string | URL | Request) => {
       const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
@@ -5390,7 +5392,15 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       }
       if (u.pathname === "/api/grid.jpg") {
         const idx = u.searchParams.get("index");
-        return new Response(idx === "1" ? jpg2 : jpg1, {
+        if (idx === "1") {
+          if (failGrid1) return new Response("missing grid 2", { status: 404 });
+          return new Response(jpg2, {
+            status: 200,
+            headers: { "content-type": "image/jpeg" },
+          });
+        }
+        if (failGrid0) return new Response("missing grid 1", { status: 404 });
+        return new Response(jpg1, {
           status: 200,
           headers: { "content-type": "image/jpeg" },
         });
@@ -5399,10 +5409,12 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     }) as typeof fetch;
 
     const digestImageCounts: number[] = [];
+    const digestSystemPrompts: string[] = [];
     const mockDigestModel: ChatModelClient = {
       modelId: "mock-digest-rhythm",
       contextWindow: 100_000,
       async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        digestSystemPrompts.push(req.systemPrompt);
         let imgs = 0;
         for (const m of req.messages) {
           if (Array.isArray(m.content)) {
@@ -5521,6 +5533,8 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       });
       expect(turnDigestText).toContain("角色进入新场景");
       expect(digestImageCounts[beforeTurnDigestCalls]).toBe(2);
+      expect(digestSystemPrompts[beforeTurnDigestCalls]).toContain("动态分镜图");
+      expect(digestSystemPrompts[beforeTurnDigestCalls]).not.toContain("2×2 四宫格");
 
       // 6. P1-2: replaySnapshot 还原全部 2 张分镜图，且提示语为动态分镜而非 2×2 四宫格
       const replayCtx = await rt.cinema.getActiveTurnContext({
@@ -5532,7 +5546,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(replayCtx?.promptBlock).toContain("共 12 格，拆为 2 张图");
       expect(replayCtx?.promptBlock).not.toContain("2×2 四宫格");
 
-      // 7. P2-6: 正常有窗态 wake 携带 2 张分镜图与 panelsCount=12；丢窗态（hasWindow=false）不拉取旧分镜图
+      // 7. P2-6: 正常有窗态 wake 携带 2 张分镜图与 panelsCount=12；仅图 1 可达时收口为 9 格并如实提示；丢窗态不拉图
       const wakeCtx = await rt.cinema.getActiveTurnContext({
         mode: "wake",
         consume: false,
@@ -5541,6 +5555,32 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(wakeCtx?.images?.length).toBe(2);
       expect(wakeCtx?.snapshot?.panelsCount).toBe(12);
       expect(wakeCtx?.snapshot?.gridMediaUrls?.length).toBe(2);
+
+      failGrid1 = true;
+      const partialWakeCtx = await rt.cinema.getActiveTurnContext({
+        mode: "wake",
+        consume: false,
+        wakeReason: "一起看《节奏电影》（进度：00:18:00 / 02:00:00），对方暂未发言，刚攒满一段新画面与台词",
+      });
+      expect(partialWakeCtx?.images?.length).toBe(1);
+      expect(partialWakeCtx?.snapshot?.panelsCount).toBe(9);
+      expect(partialWakeCtx?.promptBlock).toContain("仅附首张分镜图 #1..#9");
+      failGrid1 = false;
+
+      // 8. 后台接力收割时若图 1 拉取失败，立即 break（绝不单独把图 2 当首图送给 digest）
+      failGrid0 = true;
+      const beforeFailDigestCalls = digestImageCounts.length;
+      healthPayload = {
+        ...healthPayload,
+        progress: "00:22:00 / 02:00:00",
+        unpulled_keyframes: 9,
+        unpulled_scene_frames: 9,
+        seconds_since_last_sub: 4.0,
+      };
+      const failGridRelayRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(failGridRelayRes.action).toBe("harvested");
+      expect(digestImageCounts[beforeFailDigestCalls]).toBe(0);
+      failGrid0 = false;
 
       healthPayload = { ...healthPayload, has_window: false, unpulled_scene_frames: 0, subtitles_buffered: 0 };
       await rt.cinema.harvestRelayIfNeeded();

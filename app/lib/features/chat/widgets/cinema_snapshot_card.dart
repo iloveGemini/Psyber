@@ -10,7 +10,7 @@ import '../../../shared/theme.dart';
 import 'voice_tile.dart';
 
 /// 伴看观影卡：挂在用户消息气泡下方，默认以克制的微缩胶囊呈现本轮送给 AI 的画面与台词摘要；
-/// 轻点后展开完整观影卡弹窗，查看当轮 2×2 四宫格、时间轴台词与可折叠原始注入文本。
+/// 轻点后展开完整观影卡弹窗，查看当轮动态分镜图（1–2 张）、时间轴台词与可折叠原始注入文本。
 class CinemaSnapshotCard extends StatelessWidget {
   const CinemaSnapshotCard({
     super.key,

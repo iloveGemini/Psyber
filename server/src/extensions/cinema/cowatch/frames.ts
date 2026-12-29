@@ -1,4 +1,4 @@
-/** Keyframe persistence, ring-buffer index, 2x2 storyboard grid builder, and time-based lookback. */
+/** Keyframe persistence, ring-buffer index, dynamic multi-grid storyboard builder, and time-based lookback. */
 
 import {
   copyFileSync,
@@ -345,6 +345,39 @@ export function appendFrameIndex(
         drama_name: dramaName,
         updated_at: nowYmdHms(),
         frames,
+      },
+      ".frames_idx_",
+    );
+  } catch {
+    // ignore
+  }
+}
+
+/** 从 frames_index.json 中移除指定路径的帧（供同镜头过渡帧被顶替时同步清理回看索引）。 */
+export function removeFrameFromIndex(
+  framePath: string,
+  dramaName = "",
+  config?: CoWatchConfig | null,
+): void {
+  const target = (framePath || "").trim();
+  if (!target) return;
+  const cfg = config ?? getConfig();
+  const idxPath = cfg.framesIndexPath;
+  if (!existsSync(idxPath)) return;
+  try {
+    const old = JSON.parse(readFileSync(idxPath, "utf-8")) as {
+      drama_name?: string;
+      frames?: KeyframeRecord[];
+    };
+    if (!old || typeof old !== "object" || !Array.isArray(old.frames)) return;
+    const nextFrames = old.frames.filter((fr) => fr && fr.path !== target);
+    if (nextFrames.length === old.frames.length) return;
+    atomicWriteJson(
+      idxPath,
+      {
+        drama_name: dramaName || old.drama_name || "",
+        updated_at: nowYmdHms(),
+        frames: nextFrames,
       },
       ".frames_idx_",
     );

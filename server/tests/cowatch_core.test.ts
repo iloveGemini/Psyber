@@ -17,8 +17,11 @@ import {
 import { CoWatchConfig } from "../src/extensions/cinema/cowatch/config.ts";
 import { CoWatchEngine } from "../src/extensions/cinema/cowatch/engine.ts";
 import {
+  appendFrameIndex,
   buildDynamicGrids,
   getGridKeyframes,
+  loadFrameIndex,
+  removeFrameFromIndex,
   resolveWindowRefMap,
 } from "../src/extensions/cinema/cowatch/frames.ts";
 import {
@@ -1816,6 +1819,40 @@ for await (const chunk of Bun.stdin.stream()) {
       });
       expect(rev1Step.is_window_revisit).toBe(false);
       expect(rev1Step.trigger_kind).toBe("scene_cut");
+
+      // (f) removeFrameFromIndex 精准移除被顶替的过渡帧索引而不误删相邻帧
+      const keptKf = realFrames[0]!;
+      const replacedKf = realFrames[1]!;
+      appendFrameIndex(keptKf, "测试电影", cfg);
+      appendFrameIndex(replacedKf, "测试电影", cfg);
+      expect(loadFrameIndex("测试电影", cfg).map((f) => f.path)).toEqual([
+        keptKf.path,
+        replacedKf.path,
+      ]);
+      removeFrameFromIndex(replacedKf.path, "测试电影", cfg);
+      expect(loadFrameIndex("测试电影", cfg).map((f) => f.path)).toEqual([keptKf.path]);
+
+      // (g) 拼图失败时 pull({ clear: true }) 同步清空 lastGridOut 与 lastGridOuts，resolveGridFile(0) 与 grid_count 不泄漏旧图 1
+      const failAllHelper = join(tmp, "fail_all_helper.sh");
+      writeFileSync(failAllHelper, "#!/bin/sh\nexit 1\n");
+      chmodSync(failAllHelper, 0o755);
+      writeFileSync(cfg.gridPath, tinyJpg);
+      const failEng = new CoWatchEngine({
+        config: cfg,
+        helperBin: failAllHelper,
+        seedRecent: false,
+        targetWin: null,
+      });
+      failEng.lastGridOut = cfg.gridPath;
+      failEng.lastGridOuts = [cfg.gridPath];
+      failEng.keyframes.push(...realFrames.slice(0, 2));
+      failEng.unpulledKeyframes.push(...realFrames.slice(0, 2));
+      const failedPack = failEng.pull({ clear: true }) as { grid_image_paths?: string[] };
+      expect(failedPack.grid_image_paths).toEqual([]);
+      expect(failEng.lastGridOut).toBe("");
+      expect(failEng.lastGridOuts).toEqual([]);
+      expect(failEng.resolveGridFile(0)).toBeNull();
+      expect(failEng.getHealth().grid_count).toBe(0);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

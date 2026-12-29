@@ -24,6 +24,7 @@ import type {
   ToolResultAudio,
   ToolResultImage,
 } from "../tools/registry.ts";
+import { GRID_MAX_PANELS_PER_IMAGE } from "./cinema/cowatch/config.ts";
 import { InProcessCoWatchBridge } from "./cinema/cowatch/in_process_bridge.ts";
 import { isPlaceholderCinemaTitle, normalizeMatchKey, parseScreenProgress } from "./hub/types.ts";
 
@@ -757,7 +758,9 @@ function isCinemaProactiveWakeReason(wakeReason?: string | null): boolean {
 function formatCinemaAttachedGridNote(imageCount: number, panelsCount?: number): string {
   const panelNote =
     panelsCount !== undefined && panelsCount > 0
-      ? `（共 ${panelsCount} 格${imageCount > 1 ? `，拆为 ${imageCount} 张图，编号连续 #1..#${panelsCount}` : "，按角标 #1..#N 顺序对应时间轴"}，首张顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）`
+      ? imageCount === 1 && panelsCount > GRID_MAX_PANELS_PER_IMAGE
+        ? `（共 ${panelsCount} 格，本轮仅附首张分镜图 #1..#${GRID_MAX_PANELS_PER_IMAGE}，顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）`
+        : `（共 ${panelsCount} 格${imageCount > 1 ? `，拆为 ${imageCount} 张图，编号连续 #1..#${panelsCount}` : "，按角标 #1..#N 顺序对应时间轴"}，首张顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）`
       : imageCount > 1
         ? `（拆为 ${imageCount} 张图，按角标 #1..#N 顺序对应时间轴，首张顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）`
         : "（按角标 #1..#N 顺序对应时间轴，顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）";
@@ -2452,7 +2455,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           const gPath = effectiveRelayGridPaths[gIdx]!;
           const relGridUrl = gIdx === 0 ? "/api/grid.jpg" : `/api/grid.jpg?index=${gIdx}`;
           const fetched = await this.fetchBridgeImage(relGridUrl, gPath, signal).catch(() => null);
-          if (!fetched) continue;
+          if (!fetched) break;
           if (gIdx > 0 && inlineImages.some((im) => im.data === fetched.image.data)) continue;
           inlineImages.push({ data: fetched.image.data, mimeType: fetched.image.mimeType });
         }
@@ -4322,6 +4325,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       let bridgeNote = "";
       let effectiveSession = active;
       let snapshot: CinemaTurnSnapshot | undefined;
+      let promptPanelsCount: number | undefined;
       let relaySegmentsCount = 0;
 
       const bridgeConfigured = this.hasBridgeConfigured();
@@ -4367,6 +4371,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           const gridPath = (gridPathsFromPack[0] || pack.grid_image_path || "").trim();
           const effectiveGridPaths = gridPathsFromPack.length > 0 ? gridPathsFromPack : gridPath ? [gridPath] : [];
           const panelsCount = Array.isArray(pack.grid_panels) ? pack.grid_panels.length : undefined;
+          promptPanelsCount = panelsCount && panelsCount > 0 ? panelsCount : undefined;
           const posSec = parseProgressToSec(progress);
           this.syncRelaySessionAndDrama(active.id, dramaName);
 
@@ -4645,12 +4650,19 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             Number.isFinite(effectiveSession.metadata.charactersCount)
               ? effectiveSession.metadata.charactersCount
               : undefined;
-          const wakePanelsCount =
+          const rawWakePanelsCount =
             typeof effectiveSession.metadata.panelsCount === "number" &&
             Number.isFinite(effectiveSession.metadata.panelsCount) &&
             effectiveSession.metadata.panelsCount > 0
               ? Math.trunc(effectiveSession.metadata.panelsCount)
               : undefined;
+          promptPanelsCount = rawWakePanelsCount;
+          const wakePanelsCount =
+            images.length === 0 || rawWakePanelsCount === undefined
+              ? undefined
+              : images.length === 1 && rawWakePanelsCount > GRID_MAX_PANELS_PER_IMAGE
+                ? GRID_MAX_PANELS_PER_IMAGE
+                : rawWakePanelsCount;
           const weavedTimeline = buildRecentRelayTimeline(this.pendingRelaySegments, 80);
           snapshot = {
             sessionId: effectiveSession.id,
@@ -4746,7 +4758,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         }
       }
       if (images.length > 0) {
-        lines.push(formatCinemaAttachedGridNote(images.length, snapshot?.panelsCount));
+        lines.push(
+          formatCinemaAttachedGridNote(images.length, promptPanelsCount ?? snapshot?.panelsCount),
+        );
       }
       if (cowatchPromptBlock) {
         lines.push("", cowatchPromptBlock);
