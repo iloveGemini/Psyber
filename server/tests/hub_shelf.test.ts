@@ -3011,4 +3011,82 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
     expect(normalizeMatchKey("ブレッド・ピット")).toBe("ブレッドピット");
     expect(normalizeMatchKey("爱德华·诺顿")).toBe(normalizeMatchKey("爱德华・诺顿"));
   });
+
+  test("listItems and hub.list apply query/status/actor filters before limit truncation", async () => {
+    const { clock, rt, cleanup } = await setupRuntime();
+    try {
+      // 先创建 3 部目标作品（排在 updated_at 最靠后的位置，超出默认 limit=20）
+      const eatDrink = rt.hub.createItem({
+        kind: "screen",
+        title: "饮食男女",
+        creator: "李安",
+        status: "done",
+        createdBy: "user",
+        autoEnrich: false,
+      });
+      clock.advance(1000);
+      const perfectBlue = rt.hub.createItem({
+        kind: "screen",
+        title: "未麻的部屋",
+        subtitle: "PERFECT BLUE",
+        creator: "今敏",
+        status: "done",
+        createdBy: "resident",
+        autoEnrich: false,
+      });
+      clock.advance(1000);
+      const devils = rt.hub.createItem({
+        kind: "screen",
+        title: "鬼子来了",
+        creator: "姜文",
+        status: "paused",
+        createdBy: "user",
+        autoEnrich: false,
+      });
+
+      // 再创建 22 部更新时间更晚的作品，把上面 3 部挤出全库/影视前 20
+      for (let i = 1; i <= 22; i++) {
+        clock.advance(1000);
+        rt.hub.createItem({
+          kind: "screen",
+          title: `填充影片 ${i}`,
+          status: "want",
+          createdBy: "user",
+          autoEnrich: false,
+        });
+      }
+
+      // 1. kind="all" + query + limit=20（与 hub.list 默认参数一致）
+      expect(rt.hub.listItems({ kind: "all", query: "饮食男女", limit: 20 }).map((x) => x.item.id)).toEqual([
+        eatDrink.item.id,
+      ]);
+      expect(rt.hub.listItems({ kind: "all", query: "未麻", limit: 20 }).map((x) => x.item.id)).toEqual([
+        perfectBlue.item.id,
+      ]);
+      expect(rt.hub.listItems({ kind: "screen", query: "鬼子来了", limit: 20 }).map((x) => x.item.id)).toEqual([
+        devils.item.id,
+      ]);
+
+      // 2. status / actor 筛选同样不应被 limit 提前截断
+      expect(rt.hub.listItems({ kind: "all", status: "done", limit: 20 }).map((x) => x.item.id)).toEqual([
+        perfectBlue.item.id,
+        eatDrink.item.id,
+      ]);
+      expect(rt.hub.listItems({ kind: "screen", actor: "resident", limit: 20 }).map((x) => x.item.id)).toEqual([
+        perfectBlue.item.id,
+      ]);
+      // 3. 无过滤条件时依然遵守 limit 上限
+      expect(rt.hub.listItems({ kind: "all", limit: 20 }).length).toBe(20);
+
+      // 4. 端到端验证 hub.list 工具默认参数调用
+      const reg = new ToolRegistry();
+      registerHubTools(reg, rt.hub);
+      const listTool = reg.get("hub.list")!;
+      const res = await listTool.execute({ query: "饮食男女" }, {} as never);
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain("《饮食男女》");
+    } finally {
+      await cleanup();
+    }
+  });
 });

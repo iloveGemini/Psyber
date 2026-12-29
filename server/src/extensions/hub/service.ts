@@ -1955,6 +1955,8 @@ export class HubService {
   } = {}): HubItemSummary[] {
     const kind = opts.playableOnly ? "screen" : (opts.kind ?? "screen");
     const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 100)));
+    const qLower = opts.query?.trim().toLowerCase() ?? "";
+    const hasPostFilter = Boolean(qLower || opts.actor || opts.status);
     const rows = opts.playableOnly
       ? (this.deps.db
           .query(
@@ -1966,14 +1968,21 @@ export class HubService {
           )
           .all() as HubItemRow[])
       : kind === "all"
-        ? (this.deps.db
-            .query("SELECT * FROM hub_items WHERE kind IN ('screen', 'music', 'book') ORDER BY updated_at DESC LIMIT ?")
-            .all(limit) as HubItemRow[])
-        : (this.deps.db
-            .query("SELECT * FROM hub_items WHERE kind = ? ORDER BY updated_at DESC LIMIT ?")
-            .all(kind, limit) as HubItemRow[]);
+        ? hasPostFilter
+          ? (this.deps.db
+              .query("SELECT * FROM hub_items WHERE kind IN ('screen', 'music', 'book') ORDER BY updated_at DESC")
+              .all() as HubItemRow[])
+          : (this.deps.db
+              .query("SELECT * FROM hub_items WHERE kind IN ('screen', 'music', 'book') ORDER BY updated_at DESC LIMIT ?")
+              .all(limit) as HubItemRow[])
+        : hasPostFilter
+          ? (this.deps.db
+              .query("SELECT * FROM hub_items WHERE kind = ? ORDER BY updated_at DESC")
+              .all(kind) as HubItemRow[])
+          : (this.deps.db
+              .query("SELECT * FROM hub_items WHERE kind = ? ORDER BY updated_at DESC LIMIT ?")
+              .all(kind, limit) as HubItemRow[]);
 
-    const qLower = opts.query?.trim().toLowerCase() ?? "";
     const unseenMap = this.readUnseenMap();
     const out: HubItemSummary[] = [];
 
@@ -1983,13 +1992,6 @@ export class HubService {
       if (opts.playableOnly) {
         const ws = item.meta.watchSource;
         if (item.kind !== "screen" || ws?.kind !== "openlist" || !ws.openlistPath) continue;
-      }
-      if (
-        item.kind === "book" &&
-        item.coverMediaHash &&
-        item.meta.spineStyle?.version !== BOOK_SPINE_STYLE_VERSION
-      ) {
-        this.scheduleBookSpineBackfill(item.id, item.coverMediaHash);
       }
       if (qLower) {
         const albumHint = typeof item.meta.albumName === "string" ? item.meta.albumName : "";
@@ -2017,6 +2019,14 @@ export class HubService {
         if (!target) continue;
       } else if (opts.status) {
         if (userPart?.status !== opts.status && residentPart?.status !== opts.status) continue;
+      }
+
+      if (
+        item.kind === "book" &&
+        item.coverMediaHash &&
+        item.meta.spineStyle?.version !== BOOK_SPINE_STYLE_VERSION
+      ) {
+        this.scheduleBookSpineBackfill(item.id, item.coverMediaHash);
       }
 
       const noteCountRow = this.deps.db
