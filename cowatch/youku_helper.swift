@@ -306,20 +306,56 @@ func makeGridImage(
     pairs: [(imgPath: String, label: String)],
     castList: [(avatarPath: String, name: String)]
 ) -> Bool {
-    // 采用 960x540 (单格 480x270) 黄金分辨率：Token 消耗较 1280 档立省 45%，同时确保人脸定妆与分镜细节锐利清晰
-    let cellW: CGFloat = 480
-    let cellH: CGFloat = 270
-    let gridW: Int = Int(cellW * 2) // 960
+    let items = Array(pairs.prefix(9))
+    guard !items.isEmpty else { return false }
+
+    // 动态多格布局：单格保持 480x270 黄金清晰度（1 帧单图自适应铺宽），1..9 帧按 1x1 / 2x1 / 2x2 / 3x2 / 3x3 紧凑拼图
+    let hasCast = !castList.isEmpty
+    let cols: Int
+    let rows: Int
+    let cellW: CGFloat
+    let cellH: CGFloat
+    switch items.count {
+    case 1:
+        cols = 1
+        rows = 1
+        cellW = hasCast ? 960 : 640
+        cellH = hasCast ? 540 : 360
+    case 2:
+        cols = 2
+        rows = 1
+        cellW = 480
+        cellH = 270
+    case 3...4:
+        cols = 2
+        rows = 2
+        cellW = 480
+        cellH = 270
+    case 5...6:
+        cols = 3
+        rows = 2
+        cellW = 480
+        cellH = 270
+    default:
+        cols = 3
+        rows = 3
+        cellW = 480
+        cellH = 270
+    }
+
+    let gridW: Int = Int(cellW * CGFloat(cols))
+    let gridBodyH: CGFloat = cellH * CGFloat(rows)
     let avatarSide: CGFloat = 72
     let startX: CGFloat = 135
     let stepX: CGFloat = 88
     let maxLabelW: CGFloat = stepX - 4 // 相邻两格保留 4px 间距，防长名碰撞
+    let maxCastSlots = max(9, Int((CGFloat(gridW) - startX - 16) / stepX))
 
-    let visibleCast = Array(castList.prefix(9))
+    let visibleCast = Array(castList.prefix(maxCastSlots))
     let labelLayouts = visibleCast.map { layoutCastLabel($0.name, maxWidth: maxLabelW) }
     let hasTwoLineLabel = labelLayouts.contains { $0.lines.count > 1 }
     let castBarH: CGFloat = visibleCast.isEmpty ? 0 : (hasTwoLineLabel ? 126 : 110)
-    let totalH: Int = Int(cellH * 2 + castBarH) // 650 / 666 (无定妆栏时为 540)
+    let totalH: Int = Int(gridBodyH + castBarH)
 
     guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
           let ctx = CGContext(
@@ -338,22 +374,13 @@ func makeGridImage(
     ctx.setFillColor(CGColor(red: 0.08, green: 0.08, blue: 0.08, alpha: 1.0))
     ctx.fill(CGRect(x: 0, y: 0, width: CGFloat(gridW), height: CGFloat(totalH)))
 
-    // CoreGraphics 坐标系原点在左下角：
-    // 底下 540px 是 2x2 四宫格，顶上 castBarH (110px / 126px) 是角色定妆参考栏
-    let positions: [CGPoint] = [
-        CGPoint(x: 0, y: cellH),       // #1 左上
-        CGPoint(x: cellW, y: cellH),   // #2 右上
-        CGPoint(x: 0, y: 0),           // #3 左下
-        CGPoint(x: cellW, y: 0)        // #4 右下
-    ]
-
     let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = nsCtx
 
     // 1. 绘制顶部角色定妆参考栏（如果有已登记的角色）
     if !visibleCast.isEmpty {
-        let barY = cellH * 2
+        let barY = gridBodyH
         let barRect = CGRect(x: 0, y: barY, width: CGFloat(gridW), height: castBarH)
         NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.15, alpha: 1.0).setFill()
         barRect.fill()
@@ -432,9 +459,11 @@ func makeGridImage(
         ctx.strokePath()
     }
 
-    // 2. 绘制 2x2 四宫格关键帧
-    for (idx, item) in pairs.prefix(4).enumerated() {
-        let origin = positions[idx]
+    // 2. 绘制动态网格关键帧（CoreGraphics 原点在左下角，按行从上往下、列从左往右排列）
+    for (idx, item) in items.enumerated() {
+        let r = idx / cols
+        let c = idx % cols
+        let origin = CGPoint(x: CGFloat(c) * cellW, y: CGFloat(rows - 1 - r) * cellH)
         let cellRect = CGRect(x: origin.x, y: origin.y, width: cellW, height: cellH)
 
         let url = URL(fileURLWithPath: item.imgPath)
@@ -471,23 +500,39 @@ func makeGridImage(
         attrStr.draw(at: NSPoint(x: badgeX + padX, y: badgeY + padY))
     }
 
-    // 绘制十字分割线 (2px)
-    ctx.setStrokeColor(CGColor(red: 0.15, green: 0.15, blue: 0.15, alpha: 1.0))
-    ctx.setLineWidth(2.0)
-    ctx.move(to: CGPoint(x: cellW, y: 0))
-    ctx.addLine(to: CGPoint(x: cellW, y: cellH * 2))
-    ctx.move(to: CGPoint(x: 0, y: cellH))
-    ctx.addLine(to: CGPoint(x: CGFloat(gridW), y: cellH))
-    ctx.strokePath()
+    // 绘制网格分割线 (2px)
+    if cols > 1 || rows > 1 {
+        ctx.setStrokeColor(CGColor(red: 0.15, green: 0.15, blue: 0.15, alpha: 1.0))
+        ctx.setLineWidth(2.0)
+        for c in 1..<cols {
+            let x = CGFloat(c) * cellW
+            ctx.move(to: CGPoint(x: x, y: 0))
+            ctx.addLine(to: CGPoint(x: x, y: gridBodyH))
+        }
+        for r in 1..<rows {
+            let y = CGFloat(r) * cellH
+            ctx.move(to: CGPoint(x: 0, y: y))
+            ctx.addLine(to: CGPoint(x: CGFloat(gridW), y: y))
+        }
+        ctx.strokePath()
+    }
 
     NSGraphicsContext.restoreGraphicsState()
 
     guard let outCgImg = ctx.makeImage() else { return false }
-    return saveCGImageAsJPEG(outCgImg, to: outPath, quality: 0.80)
+    let jpegQuality: CGFloat = items.count >= 7 ? 0.78 : 0.80
+    return saveCGImageAsJPEG(outCgImg, to: outPath, quality: jpegQuality)
 }
 
+let activeFeaturePrintRevision: Int = {
+    if #available(macOS 14.0, *) {
+        return 2
+    }
+    return 1
+}()
+
 func fpCacheKey(for absPath: String, mtime: TimeInterval, size: UInt64) -> String {
-    let input = "v2_480|\(absPath)|\(Int64(mtime * 1_000_000))|\(size)"
+    let input = "v2_480_rev\(activeFeaturePrintRevision)|\(absPath)|\(Int64(mtime * 1_000_000))|\(size)"
     var h1: UInt64 = 14695981039346656037
     var h2: UInt64 = 5381
     for b in input.utf8 {
@@ -555,6 +600,9 @@ func downscaleCGImage(_ cgImg: CGImage, maxSide: CGFloat = 480) -> CGImage? {
 
 func computeFeaturePrint(for cgImg: CGImage) -> VNFeaturePrintObservation? {
     let req = VNGenerateImageFeaturePrintRequest()
+    if #available(macOS 14.0, *) {
+        req.revision = VNGenerateImageFeaturePrintRequestRevision2
+    }
     try? VNImageRequestHandler(cgImage: cgImg, options: [:]).perform([req])
     return req.results?.first as? VNFeaturePrintObservation
 }
@@ -1962,8 +2010,14 @@ func runAnalysis(
             var distance: Float = 0
             if (try? curFp.computeDistance(&distance, to: refFp)) != nil {
                 visualDiff = round(distance * 1000) / 1000
-                // 同尺寸 480px 裁去 UI 控制栏后实测：静止/悬停 0.0~0.08，同机位轻微动作 0.15~0.38，真实切镜 >= 0.48
-                isSceneChange = distance >= 0.48
+                // Vision FeaturePrint Rev2（480px 裁去 UI 控制栏）双片实测标定：
+                // 同机位对话/车内微动 0.30~0.49，正反打切回 < 0.62，真实切镜/构图突变 >= 0.76；
+                // macOS 13 回落 Rev1 时沿用 0.48
+                if #available(macOS 14.0, *) {
+                    isSceneChange = distance >= 0.76
+                } else {
+                    isSceneChange = distance >= 0.48
+                }
             }
         }
 
@@ -2131,6 +2185,7 @@ if args.count >= 3 && args[1] == "--ocr-only" {
         "subtitles": analysis.subtitles,
         "scene_texts": analysis.sceneTexts,
         "is_scene_change": analysis.isSceneChange,
+        "fp_revision": activeFeaturePrintRevision,
         "is_paused": analysis.isPaused,
         "face_summary": analysis.faceSummary,
         "on_screen_characters": analysis.onScreenCharacters,
@@ -5909,6 +5964,7 @@ if args.count >= 2 && args[1] == "--daemon" {
             "subtitles": analysis.subtitles,
             "scene_texts": analysis.sceneTexts,
             "is_scene_change": analysis.isSceneChange,
+            "fp_revision": activeFeaturePrintRevision,
             "is_paused": finalIsPaused,
             "face_summary": analysis.faceSummary,
             "on_screen_characters": analysis.onScreenCharacters,
@@ -6385,6 +6441,7 @@ var resDict: [String: Any] = [
     "subtitles": analysis.subtitles,
     "scene_texts": analysis.sceneTexts,
     "is_scene_change": analysis.isSceneChange,
+    "fp_revision": activeFeaturePrintRevision,
     "is_paused": finalIsPaused,
     "face_summary": analysis.faceSummary,
     "on_screen_characters": analysis.onScreenCharacters,

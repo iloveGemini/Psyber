@@ -17,6 +17,11 @@ import {
 import { CoWatchConfig } from "../src/extensions/cinema/cowatch/config.ts";
 import { CoWatchEngine } from "../src/extensions/cinema/cowatch/engine.ts";
 import {
+  buildDynamicGrids,
+  getGridKeyframes,
+  resolveWindowRefMap,
+} from "../src/extensions/cinema/cowatch/frames.ts";
+import {
   HelperDaemonClient,
   ensureCompiled,
   ensureCompiledAsync,
@@ -1455,6 +1460,363 @@ for await (const chunk of Bun.stdin.stream()) {
     } finally {
       releaseReq?.();
       await engine.stop().catch(() => {});
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("scene-anchor priority selection, 2-image dynamic grid splitting, and health rhythm metrics", () => {
+    const tmp = makeTempDir();
+    try {
+      // 1. 场景锚点优先保底：12 个 scene_cut + 10 个 fallback，选 18 帧时必须保住全部 12 个新场景
+      const mixedKfs = Array.from({ length: 22 }, (_, i) => ({
+        path: join(tmp, `kf_${i}.jpg`),
+        wall_ts: 1000 + i * 3,
+        progress: `00:${String(Math.floor((i * 3) / 60)).padStart(2, "0")}:${String((i * 3) % 60).padStart(2, "0")}`,
+        event_type: i < 12 ? "scene_cut" : "fallback",
+        reason: i < 12 ? "镜头切换" : "画面动作抽帧",
+        diff: i < 12 ? 0.65 : 0.15,
+      }));
+      const selected = selectKeyframesForGrid(mixedKfs, 18);
+      expect(selected.length).toBe(18);
+      const keptScenes = selected.filter((k) => k.event_type === "scene_cut");
+      expect(keptScenes.length).toBe(12);
+
+      // 2. 动态多格模式（maxPanels > 4）：只切了 2 个新场景就返回 2 帧，不拿旧帧硬凑
+      const unpulled2 = mixedKfs.slice(0, 2);
+      const exact2 = getGridKeyframes(mixedKfs, unpulled2, { maxPanels: 18 });
+      expect(exact2.length).toBe(2);
+
+      // 3. 12 帧调用原生 youku_helper 生成 2 张动态拼图（图一 3x3=1440x810，图二 2x2=960x540）
+      // 1x1 合法最小灰度 JPEG
+      const tinyJpg = Buffer.from(
+        "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=",
+        "base64",
+      );
+      const realFrames = mixedKfs.slice(0, 12);
+      for (const kf of realFrames) {
+        writeFileSync(kf.path, tinyJpg);
+      }
+      const cfg = CoWatchConfig.fromEnv({ dataDir: tmp });
+      cfg.ensureDirs();
+      const helperBin = ensureCompiled(cfg);
+      const grids = buildDynamicGrids(realFrames, {
+        dramaName: "",
+        saveSnapshot: true,
+        preselected: true,
+        config: cfg,
+        helperBin,
+      });
+      expect(grids.length).toBe(2);
+      expect(existsSync(grids[0]!)).toBe(true);
+      expect(existsSync(grids[1]!)).toBe(true);
+
+      const readJpegSize = (p: string): { w: number; h: number } | null => {
+        const buf = readFileSync(p);
+        let i = 2;
+        while (i + 9 < buf.length) {
+          if (buf[i] !== 0xff) {
+            i += 1;
+            continue;
+          }
+          const marker = buf[i + 1]!;
+          const len = buf.readUInt16BE(i + 2);
+          if (marker === 0xc0 || marker === 0xc2) {
+            return { h: buf.readUInt16BE(i + 5), w: buf.readUInt16BE(i + 7) };
+          }
+          i += 2 + len;
+        }
+        return null;
+      };
+      expect(readJpegSize(grids[0]!)).toEqual({ w: 1440, h: 810 });
+      expect(readJpegSize(grids[1]!)).toEqual({ w: 960, h: 540 });
+
+      // 4. CoWatchEngine.getHealth() 未出图前 grid_count 为 0，透出未拉取帧与节奏信号，pull({clear:true}) 后归零并复位空过渡态
+      const eng = new CoWatchEngine({ config: cfg, helperBin, seedRecent: false, targetWin: null });
+      expect(eng.getHealth().grid_count).toBe(0);
+      eng.keyframes.push(...realFrames);
+      eng.unpulledKeyframes.push(...realFrames);
+      eng.lastKfIsEmptyTransition = true;
+      const hBefore = eng.getHealth();
+      expect(hBefore.unpulled_keyframes).toBe(12);
+      expect(hBefore.unpulled_scene_frames).toBe(12);
+      const pack = eng.pull({ clear: true }) as { grid_image_paths?: string[]; grid_panels?: unknown[] };
+      expect(pack.grid_image_paths?.length).toBe(2);
+      expect(pack.grid_panels?.length).toBe(12);
+      expect(eng.lastKfIsEmptyTransition).toBe(false);
+      expect(eng.resolveGridFile(0)).toBeTruthy();
+      expect(eng.resolveGridFile(1)).toBeTruthy();
+
+      // P1-2: 刚 pull 清空只新抓 1 帧时，正反打去重参考窗仍保留完整 8 帧，绝不退化成 1 帧
+      const winRefAfterPull = resolveWindowRefMap(eng.keyframes, [realFrames[0]!]);
+      expect(Object.keys(winRefAfterPull).length).toBe(8);
+      const hAfter = eng.getHealth();
+      expect(hAfter.unpulled_keyframes).toBe(0);
+      expect(hAfter.grid_count).toBe(2);
+      expect(hAfter.panels_count).toBe(12);
+
+      // 5. P2-3: bindDramaAlias 保留全部 12 帧与双图路径，绝不裁回 4 格
+      eng.currentDrama = "Raw.Movie.2026";
+      eng.bindDramaAlias("Raw.Movie.2026", "规范电影名");
+      const boundPack = JSON.parse(readFileSync(cfg.packPath, "utf-8")) as {
+        grid_image_paths?: string[];
+        grid_panels?: unknown[];
+      };
+      expect(boundPack.grid_image_paths?.length).toBe(2);
+      expect(boundPack.grid_panels?.length).toBe(12);
+
+      // 6. P1-1: resetContext 清理磁盘 secondaryGridPath，且单图态 resolveGridFile(1) 绝不回退读残留旧图 2
+      expect(existsSync(cfg.secondaryGridPath)).toBe(true);
+      eng.resetContext("下一部新剧");
+      expect(existsSync(cfg.secondaryGridPath)).toBe(false);
+      expect(eng.resolveGridFile(1)).toBeNull();
+      // 即使外部意外留下一个孤立 secondaryGridPath，当前单图态 resolveGridFile(1) 仍返回 null
+      writeFileSync(cfg.secondaryGridPath, tinyJpg);
+      eng.keyframes.push(...realFrames.slice(0, 3));
+      eng.unpulledKeyframes.push(...realFrames.slice(0, 3));
+      eng.pull({ clear: true });
+      expect(eng.resolveGridFile(1)).toBeNull();
+
+      // 7. P1-1: buildDynamicGrids 首图失败时不把图 2 前移顶替图 1，并清理残留图 2
+      writeFileSync(cfg.secondaryGridPath, tinyJpg);
+      const failFirstHelper = join(tmp, "fail_first_helper.sh");
+      writeFileSync(
+        failFirstHelper,
+        `#!/bin/sh\nif [ "$2" = "${cfg.gridPath}" ]; then exit 1; fi\ncp "${realFrames[0]!.path}" "$2"\nexit 0\n`,
+      );
+      chmodSync(failFirstHelper, 0o755);
+      const brokenGrids = buildDynamicGrids(realFrames, {
+        dramaName: "",
+        saveSnapshot: false,
+        preselected: true,
+        config: cfg,
+        helperBin: failFirstHelper,
+      });
+      expect(brokenGrids).toEqual([]);
+      expect(existsSync(cfg.secondaryGridPath)).toBe(false);
+
+      // 8. P2-5: 综艺说话人延续与 Rev2 阈值（0.62）对齐：同机位微动 0.50 不提前断开说话人
+      const vTracker = new VarietySpeakerTracker();
+      const [firstSub] = vTracker.normalizeSubtitle("嘉宾甲：这事挺有意思", { nowT: 100 });
+      expect(firstSub).toBe("嘉宾甲：这事挺有意思");
+      const [contSub, contSpk] = vTracker.normalizeSubtitle("后面还有反转呢", {
+        nowT: 102,
+        isSceneChange: false,
+        visualDiff: 0.5,
+      });
+      expect(contSpk).toBe("嘉宾甲");
+      expect(contSub).toBe("嘉宾甲：后面还有反转呢");
+
+      // 9. P3: 重复画面字卡锚点按 normSceneTextKey 去重，不重复占用配额
+      const dupTextKfs = [
+        { path: join(tmp, "t1.jpg"), wall_ts: 1, event_type: "scene_text", scene_text: "三年后" },
+        { path: join(tmp, "t2.jpg"), wall_ts: 2, event_type: "scene_text", scene_text: "三年后" },
+        { path: join(tmp, "s1.jpg"), wall_ts: 3, event_type: "scene_cut", reason: "镜头切换" },
+        { path: join(tmp, "s2.jpg"), wall_ts: 4, event_type: "scene_cut", reason: "镜头切换" },
+        { path: join(tmp, "s3.jpg"), wall_ts: 5, event_type: "scene_cut", reason: "镜头切换" },
+      ];
+      const dedupSel = selectKeyframesForGrid(dupTextKfs, 4);
+      expect(dedupSel.filter((k) => k.event_type === "scene_text").length).toBe(1);
+      expect(dedupSel.filter((k) => k.event_type === "scene_cut").length).toBe(3);
+
+      // 10. 废过渡帧过滤 + 景别特写 + 长镜头表情采样回归
+      const subsBuf: SubtitleRecord[] = [];
+      // (a) 无人脸纯空镜 2s 内不连抓（需 >= 4.5s），有人脸特写 2s 快切照抓不误
+      const emptySkip = evaluateCaptureStep({
+        data: { is_scene_change: true, visual_diff: 0.9, subtitles: [], face_summary: "" },
+        nowStr: "00:16:26",
+        nowT: 102,
+        progress: "00:16:26",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "",
+        lastSceneText: "",
+        lastKfTime: 100,
+        lastKfFaceCtx: "",
+        lastKfIsEmptyTransition: false,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+      });
+      expect(emptySkip.trigger_reason).toBeNull();
+
+      const faceCut = evaluateCaptureStep({
+        data: { is_scene_change: true, visual_diff: 0.9, subtitles: [], face_summary: "单人特写(中)" },
+        nowStr: "00:16:26",
+        nowT: 102,
+        progress: "00:16:26",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "",
+        lastSceneText: "",
+        lastKfTime: 100,
+        lastKfFaceCtx: "",
+        lastKfIsEmptyTransition: false,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+      });
+      expect(faceCut.trigger_kind).toBe("scene_cut");
+
+      // (b) 刚抓完无人脸过渡帧后 2s 内同镜头落定清晰人脸：触发 replace_last_keyframe 顶替过渡帧；
+      //     但若是「人脸 → 高突变无字证物特写(0.92) → 大幅切回人物惊恐脸」视线三连剪，证物放行且绝不被顶替
+      const replaceStep = evaluateCaptureStep({
+        data: { is_scene_change: false, visual_diff: 0.35, subtitles: [], face_summary: "双人同框" },
+        nowStr: "00:15:23",
+        nowT: 202,
+        progress: "00:15:23",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "",
+        lastSceneText: "",
+        lastKfTime: 200,
+        lastKfFaceCtx: "",
+        lastKfIsEmptyTransition: true,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+      });
+      expect(replaceStep.trigger_kind).toBe("scene_cut");
+      expect(replaceStep.replace_last_keyframe).toBe(true);
+
+      const insertProp = evaluateCaptureStep({
+        data: { is_scene_change: true, visual_diff: 0.92, subtitles: [], face_summary: "" },
+        nowStr: "00:22:02",
+        nowT: 252,
+        progress: "00:22:02",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "",
+        lastSceneText: "",
+        lastKfTime: 250,
+        lastKfFaceCtx: "单人特写(中)",
+        lastKfIsEmptyTransition: false,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+      });
+      expect(insertProp.trigger_kind).toBe("scene_cut");
+
+      const reactFaceAfterProp = evaluateCaptureStep({
+        data: { is_scene_change: true, visual_diff: 0.9, subtitles: [], face_summary: "单人特写(中)" },
+        nowStr: "00:22:04",
+        nowT: 254,
+        progress: "00:22:04",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "",
+        lastSceneText: "",
+        lastKfTime: 252,
+        lastKfFaceCtx: "",
+        lastKfIsEmptyTransition: true,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+      });
+      expect(reactFaceAfterProp.trigger_kind).toBe("scene_cut");
+      expect(reactFaceAfterProp.replace_last_keyframe).toBeUndefined();
+
+      // (c) 同机位长对话：20s 无景别变化不重复刷屏；景别推近单人特写 5s 立即抓拍；同档位满 50s 补采 1 张表情帧
+      const midSkip = evaluateCaptureStep({
+        data: { is_scene_change: false, visual_diff: 0.38, subtitles: ["还在聊"], authoritative_subtitle: true, face_summary: "双人同框" },
+        nowStr: "00:16:00",
+        nowT: 320,
+        progress: "00:16:00",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "上一句",
+        lastSceneText: "",
+        lastKfTime: 300,
+        lastKfFaceCtx: "双人同框",
+        lastKfIsEmptyTransition: false,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+      });
+      expect(midSkip.trigger_reason).toBeNull();
+
+      const closeupStep = evaluateCaptureStep({
+        data: { is_scene_change: false, visual_diff: 0.4, subtitles: ["表情变了"], authoritative_subtitle: true, face_summary: "单人特写(左)" },
+        nowStr: "00:16:05",
+        nowT: 325,
+        progress: "00:16:05",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "还在聊",
+        lastSceneText: "",
+        lastKfTime: 320,
+        lastKfFaceCtx: "双人同框",
+        lastKfIsEmptyTransition: false,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+      });
+      expect(closeupStep.trigger_kind).toBe("face_sample");
+
+      const longSample = evaluateCaptureStep({
+        data: { is_scene_change: false, visual_diff: 0.35, subtitles: ["聊了一分钟"], authoritative_subtitle: true, face_summary: "双人同框" },
+        nowStr: "00:16:52",
+        nowT: 352,
+        progress: "00:16:52",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "表情变了",
+        lastSceneText: "",
+        lastKfTime: 300,
+        lastKfFaceCtx: "双人同框",
+        lastKfIsEmptyTransition: false,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+      });
+      expect(longSample.trigger_kind).toBe("face_sample");
+
+      // (d) P2-7: 正反打切回旧机位（isWindowRevisit=true）即便人脸档位变化，也不每 4s 误刷 face_sample
+      const revisitFaceSkip = evaluateCaptureStep({
+        data: {
+          is_scene_change: false,
+          visual_diff: 0.4,
+          min_window_diff: 0.3,
+          matched_window_label: "#1",
+          subtitles: [],
+          face_summary: "单人特写(左)",
+        },
+        nowStr: "00:17:00",
+        nowT: 360,
+        progress: "00:17:00",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "聊了一分钟",
+        lastSceneText: "",
+        lastKfTime: 352,
+        lastKfFaceCtx: "双人同框",
+        lastKfIsEmptyTransition: false,
+        subtitlesBuf: subsBuf,
+        windowRefMap: { "#1": realFrames[0]!.path },
+        contentMode: "drama",
+      });
+      expect(revisitFaceSkip.is_window_revisit).toBe(true);
+      expect(revisitFaceSkip.trigger_reason).toBeNull();
+
+      // (e) P2-6: macOS 13 Rev1（fp_revision=1）下 min_window_diff=0.35 (>0.20) 不误判为切回旧机位
+      const rev1Step = evaluateCaptureStep({
+        data: {
+          fp_revision: 1,
+          is_scene_change: true,
+          visual_diff: 0.55,
+          min_window_diff: 0.35,
+          matched_window_label: "#1",
+          subtitles: [],
+          face_summary: "单人特写(中)",
+        },
+        nowStr: "00:17:10",
+        nowT: 370,
+        progress: "00:17:10",
+        epTitle: "测试电影",
+        isPaused: false,
+        lastSubtitle: "",
+        lastSceneText: "",
+        lastKfTime: 360,
+        lastKfFaceCtx: "",
+        lastKfIsEmptyTransition: false,
+        subtitlesBuf: subsBuf,
+        windowRefMap: { "#1": realFrames[0]!.path },
+        contentMode: "drama",
+      });
+      expect(rev1Step.is_window_revisit).toBe(false);
+      expect(rev1Step.trigger_kind).toBe("scene_cut");
+    } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });

@@ -1007,6 +1007,9 @@ class CinemaTurnSnapshot {
     this.bridgeNote,
     this.gridMediaHash,
     this.gridMediaUrl,
+    this.gridMediaHashes = const <String>[],
+    this.gridMediaUrls = const <String>[],
+    this.panelsCount,
     this.reusedGrid = false,
     this.charactersCount,
     this.subtitlesCount = 0,
@@ -1028,6 +1031,9 @@ class CinemaTurnSnapshot {
   final String? bridgeNote;
   final String? gridMediaHash;
   final String? gridMediaUrl;
+  final List<String> gridMediaHashes;
+  final List<String> gridMediaUrls;
+  final int? panelsCount;
   final bool reusedGrid;
   final int? charactersCount;
   final int subtitlesCount;
@@ -1037,14 +1043,39 @@ class CinemaTurnSnapshot {
   final String? rawPromptBlock;
   final int capturedAt;
 
-  bool get hasGridImage => resolvedGridPath != null;
+  bool get hasGridImage => resolvedGridPaths.isNotEmpty;
 
   String? get resolvedGridPath {
-    final url = gridMediaUrl?.trim() ?? '';
-    if (url.isNotEmpty) return url;
-    final hash = gridMediaHash?.trim() ?? '';
-    if (hash.isNotEmpty) return '/api/v1/media/$hash';
-    return null;
+    final all = resolvedGridPaths;
+    return all.isEmpty ? null : all.first;
+  }
+
+  List<String> get resolvedGridPaths {
+    final out = <String>[];
+    if (gridMediaUrls.isNotEmpty) {
+      for (final raw in gridMediaUrls) {
+        final t = raw.trim();
+        if (t.isNotEmpty && !out.contains(t)) out.add(t);
+      }
+    } else if (gridMediaHashes.isNotEmpty) {
+      for (final raw in gridMediaHashes) {
+        final t = raw.trim();
+        if (t.isNotEmpty) {
+          final u = '/api/v1/media/$t';
+          if (!out.contains(u)) out.add(u);
+        }
+      }
+    }
+    if (out.isEmpty) {
+      final url = gridMediaUrl?.trim() ?? '';
+      if (url.isNotEmpty) {
+        out.add(url);
+      } else {
+        final hash = gridMediaHash?.trim() ?? '';
+        if (hash.isNotEmpty) out.add('/api/v1/media/$hash');
+      }
+    }
+    return out;
   }
 
   String? get modeLabel {
@@ -1076,6 +1107,23 @@ class CinemaTurnSnapshot {
             .toList(growable: false)
         : const <String>[];
 
+    final rawGridHashes = json['gridMediaHashes'];
+    final gridHashes = rawGridHashes is List<dynamic>
+        ? rawGridHashes
+            .whereType<String>()
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
+    final rawGridUrls = json['gridMediaUrls'];
+    final gridUrls = rawGridUrls is List<dynamic>
+        ? rawGridUrls
+            .whereType<String>()
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
+
     return CinemaTurnSnapshot(
       sessionId: (json['sessionId'] as String? ?? '').trim(),
       title: clean(json['title']) ?? '伴看视频',
@@ -1088,6 +1136,9 @@ class CinemaTurnSnapshot {
       bridgeNote: clean(json['bridgeNote']),
       gridMediaHash: clean(json['gridMediaHash']),
       gridMediaUrl: clean(json['gridMediaUrl']),
+      gridMediaHashes: gridHashes,
+      gridMediaUrls: gridUrls,
+      panelsCount: (json['panelsCount'] as num?)?.toInt(),
       reusedGrid: json['reusedGrid'] == true,
       charactersCount: (json['charactersCount'] as num?)?.toInt(),
       subtitlesCount: (json['subtitlesCount'] as num?)?.toInt() ?? 0,
@@ -4354,11 +4405,12 @@ class CinemaSettings {
     this.stopOnEnd = true,
     this.audioRewindEnabled = true,
     this.relayEnabled = true,
-    this.relayPollIntervalSec = 20,
+    this.relayPollIntervalSec = 10,
+    this.relayGridFrames = 9,
     this.relayThreshold = 75,
     this.relayMaxChars = 3600,
     this.proactiveCommentEnabled = false,
-    this.proactiveCooldownMin = 5,
+    this.proactiveCooldownMin = 2,
   });
 
   final String bridgeUrl;
@@ -4373,6 +4425,7 @@ class CinemaSettings {
   final bool audioRewindEnabled;
   final bool relayEnabled;
   final int relayPollIntervalSec;
+  final int relayGridFrames;
   final int relayThreshold;
   final int relayMaxChars;
   final bool proactiveCommentEnabled;
@@ -4407,11 +4460,12 @@ class CinemaSettings {
       stopOnEnd: json['stopOnEnd'] != false,
       audioRewindEnabled: json['audioRewindEnabled'] != false,
       relayEnabled: json['relayEnabled'] != false,
-      relayPollIntervalSec: (json['relayPollIntervalSec'] as num?)?.toInt() ?? 20,
+      relayPollIntervalSec: (json['relayPollIntervalSec'] as num?)?.toInt() ?? 10,
+      relayGridFrames: (json['relayGridFrames'] as num?)?.toInt() ?? 9,
       relayThreshold: (json['relayThreshold'] as num?)?.toInt() ?? 75,
       relayMaxChars: (json['relayMaxChars'] as num?)?.toInt() ?? 3600,
       proactiveCommentEnabled: json['proactiveCommentEnabled'] == true,
-      proactiveCooldownMin: (json['proactiveCooldownMin'] as num?)?.toInt() ?? 5,
+      proactiveCooldownMin: (json['proactiveCooldownMin'] as num?)?.toInt() ?? 2,
     );
   }
 }

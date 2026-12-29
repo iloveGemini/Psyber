@@ -77,6 +77,12 @@ export interface CinemaTurnSnapshot {
   bridgeNote?: string;
   gridMediaHash?: string;
   gridMediaUrl?: string;
+  /** 当轮全部动态分镜图哈希（1~2 张，最多 18 格；向下兼容保留 gridMediaHash 指向首图） */
+  gridMediaHashes?: string[];
+  /** 当轮全部动态分镜图 URL（1~2 张；向下兼容保留 gridMediaUrl 指向首图） */
+  gridMediaUrls?: string[];
+  /** 本轮动态分镜图实际格数（1..18） */
+  panelsCount?: number;
   reusedGrid?: boolean;
   charactersCount?: number;
   /** 本轮已核实角色简表（仅传给当轮 digest 摘要模型，防错角色污染摘要） */
@@ -197,6 +203,13 @@ export interface CinemaBridgeHealth {
   content_mode_override?: string;
   subtitles_buffered?: number;
   keyframes_buffered?: number;
+  unpulled_keyframes?: number;
+  unpulled_scene_frames?: number;
+  seconds_since_last_sub?: number | null;
+  seconds_since_last_pull?: number | null;
+  last_event_was_scene_cut?: boolean;
+  grid_count?: number;
+  panels_count?: number;
   audio_rewind_enabled?: boolean;
   audio_rewind_supported?: boolean;
 }
@@ -228,11 +241,13 @@ export interface CinemaBridgeStatus {
 
 export interface CinemaRelayHarvestResult {
   action: "idle" | "skipped_paused" | "below_threshold" | "unreachable" | "harvested";
+  triggerReason?: "grid_full" | "dialogue_pause" | "subtitle_cap" | "solo_switch";
   sessionId?: string;
   title?: string;
   progress?: string;
   isPaused?: boolean;
   bufferedBefore?: number;
+  unpulledKeyframesBefore?: number;
   watermarkSeq?: number;
   eventId?: string;
   segmentsCount?: number;
@@ -249,6 +264,7 @@ export type CinemaRelayDigester = (opts: {
   timelineText: string;
   verifiedCharacters?: string[];
   inlineImage?: { data: string; mimeType: string };
+  inlineImages?: Array<{ data: string; mimeType: string }>;
   signal?: AbortSignal;
 }) => Promise<string | null>;
 
@@ -286,6 +302,8 @@ interface CinemaPullPack {
   window_owner?: string;
   window_bundle_id?: string;
   grid_image_path?: string;
+  grid_image_paths?: string[];
+  grid_panels?: unknown[];
   characters?: unknown[];
   subtitles_timeline?: unknown[];
   scene_texts_timeline?: unknown[];
@@ -734,6 +752,16 @@ const MAX_PENDING_RELAY_CONTENT_CHARS = 24_000;
 
 function isCinemaProactiveWakeReason(wakeReason?: string | null): boolean {
   return Boolean(wakeReason && wakeReason.includes("一起看《"));
+}
+
+function formatCinemaAttachedGridNote(imageCount: number, panelsCount?: number): string {
+  const panelNote =
+    panelsCount !== undefined && panelsCount > 0
+      ? `（共 ${panelsCount} 格${imageCount > 1 ? `，拆为 ${imageCount} 张图，编号连续 #1..#${panelsCount}` : "，按角标 #1..#N 顺序对应时间轴"}，首张顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）`
+      : imageCount > 1
+        ? `（拆为 ${imageCount} 张图，按角标 #1..#N 顺序对应时间轴，首张顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）`
+        : "（按角标 #1..#N 顺序对应时间轴，顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）";
+  return `- 本轮已随消息附上对应动态分镜画面${panelNote}。`;
 }
 
 function buildCinemaBaseConstraintLines(overlayActive: boolean): string[] {
@@ -1189,17 +1217,22 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     return null;
   }
 
-  /** 代理拉取最新四宫格二进制（供 Flutter 跨端预览，免客户端直连 127.0.0.1:18765） */
-  async proxyLatestGridImage(signal?: AbortSignal): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+  /** 代理拉取最新动态分镜图二进制（支持 index=0/1，供 Flutter 跨端预览与快照展示） */
+  async proxyLatestGridImage(
+    signal?: AbortSignal,
+    index = 0,
+  ): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    const safeIndex = Number.isFinite(index) && index > 0 ? Math.trunc(index) : 0;
+    const relPath = safeIndex > 0 ? `/api/grid.jpg?index=${safeIndex}` : "/api/grid.jpg";
     if (this.shouldUseInProcessBridge()) {
-      const res = await this.inProcessBridge?.readImage("/api/grid.jpg");
+      const res = await this.inProcessBridge?.readImage(relPath);
       if (!res || res.bytes.byteLength === 0 || res.bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) return null;
       return res;
     }
     const base = this.getBridgeBaseUrl();
     if (!base) return null;
     try {
-      const resp = await this.fetchImpl(`${base}/api/grid.jpg`, {
+      const resp = await this.fetchImpl(`${base}${relPath}`, {
         method: "GET",
         signal: combineAbortSignals(this.getCinemaConfig().timeoutMs, signal),
       });
@@ -2002,6 +2035,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       contentMode?: string;
       contentModeOverride?: string;
       bridgeConnected?: boolean;
+      panelsCount?: number;
       onlyUpdateIfChanged: boolean;
     },
   ): { segmentsCount: number; totalChars: number; watermarkSeq: number } {
@@ -2061,6 +2095,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         ...(windowBundleId ? { windowBundleId } : {}),
         ...(contentMode ? { contentMode } : {}),
         ...(contentModeOverride ? { contentModeOverride } : {}),
+        ...(fields.panelsCount !== undefined ? { panelsCount: fields.panelsCount } : {}),
         relaySegmentsCount: stats.segmentsCount,
         relayChars: stats.totalChars,
       },
@@ -2215,6 +2250,48 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         Number.isFinite(health.subtitles_buffered)
           ? health.subtitles_buffered
           : 0;
+      const unpulledKeyframes =
+        typeof health.unpulled_keyframes === "number" &&
+        Number.isFinite(health.unpulled_keyframes)
+          ? health.unpulled_keyframes
+          : 0;
+      const unpulledSceneFrames =
+        typeof health.unpulled_scene_frames === "number" &&
+        Number.isFinite(health.unpulled_scene_frames)
+          ? health.unpulled_scene_frames
+          : unpulledKeyframes;
+      const secondsSinceLastSub =
+        typeof health.seconds_since_last_sub === "number" &&
+        Number.isFinite(health.seconds_since_last_sub)
+          ? health.seconds_since_last_sub
+          : null;
+      const lastEventWasSceneCut = health.last_event_was_scene_cut === true;
+
+      // 三轨自然节奏收割条件：
+      // 1. 视觉满格主轨（贴合电影剪辑节奏）：未拉取的新场景锚点帧（真切镜/画面字卡）达到 relayGridFrames（默认 9 帧）；
+      //    若正值连续对白（< 2.5s）且尚未达 relayGridFrames + 3，则稍候句间停顿避免半句话拦腰截断
+      const gridFullReady =
+        unpulledSceneFrames >= cfg.relayGridFrames &&
+        (unpulledSceneFrames >= cfg.relayGridFrames + 3 ||
+          lastEventWasSceneCut ||
+          secondsSinceLastSub === null ||
+          secondsSinceLastSub >= 2.5);
+      // 2. 对白密集 + 自然气口（防室内话痨戏半天不切大场景）：达到软门槛且遇切场或对白留白 >= 5s
+      const dialogueSoftMin = Math.max(25, Math.floor(cfg.relayThreshold * 0.55));
+      const dialoguePauseReady =
+        buffered >= dialogueSoftMin &&
+        (lastEventWasSceneCut || (secondsSinceLastSub !== null && secondsSinceLastSub >= 5.0));
+      // 3. 台词硬上限兜底（防 cowatch 100 句队列溢出）
+      const subtitleCapReady = buffered >= cfg.relayThreshold;
+      const harvestTriggerReason: CinemaRelayHarvestResult["triggerReason"] = soloShouldFlush
+        ? "solo_switch"
+        : gridFullReady
+          ? "grid_full"
+          : dialoguePauseReady
+            ? "dialogue_pause"
+            : subtitleCapReady
+              ? "subtitle_cap"
+              : undefined;
 
       // 即使处于暂停态或字幕缓冲未达收割阈值，只要 /health 中的剧名/集数/进度/暂停态/窗口态/模式有变化，也立即同步会话并推送 SSE（不刷新 lastHeartbeatAt）
       const syncHealthMetadata = () => {
@@ -2262,7 +2339,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           return { action: "skipped_paused" };
         }
       }
-      if (buffered < cfg.relayThreshold && !soloShouldFlush) {
+      if (!harvestTriggerReason) {
         syncHealthMetadata();
         return {
           action: "below_threshold",
@@ -2271,6 +2348,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           progress: healthProgress || undefined,
           isPaused: false,
           bufferedBefore: buffered,
+          unpulledKeyframesBefore: unpulledKeyframes,
         };
       }
 
@@ -2359,14 +2437,28 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           ? (typeof active.metadata.progress === "string" ? active.metadata.progress : progress || undefined)
           : (progress || undefined);
       const verifiedCharacters = extractVerifiedCharacters(pack.characters);
-      let inlineImage: { data: string; mimeType: string } | undefined;
-      const gridPath = (pack.grid_image_path || "").trim();
-      if (this.deps.digestRelaySegment && gridPath) {
-        const fetched = await this.fetchBridgeImage("/api/grid.jpg", gridPath, signal).catch(() => null);
-        if (fetched) {
-          inlineImage = { data: fetched.image.data, mimeType: fetched.image.mimeType };
+      const relayGridPaths = Array.isArray(pack.grid_image_paths)
+        ? pack.grid_image_paths
+            .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+            .map((p) => p.trim())
+            .slice(0, 2)
+        : [];
+      const primaryRelayGrid = (relayGridPaths[0] || pack.grid_image_path || "").trim();
+      const effectiveRelayGridPaths =
+        relayGridPaths.length > 0 ? relayGridPaths : primaryRelayGrid ? [primaryRelayGrid] : [];
+      const inlineImages: Array<{ data: string; mimeType: string }> = [];
+      if (this.deps.digestRelaySegment && effectiveRelayGridPaths.length > 0) {
+        for (let gIdx = 0; gIdx < effectiveRelayGridPaths.length; gIdx++) {
+          const gPath = effectiveRelayGridPaths[gIdx]!;
+          const relGridUrl = gIdx === 0 ? "/api/grid.jpg" : `/api/grid.jpg?index=${gIdx}`;
+          const fetched = await this.fetchBridgeImage(relGridUrl, gPath, signal).catch(() => null);
+          if (!fetched) continue;
+          if (gIdx > 0 && inlineImages.some((im) => im.data === fetched.image.data)) continue;
+          inlineImages.push({ data: fetched.image.data, mimeType: fetched.image.mimeType });
         }
       }
+      const inlineImage = inlineImages[0];
+      const relayPanelsCount = Array.isArray(pack.grid_panels) ? pack.grid_panels.length : undefined;
 
       let summarized = false;
       let persistedContent = "";
@@ -2381,6 +2473,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             timelineText: text,
             ...(verifiedCharacters.length > 0 ? { verifiedCharacters } : {}),
             ...(inlineImage ? { inlineImage } : {}),
+            ...(inlineImages.length > 0 ? { inlineImages } : {}),
             signal,
           });
           if (digested && digested.trim()) {
@@ -2472,6 +2565,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         windowBundleId: packWindowBundleId,
         contentMode: healthMode,
         contentModeOverride: healthModeOverride,
+        ...(relayPanelsCount !== undefined && relayPanelsCount > 0
+          ? { panelsCount: relayPanelsCount }
+          : {}),
         onlyUpdateIfChanged: false,
       });
       if (Array.isArray(pack.characters)) {
@@ -2480,11 +2576,13 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
       return {
         action: "harvested",
+        ...(harvestTriggerReason ? { triggerReason: harvestTriggerReason } : {}),
         sessionId: active.id,
         title: nextTitle,
         progress: progress || undefined,
         isPaused: packIsPaused,
         bufferedBefore: buffered,
+        unpulledKeyframesBefore: unpulledKeyframes,
         ...(seq !== undefined ? { watermarkSeq: seq } : {}),
         ...(relayEventId ? { eventId: relayEventId } : {}),
         segmentsCount: stats.segmentsCount,
@@ -4145,20 +4243,37 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         "cinema";
       const topicHint = normalizeTopicHint(title);
       const images: ToolResultImage[] = [];
-      if (this.deps.media && typeof snap.gridMediaHash === "string" && snap.gridMediaHash.trim()) {
-        try {
-          const asset = await this.deps.media.readForLlm(snap.gridMediaHash.trim());
-          if (asset && !asset.expired && asset.mimeType.startsWith("image/")) {
-            images.push({
-              type: "image",
-              data: asset.base64,
-              mimeType: asset.mimeType,
-            });
+      if (this.deps.media) {
+        const rawReplayHashes =
+          Array.isArray(snap.gridMediaHashes) && snap.gridMediaHashes.length > 0
+            ? snap.gridMediaHashes.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+            : typeof snap.gridMediaHash === "string" && snap.gridMediaHash.trim()
+              ? [snap.gridMediaHash]
+              : [];
+        const seenReplayHashes = new Set<string>();
+        for (const rawHash of rawReplayHashes) {
+          const cleanHash = rawHash.trim();
+          if (!cleanHash || seenReplayHashes.has(cleanHash)) continue;
+          seenReplayHashes.add(cleanHash);
+          try {
+            const asset = await this.deps.media.readForLlm(cleanHash);
+            if (asset && !asset.expired && asset.mimeType.startsWith("image/")) {
+              images.push({
+                type: "image",
+                data: asset.base64,
+                mimeType: asset.mimeType,
+              });
+            }
+          } catch {
+            // 历史分镜图过期或不可读时降级为纯文本快照或保留其余分镜图
           }
-        } catch {
-          // 历史四宫格过期或不可读时降级为纯文本快照
+          if (images.length >= 2) break;
         }
       }
+      const replayPanelsCount =
+        typeof snap.panelsCount === "number" && Number.isFinite(snap.panelsCount) && snap.panelsCount > 0
+          ? Math.trunc(snap.panelsCount)
+          : undefined;
       const replayOverlayActive = this.getActiveSession()?.metadata.overlayMode === true;
       const headerAttrs = [
         `slug="cinema"`,
@@ -4175,9 +4290,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         lines.push(`- 采集状态：${snap.bridgeNote.trim()}`);
       }
       if (images.length > 0) {
-        lines.push(
-          "- 本轮已随消息附上对应 2×2 四宫格画面（#1左上→#2右上→#3左下→#4右下，仅本轮可见，下轮自动回收）。",
-        );
+        lines.push(formatCinemaAttachedGridNote(images.length, replayPanelsCount));
       }
       const rawPrompt = typeof snap.rawPromptBlock === "string" ? snap.rawPromptBlock.trim() : "";
       if (rawPrompt) {
@@ -4245,7 +4358,15 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             bridgeNote =
               "伴看采集暂未检测到视频窗口（可能窗口已最小化、被切至其他桌面或已关闭），本轮画面与台词未更新。";
           }
-          const gridPath = (pack.grid_image_path || "").trim();
+          const gridPathsFromPack = Array.isArray(pack.grid_image_paths)
+            ? pack.grid_image_paths
+                .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+                .map((p) => p.trim())
+                .slice(0, 2)
+            : [];
+          const gridPath = (gridPathsFromPack[0] || pack.grid_image_path || "").trim();
+          const effectiveGridPaths = gridPathsFromPack.length > 0 ? gridPathsFromPack : gridPath ? [gridPath] : [];
+          const panelsCount = Array.isArray(pack.grid_panels) ? pack.grid_panels.length : undefined;
           const posSec = parseProgressToSec(progress);
           this.syncRelaySessionAndDrama(active.id, dramaName);
 
@@ -4268,41 +4389,50 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
           let gridMediaHash: string | undefined;
           let gridMediaUrl: string | undefined;
+          const gridMediaHashes: string[] = [];
+          const gridMediaUrls: string[] = [];
           let reusedGrid = false;
-          if (gridPath) {
-            const fetched = await this.fetchBridgeImage("/api/grid.jpg", gridPath, opts.signal);
-            if (fetched) {
-              images.push(fetched.image);
-              if (this.deps.media) {
-                try {
-                  const saved = await this.deps.media.save({
-                    bytes: fetched.bytes,
-                    mimeType: fetched.image.mimeType,
-                    origin: "cinema_frame",
-                    nowMs,
-                    activitySessionId: active.id,
-                    pinned: false,
-                  });
-                  gridMediaHash = saved.hash;
-                  gridMediaUrl = saved.url;
-                  const hasSubstantiveWeaved = weavedTimeline.some((raw) => {
-                    const line = raw.trim();
-                    return line.length > 0 && !line.startsWith("📍") && line !== "[更早台词]";
-                  });
-                  if (
-                    this.lastSentGridHash === saved.hash &&
-                    subtitlesTimeline.length === 0 &&
-                    sceneTextsTimeline.length === 0 &&
-                    !hasSubstantiveWeaved
-                  ) {
-                    reusedGrid = true;
-                  }
-                  this.lastSentGridHash = saved.hash;
-                } catch {
-                  // 媒体仓存图失败不阻断伴看主链路
-                }
+          for (let gIdx = 0; gIdx < effectiveGridPaths.length; gIdx++) {
+            const gPath = effectiveGridPaths[gIdx]!;
+            const relGridUrl = gIdx === 0 ? "/api/grid.jpg" : `/api/grid.jpg?index=${gIdx}`;
+            const fetched = await this.fetchBridgeImage(relGridUrl, gPath, opts.signal);
+            if (!fetched) break;
+            if (gIdx > 0 && images.some((im) => im.data === fetched.image.data)) break;
+            images.push(fetched.image);
+            if (this.deps.media) {
+              try {
+                const saved = await this.deps.media.save({
+                  bytes: fetched.bytes,
+                  mimeType: fetched.image.mimeType,
+                  origin: "cinema_frame",
+                  nowMs,
+                  activitySessionId: active.id,
+                  pinned: false,
+                });
+                gridMediaHashes.push(saved.hash);
+                gridMediaUrls.push(saved.url);
+              } catch {
+                // 媒体仓存图失败不阻断伴看主链路
               }
             }
+          }
+          if (gridMediaHashes.length > 0) {
+            gridMediaHash = gridMediaHashes[0];
+            gridMediaUrl = gridMediaUrls[0];
+            const combinedSig = gridMediaHashes.join(",");
+            const hasSubstantiveWeaved = weavedTimeline.some((raw) => {
+              const line = raw.trim();
+              return line.length > 0 && !line.startsWith("📍") && line !== "[更早台词]";
+            });
+            if (
+              this.lastSentGridHash === combinedSig &&
+              subtitlesTimeline.length === 0 &&
+              sceneTextsTimeline.length === 0 &&
+              !hasSubstantiveWeaved
+            ) {
+              reusedGrid = true;
+            }
+            this.lastSentGridHash = combinedSig;
           }
 
           const nextTitle = dramaName || episodeTitle || active.title;
@@ -4353,6 +4483,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                   }
                 : {}),
               ...(gridPath ? { latestFrameUrl: `/api/v1/activities/cinema/grid?t=${nowMs}` } : {}),
+              ...(panelsCount !== undefined && panelsCount > 0 ? { panelsCount } : {}),
               relaySegmentsCount: postRelayStats.segmentsCount,
               relayChars: postRelayStats.totalChars,
             },
@@ -4372,6 +4503,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             ...(bridgeNote ? { bridgeNote } : {}),
             ...(gridMediaHash ? { gridMediaHash } : {}),
             ...(gridMediaUrl ? { gridMediaUrl } : {}),
+            ...(gridMediaHashes.length > 0 ? { gridMediaHashes } : {}),
+            ...(gridMediaUrls.length > 0 ? { gridMediaUrls } : {}),
+            ...(panelsCount !== undefined && panelsCount > 0 ? { panelsCount } : {}),
             ...(reusedGrid ? { reusedGrid: true } : {}),
             ...(Array.isArray(pack.characters) ? { charactersCount: pack.characters.length } : {}),
             ...(verifiedCharacters.length > 0 ? { verifiedCharacters } : {}),
@@ -4455,15 +4589,21 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           capturedAt: nowMs,
         };
       } else if (opts.mode === "wake") {
-        // 第 2 层伴看主动搭话（wake 模式）：前情接力已作为 cinema_relay 持久化进入历史消息，此处附当轮临时四宫格；
-        // 仅由伴看主动搭话触发的唤醒才落盘四宫格媒体并生成伴看快照，避免闹钟/纸条/脉冲唤醒被错认成伴看卡
+        // 第 2 层伴看按节奏主动搭话（wake 模式）：前情接力已作为 cinema_relay 持久化进入历史消息，此处附当轮动态分镜图（1~2 张）；
+        // 仅由伴看主动搭话触发的唤醒才落盘分镜媒体并生成伴看快照，避免闹钟/纸条/脉冲唤醒被错认成伴看卡
         const isCinemaWake = isCinemaProactiveWakeReason(opts.wakeReason);
         relaySegmentsCount = this.pendingRelaySegments.length;
+        const wakeHasWindow = effectiveSession.metadata.hasWindow !== false;
         let gridMediaHash: string | undefined;
         let gridMediaUrl: string | undefined;
-        if (bridgeConfigured && active.metadata.bridgeConnected !== false) {
-          const fetched = await this.fetchBridgeImage("/api/grid.jpg", undefined, opts.signal);
-          if (fetched) {
+        const gridMediaHashes: string[] = [];
+        const gridMediaUrls: string[] = [];
+        if (bridgeConfigured && active.metadata.bridgeConnected !== false && wakeHasWindow) {
+          for (let gIdx = 0; gIdx < 2; gIdx++) {
+            const relGridUrl = gIdx === 0 ? "/api/grid.jpg" : `/api/grid.jpg?index=${gIdx}`;
+            const fetched = await this.fetchBridgeImage(relGridUrl, undefined, opts.signal);
+            if (!fetched) break;
+            if (gIdx > 0 && images.some((im) => im.data === fetched.image.data)) break;
             images.push(fetched.image);
             if (isCinemaWake && this.deps.media) {
               try {
@@ -4475,12 +4615,16 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                   activitySessionId: active.id,
                   pinned: false,
                 });
-                gridMediaHash = saved.hash;
-                gridMediaUrl = saved.url;
+                gridMediaHashes.push(saved.hash);
+                gridMediaUrls.push(saved.url);
               } catch {
                 // 媒体仓存图失败不阻断伴看主链路
               }
             }
+          }
+          if (gridMediaHashes.length > 0) {
+            gridMediaHash = gridMediaHashes[0];
+            gridMediaUrl = gridMediaUrls[0];
           }
         }
         if (isCinemaWake) {
@@ -4501,6 +4645,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             Number.isFinite(effectiveSession.metadata.charactersCount)
               ? effectiveSession.metadata.charactersCount
               : undefined;
+          const wakePanelsCount =
+            typeof effectiveSession.metadata.panelsCount === "number" &&
+            Number.isFinite(effectiveSession.metadata.panelsCount) &&
+            effectiveSession.metadata.panelsCount > 0
+              ? Math.trunc(effectiveSession.metadata.panelsCount)
+              : undefined;
           const weavedTimeline = buildRecentRelayTimeline(this.pendingRelaySegments, 80);
           snapshot = {
             sessionId: effectiveSession.id,
@@ -4508,9 +4658,13 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             ...(episodeTitle && episodeTitle !== effectiveSession.title ? { episodeTitle } : {}),
             ...(progress ? { progress } : {}),
             ...(contentMode ? { contentMode } : {}),
+            ...(!wakeHasWindow ? { hasWindow: false } : {}),
             bridgeConnected: effectiveSession.metadata.bridgeConnected !== false,
             ...(gridMediaHash ? { gridMediaHash } : {}),
             ...(gridMediaUrl ? { gridMediaUrl } : {}),
+            ...(gridMediaHashes.length > 0 ? { gridMediaHashes } : {}),
+            ...(gridMediaUrls.length > 0 ? { gridMediaUrls } : {}),
+            ...(wakePanelsCount !== undefined ? { panelsCount: wakePanelsCount } : {}),
             ...(charactersCount !== undefined ? { charactersCount } : {}),
             ...(relaySegmentsCount > 0 ? { relaySegmentsCount } : {}),
             ...(weavedTimeline.length > 0 ? { weavedTimeline } : {}),
@@ -4533,8 +4687,13 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       const lines: string[] = [
         `<active_activity ${headerAttrs}>`,
         ...buildCinemaBaseConstraintLines(overlayActive),
+        ...(opts.mode === "wake" && isCinemaProactiveWakeReason(opts.wakeReason)
+          ? [
+              "- 此为伴看节奏自动推送，无须硬接话；觉得有话想聊再开口，没必要说就仅输出 [SILENT] 接着看。",
+            ]
+          : []),
         "- 本轮可用观影专属工具（经 tool_call 调用）：",
-        "  - cinema.save_character：更新已有角色文字备注会立即生效；新建角色或传 panel_progress/from_panel=1..4 抠剧照时，会生成人脸预览卡交由对方确认或编辑后再正式入表",
+        "  - cinema.save_character：更新已有角色文字备注会立即生效；新建角色或传 panel_progress/from_panel=1..18 抠剧照时，会生成人脸预览卡交由对方确认或编辑后再正式入表",
         "  - cinema.rename_character：将暂代称呼归并为真实姓名（提交给对方确认或编辑后生效并迁移头像）",
         this.getCinemaConfig().audioRewindEnabled
           ? "  - cinema.get_frame_at：按进度时间（如 \"12:03\"）或 seconds_ago 回看漏掉的纯画面/字卡关键帧；若想顺带亲耳听回溯最近 60 秒内的伴看原声（台词/BGM/声效），可传 include_audio=true（可选 audio_duration_sec=5..30，默认 15）"
@@ -4587,7 +4746,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         }
       }
       if (images.length > 0) {
-        lines.push("- 本轮已随消息附上最新 2×2 四宫格画面（#1左上→#2右上→#3左下→#4右下，顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）。");
+        lines.push(formatCinemaAttachedGridNote(images.length, snapshot?.panelsCount));
       }
       if (cowatchPromptBlock) {
         lines.push("", cowatchPromptBlock);
@@ -4666,7 +4825,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       tier: 2,
       security: "auto",
       description:
-        "登记或更新当前剧集的角色档案，支持传入 panel_progress 或 from_panel（1~4）自动从四宫格抠取人脸定妆照防脸盲",
+        "登记或更新当前剧集的角色档案，支持传入 panel_progress 或 from_panel（1~18）自动从分镜图抠取人脸定妆照防脸盲",
       tags: ["cinema", "cowatch", "character", "角色", "定妆照", "防脸盲"],
       parameters: {
         type: "object",
@@ -4676,7 +4835,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           visual_traits: { type: "string", description: "五官/发型/固定外貌特征" },
           current_outfit: { type: "string", description: "当前剧情阶段的装扮" },
           speech_relations: { type: "string", description: "人物关系与说话特征" },
-          from_panel: { type: "integer", description: "从本轮四宫格第 1~4 格自动抠取人脸定妆照（0 不抠图）" },
+          from_panel: { type: "integer", description: "从本轮分镜图第 1~18 格自动抠取人脸定妆照（0 不抠图）" },
           panel_progress: { type: "string", description: "优先于 from_panel：目标分镜时间角标（如 12:03）" },
           face_strategy: {
             type: "string",

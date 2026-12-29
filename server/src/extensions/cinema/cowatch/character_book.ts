@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { CoWatchConfig, getConfig } from "./config.js";
+import { CoWatchConfig, GRID_MAX_TOTAL_PANELS, getConfig } from "./config.js";
 import { resolveHelperBin } from "./helper_client.js";
 import type { KeyframeRecord } from "./timeline.js";
 
@@ -121,6 +121,8 @@ export function scoreKeyframeImportance(
     } else {
       base = 3.3;
     }
+  } else if (evType === "face_sample") {
+    base = 2.9;
   } else if (evType === "sub" || (!evType && reason.startsWith("台词"))) {
     base = 2.6;
   } else if (evType === "motion" || (!evType && reason.startsWith("动作剧变"))) {
@@ -143,7 +145,9 @@ export function scoreKeyframeImportance(
   } else if (faceCtx) {
     faceBonus += 0.3;
   } else if (evType === "scene_cut" || evType === "fallback" || evType === "scene_text" || !evType) {
-    faceBonus -= 0.3;
+    // 既无人脸也无字卡与台词的纯空镜过渡帧在超上限竞争时进一步让位
+    const noTextOrSub = !String(kf.subtitle || "").trim() && !String(kf.scene_text || "").trim();
+    faceBonus -= evType === "scene_cut" && noTextOrSub ? 0.7 : 0.3;
   }
 
   let subTxt = String(kf.subtitle || "").trim();
@@ -162,6 +166,17 @@ function extractKfTs(kf: KeyframeRecord): number | null {
     if (Number.isFinite(val) && val > 0) return val;
   }
   return null;
+}
+
+export function isSceneAnchorKeyframe(kf: KeyframeRecord): boolean {
+  const evType = String(kf.event_type || "");
+  if (evType === "scene_cut" || evType === "sub_cut" || evType === "scene_text") return true;
+  const reason = String(kf.reason || "");
+  return (
+    reason.startsWith("镜头切换") ||
+    reason.startsWith("台词+切镜") ||
+    reason.startsWith("画面文字:")
+  );
 }
 
 export function selectKeyframesForGrid(
@@ -183,23 +198,6 @@ export function selectKeyframesForGrid(
   const allTsValid = timestamps.every((t): t is number => t !== null);
   const useTimeBuckets = allTsValid && timestamps[n - 1]! - timestamps[0]! >= 4.0;
 
-  const buckets: number[][] = Array.from({ length: maxPanels }, () => []);
-  if (useTimeBuckets) {
-    const tMin = timestamps[0]!;
-    const span = timestamps[n - 1]! - tMin;
-    for (let idx = 0; idx < n; idx++) {
-      let b = Math.floor(((timestamps[idx]! - tMin) / span) * maxPanels);
-      if (b >= maxPanels) b = maxPanels - 1;
-      buckets[b].push(idx);
-    }
-  } else {
-    for (let b = 0; b < maxPanels; b++) {
-      const startI = Math.floor((b * n) / maxPanels);
-      const endI = Math.floor(((b + 1) * n) / maxPanels);
-      for (let i = startI; i < endI; i++) buckets[b].push(i);
-    }
-  }
-
   const chosenIndices: number[] = [];
   const chosenSceneKeys = new Set<string>();
   const chosenSubs = new Set<string>();
@@ -207,6 +205,8 @@ export function selectKeyframesForGrid(
   const effectiveScore = (idx: number, recencyRatio = 0.0): number => {
     const kf = items[idx];
     let sc = scoreKeyframeImportance(kf, { seenSceneTexts: chosenSceneKeys });
+    // 场景锚点帧（真切镜/画面字卡）加权，避免在多帧竞争时被普通补帧挤掉
+    if (isSceneAnchorKeyframe(kf)) sc += 1.4;
     const sk = normSceneTextKey(kf);
     if (sk && chosenSceneKeys.has(sk)) sc -= 2.2;
     const sub = String(kf.subtitle || "").trim();
@@ -222,22 +222,62 @@ export function selectKeyframesForGrid(
     if (sub) chosenSubs.add(sub);
   };
 
-  for (let b = 0; b < buckets.length; b++) {
-    const bIndices = buckets[b];
-    if (bIndices.length === 0) continue;
-    const isLast = b === maxPanels - 1;
-    const bLen = Math.max(1, bIndices.length - 1);
-    let bestIdx = bIndices[0];
-    let bestScore = -Infinity;
-    for (let pos = 0; pos < bIndices.length; pos++) {
-      const idx = bIndices[pos];
-      const sc = effectiveScore(idx, isLast ? 0.15 * (pos / bLen) : 0.0);
-      if (sc > bestScore || (sc === bestScore && idx > bestIdx)) {
-        bestScore = sc;
-        bestIdx = idx;
+  // 当本轮不重复的新场景锚点总数未超出上限时，先全部保底入选（切一个新场景至少留一帧，重复画面字卡不重复占位）
+  const sceneAnchorIndices: number[] = [];
+  const seenAnchorSceneTexts = new Set<string>();
+  for (let idx = 0; idx < n; idx++) {
+    const kf = items[idx]!;
+    if (!isSceneAnchorKeyframe(kf)) continue;
+    const isTextAnchor =
+      String(kf.event_type || "") === "scene_text" || String(kf.reason || "").startsWith("画面文字:");
+    if (isTextAnchor) {
+      const sk = normSceneTextKey(kf);
+      if (sk) {
+        if (seenAnchorSceneTexts.has(sk)) continue;
+        seenAnchorSceneTexts.add(sk);
       }
     }
-    recordPick(bestIdx);
+    sceneAnchorIndices.push(idx);
+  }
+  if (sceneAnchorIndices.length > 0 && sceneAnchorIndices.length <= maxPanels) {
+    for (const idx of sceneAnchorIndices) {
+      recordPick(idx);
+    }
+  } else {
+    const buckets: number[][] = Array.from({ length: maxPanels }, () => []);
+    if (useTimeBuckets) {
+      const tMin = timestamps[0]!;
+      const span = timestamps[n - 1]! - tMin;
+      for (let idx = 0; idx < n; idx++) {
+        let b = Math.floor(((timestamps[idx]! - tMin) / span) * maxPanels);
+        if (b >= maxPanels) b = maxPanels - 1;
+        buckets[b].push(idx);
+      }
+    } else {
+      for (let b = 0; b < maxPanels; b++) {
+        const startI = Math.floor((b * n) / maxPanels);
+        const endI = Math.floor(((b + 1) * n) / maxPanels);
+        for (let i = startI; i < endI; i++) buckets[b].push(i);
+      }
+    }
+
+    for (let b = 0; b < buckets.length; b++) {
+      const bIndices = buckets[b];
+      if (bIndices.length === 0) continue;
+      const isLast = b === maxPanels - 1;
+      const bLen = Math.max(1, bIndices.length - 1);
+      let bestIdx = bIndices[0];
+      let bestScore = -Infinity;
+      for (let pos = 0; pos < bIndices.length; pos++) {
+        const idx = bIndices[pos];
+        const sc = effectiveScore(idx, isLast ? 0.15 * (pos / bLen) : 0.0);
+        if (sc > bestScore || (sc === bestScore && idx > bestIdx)) {
+          bestScore = sc;
+          bestIdx = idx;
+        }
+      }
+      recordPick(bestIdx);
+    }
   }
 
   if (chosenIndices.length < maxPanels) {
@@ -441,7 +481,7 @@ export class CharacterBook {
     drama?: string | null,
   ): KeyframeRecord | null {
     if (keyframesList && keyframesList.length > 0) {
-      const selected = selectKeyframesForGrid(keyframesList, 4);
+      const selected = selectKeyframesForGrid(keyframesList, GRID_MAX_TOTAL_PANELS);
       if (panelIndex >= 1 && panelIndex <= selected.length) {
         const rec = selected[panelIndex - 1];
         if (rec.path && existsSync(rec.path)) return rec;
@@ -505,8 +545,11 @@ export class CharacterBook {
     const fromPanel = opts.from_panel ?? 0;
     const faceStrategy = opts.face_strategy || "largest";
     if (!name) return { ok: false, error: "角色名不能为空" };
-    if (![0, 1, 2, 3, 4].includes(fromPanel)) {
-      return { ok: false, error: `from_panel 必须为 1~4（0 表示不更新头像），当前传入: ${fromPanel}` };
+    if (!Number.isInteger(fromPanel) || fromPanel < 0 || fromPanel > GRID_MAX_TOTAL_PANELS) {
+      return {
+        ok: false,
+        error: `from_panel 必须为 1~${GRID_MAX_TOTAL_PANELS}（0 表示不更新头像），当前传入: ${fromPanel}`,
+      };
     }
 
     const hasTextUpdate = [
@@ -515,13 +558,13 @@ export class CharacterBook {
       opts.current_outfit,
       opts.speech_relations,
     ].some((v) => Boolean((v || "").trim()));
-    const hasImageSource = Boolean((opts.source_image || "").trim() || [1, 2, 3, 4].includes(fromPanel));
+    const hasImageSource = Boolean((opts.source_image || "").trim() || fromPanel >= 1);
     if (!hasTextUpdate && !hasImageSource) {
       return {
         ok: false,
         error:
           "未提供任何角色特征或头像来源（from_panel=0 且描述字段全空），已拒绝写入空壳角色。" +
-          "请检查参数名是否正确：抠图用 from_panel (1~4)，特征用 aliases / visual_traits / current_outfit / speech_relations。",
+          `请检查参数名是否正确：抠图用 from_panel (1~${GRID_MAX_TOTAL_PANELS})，特征用 aliases / visual_traits / current_outfit / speech_relations。`,
       };
     }
 
@@ -576,7 +619,7 @@ export class CharacterBook {
       cropInfo = {
         success: false,
         error: fromPanel
-          ? `未找到第 ${fromPanel} 格对应的原始分镜图（可能尚未拉取四宫格或缓存已过期）`
+          ? `未找到第 ${fromPanel} 格对应的原始分镜图（可能尚未拉取分镜图或缓存已过期）`
           : `指定的源图片不存在: ${opts.source_image}`,
       };
       if (opts.panel_source) cropInfo.panel_source = opts.panel_source;
@@ -667,8 +710,11 @@ export class CharacterBook {
   }): Record<string, unknown> {
     const fromPanel = opts.from_panel ?? 0;
     const faceStrategy = opts.face_strategy || "largest";
-    if (![0, 1, 2, 3, 4].includes(fromPanel)) {
-      return { ok: false, error: `from_panel 必须为 1~4，当前传入: ${fromPanel}` };
+    if (!Number.isInteger(fromPanel) || fromPanel < 0 || fromPanel > GRID_MAX_TOTAL_PANELS) {
+      return {
+        ok: false,
+        error: `from_panel 必须为 1~${GRID_MAX_TOTAL_PANELS}，当前传入: ${fromPanel}`,
+      };
     }
     const targetDrama = this.resolveDrama(opts.drama);
     this.cleanupStalePreviews();
@@ -689,7 +735,7 @@ export class CharacterBook {
         ok: false,
         drama: targetDrama,
         error: fromPanel
-          ? `未找到第 ${fromPanel} 格对应的原始分镜图（可能尚未拉取四宫格或缓存已过期）`
+          ? `未找到第 ${fromPanel} 格对应的原始分镜图（可能尚未拉取分镜图或缓存已过期）`
           : "未提供有效的源帧画面",
       };
     }
@@ -1135,7 +1181,7 @@ export class CharacterBook {
     if (chars.length === 0) {
       return `🎭 暂无《${targetDrama}》角色档案（可用 save_character 建档）`;
     }
-    const lines = [`🎭 角色档案（《${targetDrama}》，已印于四宫格顶部）：`];
+    const lines = [`🎭 角色档案（《${targetDrama}》，已印于首张分镜图顶部）：`];
     for (const c of chars) {
       const parts = [`**${c.name}**`];
       if (c.aliases) parts[0] += `（又名/称呼：${c.aliases}）`;

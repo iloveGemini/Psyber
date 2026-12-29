@@ -2261,4 +2261,211 @@ describe("OpenList 导入查重挂载与手动合并重复条目", () => {
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("伴看防重复建卡：匹配繁简/原名 subtitle、电影目录 openlistLastFile，且自动刮削撞同 TMDB external_ref 时自动合并回旧卡", async () => {
+    const dataDir = await makeTempDir("psyber-openlist-dedup-");
+    const clock = new VirtualClock(Date.parse("2026-12-29T03:00:00Z"), "Asia/Shanghai");
+    const aliasBoundEvents: Array<{ itemId: string; sourceAlias: string; canonicalTitle: string }> = [];
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("api.themoviedb.org/3/search/")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 90101,
+                media_type: "movie",
+                title: "山海食谱",
+                original_title: "山海食譜",
+                release_date: "1994-07-02",
+                vote_count: 1500,
+                popularity: 40,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("api.themoviedb.org/3/movie/90101")) {
+        return new Response(
+          JSON.stringify({
+            id: 90101,
+            title: "山海食谱",
+            original_title: "山海食譜",
+            release_date: "1994-07-02",
+            overview: "一部家庭与美食的合成夹具电影",
+            runtime: 124,
+            genres: [{ name: "剧情" }],
+            credits: { crew: [{ job: "Director", name: "测试导演" }], cast: [] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not mocked", { status: 404 });
+    }) as typeof fetch;
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      fetchImpl: mockFetch,
+      chatModel: makeMockChatModel(),
+    });
+    try {
+      await runtime.hub.setTmdbApiKey("fake-tmdb-key");
+      const origAliasHook = runtime.hub["deps"].onScreenAliasBound;
+      runtime.hub["deps"].onScreenAliasBound = (info) => {
+        aliasBoundEvents.push(info);
+        origAliasHook?.(info);
+      };
+
+      // 1. subtitle 匹配（简体标题 + 繁体副标题）且过滤弱/占位副标题
+      const libMovie = runtime.hub.createItem({
+        kind: "screen",
+        title: "山海食谱",
+        subtitle: "山海食譜",
+        year: 1994,
+        externalRef: "tmdb:movie/90101",
+        mediaType: "movie",
+        autoEnrich: false,
+      });
+      runtime.hub.patchItem(libMovie.item.id, {
+        watchSource: {
+          kind: "openlist",
+          appName: "IINA",
+          bundleId: "com.colliderli.iina",
+          openlistPath: "/Top榜单/Top60.山海食谱 (1994)【蓝光原盘】",
+          openlistIsDir: true,
+          openlistLastFile: "/Top榜单/Top60.山海食谱 (1994)【蓝光原盘】/山海食譜.1994.1080p.mkv",
+        },
+      });
+      expect(runtime.hub.findItemByTitle("screen", "山海食譜")?.id).toBe(libMovie.item.id);
+      expect(runtime.hub.findItemByTitle("screen", "山海食譜 1994")?.id).toBe(libMovie.item.id);
+
+      const weakSub = runtime.hub.createItem({
+        kind: "screen",
+        title: "普通片",
+        subtitle: "正片",
+        autoEnrich: false,
+      });
+      expect(runtime.hub.findItemByTitle("screen", "正片")?.id).not.toBe(weakSub.item.id);
+
+      // 2. 电影目录无匹配 subtitle 时仍可按 openlistLastFile 反查；剧集目录仍跳过 openlistLastFile
+      const movieDirNoSub = runtime.hub.createItem({
+        kind: "screen",
+        title: "雾港旧事",
+        mediaType: "movie",
+        autoEnrich: false,
+      });
+      runtime.hub.patchItem(movieDirNoSub.item.id, {
+        watchSource: {
+          kind: "openlist",
+          appName: "IINA",
+          bundleId: "com.colliderli.iina",
+          openlistPath: "/电影/雾港旧事 (2001)【蓝光原盘】",
+          openlistIsDir: true,
+          openlistLastFile: "/电影/雾港旧事 (2001)【蓝光原盘】/Harbor.Memoir.2001.1080p.mkv",
+        },
+      });
+      const movieDirMeta = runtime.hub.getItemById(movieDirNoSub.item.id)!.meta;
+      runtime.db
+        .query("UPDATE hub_items SET meta_json = ? WHERE id = ?")
+        .run(JSON.stringify({ ...movieDirMeta, mediaType: "movie" }), movieDirNoSub.item.id);
+      expect(runtime.hub.findItemByTitle("screen", "Harbor.Memoir.2001.1080p.mkv")?.id).toBe(
+        movieDirNoSub.item.id,
+      );
+
+      const tvDir = runtime.hub.createItem({
+        kind: "screen",
+        title: "剧集乙",
+        mediaType: "tv",
+        autoEnrich: false,
+      });
+      runtime.hub.patchItem(tvDir.item.id, {
+        watchSource: {
+          kind: "openlist",
+          appName: "IINA",
+          bundleId: "com.colliderli.iina",
+          openlistPath: "/剧集/剧集乙",
+          openlistIsDir: true,
+          openlistLastFile: "/剧集/剧集乙/Episode.Alpha.S01E01.mkv",
+        },
+      });
+      const tvDirMeta = runtime.hub.getItemById(tvDir.item.id)!.meta;
+      runtime.db
+        .query("UPDATE hub_items SET meta_json = ? WHERE id = ?")
+        .run(JSON.stringify({ ...tvDirMeta, mediaType: "tv" }), tvDir.item.id);
+      expect(runtime.hub.findItemByTitle("screen", "Episode.Alpha")).toBeNull();
+
+      // 3. 伴看同步命中副标题：直接归并回旧卡并保留 OpenList 片源，绝不新开重复卡
+      const beforeCount = runtime.hub.listItems({ kind: "screen" }).length;
+      const syncedBySub = runtime.hub.syncCinemaSession({
+        id: "cs-sub-match",
+        slug: "cinema",
+        title: "山海食譜",
+        topicHint: "山海食譜",
+        status: "active",
+        startEventId: "evt-sub-1",
+        startedAt: clock.now(),
+        lastHeartbeatAt: clock.now(),
+        metadata: {
+          dramaName: "山海食譜",
+          hasWindow: true,
+          windowOwner: "IINA",
+          windowBundleId: "com.colliderli.iina",
+          watchMode: "together",
+          progress: "00:01:12 / 02:04:18",
+          positionSec: 72,
+        },
+      });
+      expect(syncedBySub?.id).toBe(libMovie.item.id);
+      expect(runtime.hub.listItems({ kind: "screen" }).length).toBe(beforeCount);
+      expect(runtime.hub.getItemById(libMovie.item.id)?.meta.watchSource?.kind).toBe("openlist");
+      expect(runtime.hub.getParticipant(libMovie.item.id, "user")?.progressLabel).toBe("01:12");
+
+      // 4. 未知外文别名触发伴看自动建档：autoEnrich 撞同 tmdb:movie/90101 时自动合并回旧卡，保留片源/进度/关联并沉淀别名
+      const tempSynced = runtime.hub.syncCinemaSession({
+        id: "cs-alias-merge",
+        slug: "cinema",
+        title: "Mountain Kitchen",
+        topicHint: "Mountain Kitchen",
+        status: "active",
+        startEventId: "evt-alias-1",
+        startedAt: clock.now(),
+        lastHeartbeatAt: clock.now(),
+        metadata: {
+          dramaName: "Mountain Kitchen",
+          hasWindow: true,
+          windowOwner: "IINA",
+          windowBundleId: "com.colliderli.iina",
+          watchMode: "together",
+          progress: "00:02:30 / 02:04:18",
+          positionSec: 150,
+        },
+      });
+      expect(tempSynced).not.toBeNull();
+      expect(tempSynced!.id).not.toBe(libMovie.item.id);
+      expect(tempSynced!.enrichStatus).toBe("pending");
+
+      await runtime.hub.flushBackgroundTasks();
+
+      expect(runtime.hub.getItemById(tempSynced!.id)).toBeNull();
+      expect(runtime.hub.listItems({ kind: "screen" }).length).toBe(beforeCount);
+      const merged = runtime.hub.getItemById(libMovie.item.id)!;
+      expect(merged.meta.watchSource?.kind).toBe("openlist");
+      expect(merged.meta.sourceAliases).toContain("Mountain Kitchen");
+      expect(runtime.hub.getParticipant(libMovie.item.id, "user")?.progressLabel).toBe("02:30");
+      expect(runtime.hub.getParticipant(libMovie.item.id, "resident")?.progressLabel).toBe("02:30");
+      const linkRow = runtime.db
+        .query("SELECT item_id FROM hub_activity_links WHERE activity_session_id = ?")
+        .get("cs-alias-merge") as { item_id: string } | null;
+      expect(linkRow?.item_id).toBe(libMovie.item.id);
+      expect(aliasBoundEvents).toEqual([
+        { itemId: libMovie.item.id, sourceAlias: "Mountain Kitchen", canonicalTitle: "山海食谱" },
+      ]);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

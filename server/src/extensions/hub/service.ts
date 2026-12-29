@@ -1901,7 +1901,26 @@ export class HubService {
         }
       }
 
-      // 反查已绑定 OpenList 片源的文件名（仅针对单片/剧集目录本身；跳过剧集目录内可能为 01.mkv / S01E01.mkv 的 lastFile 及弱标题，防误撞其他剧集）
+      // 精确匹配 TMDB 原名/外文名/繁简副标题（跳过占位符与弱标题），覆盖如「饮食男女」vs「飲食男女」或外文原名文件名
+      const subtitleRows = this.deps.db
+        .query(
+          `SELECT * FROM hub_items
+           WHERE kind = 'screen'
+             AND subtitle IS NOT NULL
+             AND length(trim(subtitle)) > 0
+           ORDER BY updated_at DESC`,
+        )
+        .all() as HubItemRow[];
+      for (const row of subtitleRows) {
+        const sub = (row.subtitle ?? "").trim();
+        if (!sub || isPlaceholderCinemaTitle(sub) || isWeakParsedTitle(sub)) continue;
+        const sk = normalizeMatchKey(sub);
+        if (sk && (sk === key || (cleanedKey && sk === cleanedKey))) {
+          return mapItemRow(row);
+        }
+      }
+
+      // 反查已绑定 OpenList 片源的文件名（跳过剧集目录内可能为 01.mkv / S01E01.mkv 的 lastFile；电影目录的 lastFile 即正片文件名，纳入反查）
       const openListRows = this.deps.db
         .query(
           `SELECT * FROM hub_items
@@ -1914,9 +1933,10 @@ export class HubService {
       for (const row of openListRows) {
         const item = mapItemRow(row);
         const ws = item.meta.watchSource;
+        const isMovieDir = ws?.openlistIsDir === true && item.meta.mediaType === "movie";
         const candidatePaths = [
           ws?.openlistPath,
-          ...(ws?.openlistIsDir === true ? [] : [ws?.openlistLastFile]),
+          ...(ws?.openlistIsDir === true && !isMovieDir ? [] : [ws?.openlistLastFile]),
         ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
         const matched = candidatePaths.some((p) => {
           let base = "";
@@ -3056,7 +3076,11 @@ export class HubService {
 
   private scheduleEnrich(
     itemId: string,
-    opts?: { tmdbId?: number; mediaType?: "tv" | "movie" },
+    opts?: {
+      tmdbId?: number;
+      mediaType?: "tv" | "movie";
+      mergeDuplicateByExternalRef?: boolean;
+    },
   ): void {
     const job = this.enrichItem(itemId, opts).catch(() => null);
     this.inFlightEnrich.set(itemId, job);
@@ -3075,6 +3099,8 @@ export class HubService {
       searchMediaType?: "tv" | "movie";
       yearHint?: number | null;
       altTitles?: string[];
+      /** 仅伴看自动建档后的自动刮削启用：命中同一 TMDB external_ref 且未手改锁字段时自动合并回旧卡 */
+      mergeDuplicateByExternalRef?: boolean;
       signal?: AbortSignal;
       onError?: (err: unknown) => void;
     } = {},
@@ -3158,6 +3184,31 @@ export class HubService {
       if (!isStillCurrent()) return this.getItemById(itemId);
       const beforePoster = this.getItemById(itemId);
       if (!beforePoster) return null;
+
+      // 伴看自动建档后若 TMDB 解析出架子上已存在的同一作品（如未知外文别名或繁简首播未命中），自动合并回旧卡以保留旧卡片源与关联
+      if (
+        opts.mergeDuplicateByExternalRef === true &&
+        !opts.tmdbId &&
+        details.externalRef &&
+        beforePoster.lockedFields.length === 0
+      ) {
+        const existingByRef = this.findItemByExternalRef("screen", details.externalRef);
+        if (existingByRef && existingByRef.id !== itemId) {
+          const prevTitle = beforePoster.title;
+          const merged = this.mergeItems(existingByRef.id, { sourceItemId: itemId });
+          if (
+            normalizeMatchKey(prevTitle) !== normalizeMatchKey(merged.detail.item.title) &&
+            !isPlaceholderCinemaTitle(prevTitle)
+          ) {
+            this.deps.onScreenAliasBound?.({
+              itemId: merged.detail.item.id,
+              sourceAlias: prevTitle,
+              canonicalTitle: merged.detail.item.title,
+            });
+          }
+          return merged.detail.item;
+        }
+      }
 
       let downloadedCoverHash: string | null = null;
       if (!beforePoster.lockedFields.includes("cover_media_hash") && details.posterPath) {
@@ -4641,14 +4692,16 @@ export class HubService {
     if (!item && safeTitle !== rawTitle) {
       item = this.findItemByTitle("screen", safeTitle);
     }
+    let createdNewItem = false;
     if (!item) {
       const created = this.createItem({
         kind: "screen",
         title: safeTitle,
         createdBy: "user",
-        autoEnrich: true,
+        autoEnrich: false,
       });
       item = created.item;
+      createdNewItem = true;
     }
 
     const nowMs = this.deps.clock.now();
@@ -4829,6 +4882,11 @@ export class HubService {
       });
     }
 
+    if (createdNewItem) {
+      this.setEnrichStatus(item.id, "pending");
+      this.scheduleEnrich(item.id, { mergeDuplicateByExternalRef: true });
+    }
+
     return this.getItemById(item.id);
   }
 
@@ -4842,13 +4900,15 @@ export class HubService {
 
     if (!linkRow && !isPlaceholderCinemaTitle(summary.title)) {
       let item = this.findItemByTitle("screen", summary.title);
+      let createdNewItem = false;
       if (!item) {
         item = this.createItem({
           kind: "screen",
           title: summary.title,
           createdBy: "user",
-          autoEnrich: true,
+          autoEnrich: false,
         }).item;
+        createdNewItem = true;
       }
       if (summary.watchMode === "solo" && !this.getParticipant(item.id, "user")) {
         this.upsertParticipant(item.id, "user", { status: "doing", mode: "solo" });
@@ -4861,6 +4921,10 @@ export class HubService {
            ON CONFLICT(activity_session_id) DO UPDATE SET item_id = excluded.item_id, plot_status = 'scheduled', updated_at = excluded.updated_at`,
         )
         .run(summary.sessionId, item.id, nowMs, nowMs);
+      if (createdNewItem) {
+        this.setEnrichStatus(item.id, "pending");
+        this.scheduleEnrich(item.id, { mergeDuplicateByExternalRef: true });
+      }
       linkRow = { item_id: item.id };
     }
 

@@ -5,7 +5,11 @@ import path from "node:path";
 import { hashBearerToken } from "../src/api/app.ts";
 import { VirtualClock } from "../src/core/clock.ts";
 import { DEFAULT_CINEMA_CONFIG, loadOrCreateConfig, saveConfig } from "../src/core/config.ts";
-import { isCinemaDigestSlotConfigured, shouldDigestCinemaSnapshot } from "../src/engine/digest.ts";
+import {
+  generateCinemaTurnDigest,
+  isCinemaDigestSlotConfigured,
+  shouldDigestCinemaSnapshot,
+} from "../src/engine/digest.ts";
 import { resolveByokSlot } from "../src/llm/router.ts";
 import {
   CinemaActivityPlugin,
@@ -277,6 +281,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
             audioRewindEnabled: boolean;
             relayEnabled: boolean;
             relayPollIntervalSec: number;
+            relayGridFrames: number;
             relayThreshold: number;
             relayMaxChars: number;
             proactiveCommentEnabled: boolean;
@@ -295,11 +300,12 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         stopOnEnd: true,
         audioRewindEnabled: true,
         relayEnabled: true,
-        relayPollIntervalSec: 20,
+        relayPollIntervalSec: 10,
+        relayGridFrames: 9,
         relayThreshold: 75,
         relayMaxChars: 3600,
         proactiveCommentEnabled: false,
-        proactiveCooldownMin: 5,
+        proactiveCooldownMin: 2,
       });
     } finally {
       await rt.stop();
@@ -1507,8 +1513,13 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
             (m) =>
               m.role === "user" &&
               (typeof m.content === "string"
-                ? m.content.includes("刚收拢了一段新剧情")
-                : m.content.some((p) => p.type === "text" && p.text.includes("刚收拢了一段新剧情"))),
+                ? m.content.includes("一起看《") && m.content.includes("刚攒满一段")
+                : m.content.some(
+                    (p) =>
+                      p.type === "text" &&
+                      p.text.includes("一起看《") &&
+                      p.text.includes("刚攒满一段"),
+                  )),
           );
         if (isWake) {
           const priorUsers = req.messages
@@ -1637,17 +1648,17 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(wakeImageCounts[0]).toBe(1); // 临时带当前四宫格图
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(3);
 
-      // 5. 冷却期内再次收拢被 cooldown 拦截
+      // 5. [SILENT] 仅触发 30s 短防抖（不吃满完整 proactiveCooldownMin），10s 内拦截为 silent_debounce
       subtitlesBuffered = 80;
-      clock.advance(2 * 60_000);
-      const cooldownTick = await rt.tickCinemaRelay();
-      expect(cooldownTick.relay.action).toBe("harvested");
-      expect(cooldownTick.proactiveWake).toBe("blocked");
-      expect(cooldownTick.blockReason).toBe("cooldown");
+      clock.advance(10_000);
+      const debounceTick = await rt.tickCinemaRelay();
+      expect(debounceTick.relay.action).toBe("harvested");
+      expect(debounceTick.proactiveWake).toBe("blocked");
+      expect(debounceTick.blockReason).toBe("silent_debounce");
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(4);
 
-      // 6. 过冷却期后模型真正开口 -> 按水位线清空未消费计数，但已落库的 cinema_relay 仍留在历史中防失忆
-      clock.advance(6 * 60_000);
+      // 6. 过 30s 短防抖后模型真正开口 -> 按水位线清空未消费计数，但已落库的 cinema_relay 仍留在历史中防失忆
+      clock.advance(60_000);
       nextWakeReply = "这段反转也太突然了吧，主角居然早有准备。";
       subtitlesBuffered = 80;
       progress = "24:00 / 45:00";
@@ -1655,6 +1666,8 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(repliedTick.relay.action).toBe("harvested");
       expect(repliedTick.proactiveWake).toBe("replied");
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(0);
+
+      // 6a. 真正开口后进入完整 proactiveCooldownMin 冷却，且受 unanswered_cap 保护
       const persistedRelays = rt.events
         .listRecentMessages(20)
         .filter((e) => e.kind === "cinema_relay");
@@ -1802,7 +1815,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
                 .filter((p): p is { type: "text"; text: string } => p.type === "text")
                 .map((p) => p.text)
                 .join("\n");
-        const isWake = lastUserText.includes("刚收拢了一段新剧情");
+        const isWake = lastUserText.includes("一起看《") && lastUserText.includes("刚攒满一段");
         if (isWake) {
           wakeCalls += 1;
           if (wakeCalls === 1) {
@@ -5312,6 +5325,233 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(meta.soloRelaySegments?.[0]?.content).toContain("最后这一句台词不能丢");
     } finally {
       releasePull?.();
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("按电影节奏收割（九宫格满格主轨、防半句截断与对白停顿气口）及拆 2 张分镜图多图注入", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-rhythm-");
+    const clock = new VirtualClock(Date.parse("2026-12-29T08:00:00Z"), "Asia/Shanghai");
+    let healthPayload: Record<string, unknown> = {
+      ok: true,
+      cowatch: true,
+      is_paused: false,
+      has_window: true,
+      active_drama: "节奏电影",
+      episode_title: "节奏电影",
+      progress: "00:10:00 / 02:00:00",
+      subtitles_buffered: 12,
+      unpulled_keyframes: 9,
+      unpulled_scene_frames: 9,
+      seconds_since_last_sub: 1.0,
+      last_event_was_scene_cut: false,
+    };
+    const jpg1 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x01, 0xff, 0xd9]);
+    const jpg2 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x02, 0xff, 0xd9]);
+    let pullCalls = 0;
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      if (u.pathname === "/health") {
+        return new Response(JSON.stringify(healthPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.pathname === "/resume" || u.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.pathname === "/pull") {
+        pullCalls += 1;
+        return new Response(
+          JSON.stringify({
+            drama_name: "节奏电影",
+            episode_title: "节奏电影",
+            latest_playback_progress: String(healthPayload.progress || "00:10:00 / 02:00:00"),
+            is_paused: false,
+            has_window: true,
+            grid_image_path: "/tmp/mock_grid_p1.jpg",
+            grid_image_paths: ["/tmp/mock_grid_p1.jpg", "/tmp/mock_grid_p2.jpg"],
+            grid_panels: Array.from({ length: 12 }, (_, idx) => ({
+              panel: idx + 1,
+              progress: `00:${String(10 + idx).padStart(2, "0")}:00`,
+              reason: "镜头切换",
+            })),
+            subtitles_timeline: ["[00:10:00] 刚刚切到新场景"],
+            weaved_timeline: ["📍 画面 #1 (00:10:00) · 切镜", "[00:10:00] 「刚刚切到新场景」"],
+            prompt_block: "<video_cowatch_context>\n📍 画面 #1\n</video_cowatch_context>",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname === "/api/grid.jpg") {
+        const idx = u.searchParams.get("index");
+        return new Response(idx === "1" ? jpg2 : jpg1, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const digestImageCounts: number[] = [];
+    const mockDigestModel: ChatModelClient = {
+      modelId: "mock-digest-rhythm",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        let imgs = 0;
+        for (const m of req.messages) {
+          if (Array.isArray(m.content)) {
+            imgs += m.content.filter((p) => p.type === "image").length;
+          }
+        }
+        digestImageCounts.push(imgs);
+        yield { type: "text_delta", delta: "角色进入新场景并展开对话。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      digestModel: mockDigestModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+    try {
+      const token = "cinema-rhythm-token";
+      rt.config.auth.devices.push({
+        deviceId: "dev-rhythm",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, rt.config);
+
+      // 校验 relayGridFrames 参数边界（4..18 整数，拒绝小数）
+      const badFrames = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ cinema: { relayGridFrames: 2 } }),
+      });
+      expect(badFrames.status).toBe(400);
+
+      const floatFrames = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ cinema: { relayGridFrames: 9.5 } }),
+      });
+      expect(floatFrames.status).toBe(400);
+
+      const okFrames = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ cinema: { relayGridFrames: 9, relayThreshold: 75 } }),
+      });
+      expect(okFrames.status).toBe(200);
+
+      await rt.cinema.start({ title: "节奏电影" });
+
+      // 1. 只有普通补帧 9 帧但真新场景仅 2 帧 -> 不误触发视觉满格
+      healthPayload = {
+        ...healthPayload,
+        unpulled_keyframes: 9,
+        unpulled_scene_frames: 2,
+        seconds_since_last_sub: 4.0,
+      };
+      const nonSceneRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(nonSceneRes.action).toBe("below_threshold");
+      expect(pullCalls).toBe(0);
+
+      // 2. 刚到 9 个新场景帧但 1.0 秒前刚出新台词且未切场 -> 先等停顿气口不拦腰截断
+      healthPayload = {
+        ...healthPayload,
+        unpulled_keyframes: 9,
+        unpulled_scene_frames: 9,
+        seconds_since_last_sub: 1.0,
+      };
+      const waitRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(waitRes.action).toBe("below_threshold");
+      expect(pullCalls).toBe(0);
+
+      // 3. 台词停顿 >= 2.5 秒 -> 踩中视觉九宫格满格气口立即收割，且后台 digest 收到全部 2 张分镜图（P2-4）
+      healthPayload = { ...healthPayload, seconds_since_last_sub: 3.0 };
+      const gridRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(gridRes.action).toBe("harvested");
+      expect(gridRes.triggerReason).toBe("grid_full");
+      expect(pullCalls).toBe(1);
+      expect(digestImageCounts[0]).toBe(2);
+
+      // 4. 室内戏画面未满 9 帧（仅 3 帧），但台词已达软门槛（>=41）且安静 >= 5s -> 走 dialogue_pause 自然收口
+      healthPayload = {
+        ...healthPayload,
+        progress: "00:18:00 / 02:00:00",
+        unpulled_keyframes: 3,
+        unpulled_scene_frames: 3,
+        subtitles_buffered: 45,
+        seconds_since_last_sub: 6.0,
+        last_event_was_scene_cut: false,
+      };
+      const pauseRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(pauseRes.action).toBe("harvested");
+      expect(pauseRes.triggerReason).toBe("dialogue_pause");
+      expect(pullCalls).toBe(2);
+
+      // 5. 聊天拉取拆成 2 张图（12 格）：两张图均进入 images[]、snapshot.gridMediaUrls、动态主链路提示词（P1-1）与当轮 turnDigest（P2-4）
+      const turnCtx = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: true });
+      expect(turnCtx).not.toBeNull();
+      expect(turnCtx?.images?.length).toBe(2);
+      expect(turnCtx?.promptBlock).toContain("共 12 格，拆为 2 张图");
+      expect(turnCtx?.promptBlock).not.toContain("2×2 四宫格");
+      expect(turnCtx?.snapshot?.gridMediaUrls?.length).toBe(2);
+      expect(turnCtx?.snapshot?.panelsCount).toBe(12);
+      expect(turnCtx?.snapshot?.gridMediaUrl).toBe(turnCtx?.snapshot?.gridMediaUrls?.[0]);
+
+      const beforeTurnDigestCalls = digestImageCounts.length;
+      const turnDigestText = await generateCinemaTurnDigest({
+        digestModel: mockDigestModel,
+        media: rt.media,
+        snapshot: turnCtx!.snapshot!,
+        userText: "这段双图分镜真密",
+      });
+      expect(turnDigestText).toContain("角色进入新场景");
+      expect(digestImageCounts[beforeTurnDigestCalls]).toBe(2);
+
+      // 6. P1-2: replaySnapshot 还原全部 2 张分镜图，且提示语为动态分镜而非 2×2 四宫格
+      const replayCtx = await rt.cinema.getActiveTurnContext({
+        mode: "chat",
+        consume: false,
+        replaySnapshot: turnCtx!.snapshot!,
+      });
+      expect(replayCtx?.images?.length).toBe(2);
+      expect(replayCtx?.promptBlock).toContain("共 12 格，拆为 2 张图");
+      expect(replayCtx?.promptBlock).not.toContain("2×2 四宫格");
+
+      // 7. P2-6: 正常有窗态 wake 携带 2 张分镜图与 panelsCount=12；丢窗态（hasWindow=false）不拉取旧分镜图
+      const wakeCtx = await rt.cinema.getActiveTurnContext({
+        mode: "wake",
+        consume: false,
+        wakeReason: "一起看《节奏电影》（进度：00:18:00 / 02:00:00），对方暂未发言，刚攒满一段新画面与台词",
+      });
+      expect(wakeCtx?.images?.length).toBe(2);
+      expect(wakeCtx?.snapshot?.panelsCount).toBe(12);
+      expect(wakeCtx?.snapshot?.gridMediaUrls?.length).toBe(2);
+
+      healthPayload = { ...healthPayload, has_window: false, unpulled_scene_frames: 0, subtitles_buffered: 0 };
+      await rt.cinema.harvestRelayIfNeeded();
+      const lostWinWakeCtx = await rt.cinema.getActiveTurnContext({
+        mode: "wake",
+        consume: false,
+        wakeReason: "一起看《节奏电影》，对方暂未发言，刚攒满一段新画面与台词",
+      });
+      expect(lostWinWakeCtx?.images ?? []).toHaveLength(0);
+      expect(lostWinWakeCtx?.snapshot?.hasWindow).toBe(false);
+    } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
     }

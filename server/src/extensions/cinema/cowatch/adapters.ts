@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { CoWatchConfig, getConfig } from "./config.js";
+import { CoWatchConfig, GRID_MAX_TOTAL_PANELS, getConfig } from "./config.js";
 import type { KeyframeRecord, SubtitleRecord } from "./timeline.js";
 import { getGridKeyframes } from "./frames.js";
 
@@ -355,7 +355,7 @@ export class DeliveryTracker {
     }
     return [
       getGridKeyframes(opts.allKeyframes, opts.unpulledKeyframes, {
-        maxPanels: 4,
+        maxPanels: GRID_MAX_TOTAL_PANELS,
         excludePaths: this.deliveredPathsSet(),
       }),
       "fallback_grid",

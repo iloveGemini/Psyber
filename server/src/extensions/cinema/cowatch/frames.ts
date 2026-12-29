@@ -15,9 +15,13 @@ import { basename, join, resolve } from "node:path";
 import { CharacterBook, selectKeyframesForGrid } from "./character_book.js";
 import {
   CoWatchConfig,
+  GRID_MAX_IMAGES,
+  GRID_MAX_PANELS_PER_IMAGE,
+  GRID_MAX_TOTAL_PANELS,
   MAX_GRIDS_ON_DISK,
   MAX_KEYFRAMES_ON_DISK,
   MAX_LOG_BYTES,
+  WINDOW_REVISIT_REF_COUNT,
   getConfig,
 } from "./config.js";
 import { ensureCompiled, resolveHelperBin } from "./helper_client.js";
@@ -25,7 +29,7 @@ import { parseHmsToSec, shortProgressTag } from "./text_utils.js";
 import type { CaptureStepResult, KeyframeRecord } from "./timeline.js";
 import { atomicWriteJson } from "./windows.js";
 
-const gridCache: { sig: string | null; snapPath: string } = { sig: null, snapPath: "" };
+const gridCacheByOutPath = new Map<string, { sig: string | null; snapPath: string }>();
 
 function nowYmdHms(): string {
   const d = new Date();
@@ -118,7 +122,7 @@ export function getGridKeyframes(
     padWindowSec?: number;
   } = {},
 ): KeyframeRecord[] {
-  const maxPanels = opts.maxPanels ?? 4;
+  const maxPanels = opts.maxPanels ?? GRID_MAX_TOTAL_PANELS;
   const padWindowSec = opts.padWindowSec ?? 60.0;
   const allList = [...(allKeyframes || [])];
   if (unpulledKeyframes == null) {
@@ -136,11 +140,16 @@ export function getGridKeyframes(
   }
 
   if (dedupUnpulled.length === 0) {
+    const fallbackCap = Math.min(4, maxPanels);
     const unseen = allList.filter((kf) => kf.path && !excluded.has(kf.path));
-    return (unseen.length > 0 ? unseen : allList).slice(-maxPanels);
+    return (unseen.length > 0 ? unseen : allList).slice(-fallbackCap);
   }
   if (dedupUnpulled.length >= maxPanels) {
     return selectKeyframesForGrid(dedupUnpulled, maxPanels);
+  }
+  // 动态多格模式（maxPanels > 4）：切几个新场景就出几格，不拿老旧已送帧硬凑大拼图
+  if (maxPanels > 4) {
+    return dedupUnpulled;
   }
 
   const needPad = maxPanels - dedupUnpulled.length;
@@ -158,11 +167,40 @@ export function getGridKeyframes(
   return [...padCandidates.slice(-needPad), ...dedupUnpulled];
 }
 
+/**
+ * 为正反打/同机位去重构造最近 WINDOW_REVISIT_REF_COUNT（8）个不重复代表镜头参考集。
+ * 刻意与拼图选帧（getGridKeyframes）解耦：即使刚 pull 清空了 unpulledKeyframes，
+ * 仍从 allKeyframes 保持完整 8 帧参考滑窗，防止刚拉取后前几拍退化成 1 帧把老机位再抓一遍。
+ */
+export function getWindowRefKeyframes(
+  allKeyframes: KeyframeRecord[] | null | undefined,
+  unpulledKeyframes?: KeyframeRecord[] | null,
+  maxRefs = WINDOW_REVISIT_REF_COUNT,
+): KeyframeRecord[] {
+  const combined = [...(allKeyframes || []), ...(unpulledKeyframes || [])];
+  const dedupReverse: KeyframeRecord[] = [];
+  const seenPaths = new Set<string>();
+  for (let i = combined.length - 1; i >= 0; i--) {
+    const kf = combined[i]!;
+    const p = kf.path || "";
+    if (!p || seenPaths.has(p)) continue;
+    seenPaths.add(p);
+    dedupReverse.push(kf);
+    if (dedupReverse.length >= maxRefs) break;
+  }
+  dedupReverse.reverse();
+  return dedupReverse;
+}
+
 export function resolveWindowRefMap(
   keyframesList: KeyframeRecord[],
   unpulledKeyframes?: KeyframeRecord[] | null,
 ): Record<string, string> {
-  const selectedPanels = getGridKeyframes(keyframesList, unpulledKeyframes, { maxPanels: 4 });
+  const selectedPanels = getWindowRefKeyframes(
+    keyframesList,
+    unpulledKeyframes,
+    WINDOW_REVISIT_REF_COUNT,
+  );
   const out: Record<string, string> = {};
   selectedPanels.forEach((kf, idx) => {
     if (kf.path) out[`#${idx + 1}`] = kf.path;
@@ -185,9 +223,11 @@ export function buildHelperDaemonRefs(opts: {
   const compareWith =
     opts.lastKfPath && existsSync(opts.lastKfPath) ? opts.lastKfPath : null;
   const windowRefs: Array<{ label: string; path: string }> = [];
-  const selectedPanels = getGridKeyframes(opts.keyframesList, opts.unpulledKeyframes, {
-    maxPanels: 4,
-  });
+  const selectedPanels = getWindowRefKeyframes(
+    opts.keyframesList,
+    opts.unpulledKeyframes,
+    WINDOW_REVISIT_REF_COUNT,
+  );
   selectedPanels.forEach((kf, idx) => {
     if (kf.path && existsSync(kf.path)) {
       windowRefs.push({ label: `#${idx + 1}`, path: kf.path });
@@ -375,21 +415,29 @@ export function build2x2Grid(
     preselected?: boolean;
     config?: CoWatchConfig | null;
     helperBin?: string;
+    indexOffset?: number;
+    includeCast?: boolean;
+    snapSuffix?: string;
+    protectedSnapPaths?: Set<string> | null;
   } = {},
 ): string {
   const cfg = opts.config ?? getConfig();
   const outPath = opts.outGridPath || cfg.gridPath;
+  const resolvedOutPath = resolve(outPath);
   const saveSnapshot = opts.saveSnapshot ?? true;
+  const indexOffset = Math.max(0, Math.trunc(opts.indexOffset ?? 0));
+  const includeCast = opts.includeCast ?? true;
   const selected = opts.preselected
-    ? keyframesList.slice(0, 4)
-    : selectKeyframesForGrid(keyframesList, 4);
+    ? keyframesList.slice(0, GRID_MAX_PANELS_PER_IMAGE)
+    : selectKeyframesForGrid(keyframesList, GRID_MAX_PANELS_PER_IMAGE);
   if (selected.length === 0) return "";
 
   const targetDrama = (opts.dramaName || "").trim();
   const cb = opts.charBook ?? new CharacterBook({ config: cfg });
-  const castItems = targetDrama ? cb.getCastForGrid(targetDrama) : [];
+  const castItems = includeCast && targetDrama ? cb.getCastForGrid(targetDrama) : [];
 
-  const panelSig = selected.map((kf) => [
+  const panelSig = selected.map((kf, idx) => [
+    indexOffset + idx + 1,
     kf.path || "",
     shortProgressTag(kf.progress || "", kf.time || ""),
   ]);
@@ -402,16 +450,18 @@ export function build2x2Grid(
     }
     return [avatarPath, castLabel, mtime];
   });
-  const sig = JSON.stringify([resolve(outPath), targetDrama, panelSig, castSig]);
+  const sig = JSON.stringify([resolvedOutPath, targetDrama, includeCast, panelSig, castSig]);
+  const cached = gridCacheByOutPath.get(resolvedOutPath);
 
   if (
     saveSnapshot &&
-    gridCache.sig === sig &&
+    cached &&
+    cached.sig === sig &&
     existsSync(outPath) &&
-    gridCache.snapPath &&
-    existsSync(gridCache.snapPath)
+    cached.snapPath &&
+    existsSync(cached.snapPath)
   ) {
-    return gridCache.snapPath;
+    return cached.snapPath;
   }
 
   if (!saveSnapshot && existsSync(outPath)) {
@@ -426,7 +476,7 @@ export function build2x2Grid(
   const cmd = [helperBin, "--make-grid", outPath];
   selected.forEach((kf, idx) => {
     const shortProg = shortProgressTag(kf.progress || "", kf.time || "");
-    cmd.push(kf.path, `#${idx + 1} ${shortProg}`);
+    cmd.push(kf.path, `#${indexOffset + idx + 1} ${shortProg}`);
   });
   if (castItems.length > 0) {
     cmd.push("--cast");
@@ -441,11 +491,13 @@ export function build2x2Grid(
       if (saveSnapshot) {
         try {
           mkdirSync(cfg.gridsDir, { recursive: true });
-          const snapPath = join(cfg.gridsDir, `grid_${nowCompactYmdHms()}.jpg`);
+          const suffix = opts.snapSuffix ? `_${opts.snapSuffix}` : "";
+          const snapPath = join(cfg.gridsDir, `grid_${nowCompactYmdHms()}${suffix}.jpg`);
           copyFileSync(outPath, snapPath);
-          cleanupOldFiles(cfg.gridsDir, ["grid_"], MAX_GRIDS_ON_DISK, new Set([snapPath]));
-          gridCache.sig = sig;
-          gridCache.snapPath = snapPath;
+          const protectedSet = new Set<string>(opts.protectedSnapPaths || []);
+          protectedSet.add(snapPath);
+          cleanupOldFiles(cfg.gridsDir, ["grid_"], MAX_GRIDS_ON_DISK, protectedSet);
+          gridCacheByOutPath.set(resolvedOutPath, { sig, snapPath });
           return snapPath;
         } catch {
           // fall through
@@ -457,6 +509,95 @@ export function build2x2Grid(
     // ignore spawn failures (e.g. missing helper binary) and let caller fall back
   }
   return "";
+}
+
+/**
+ * 动态分镜拼图：1..9 帧生成 1 张自适应拼图（1x1 / 2x1 / 2x2 / 3x2 / 3x3）；
+ * 10..18 帧自动拆成 2 张图尽量全留（图一 #1..#9 带顶部角色定妆栏，图二 #10..#N 紧凑排布不重复定妆栏）。
+ */
+export function buildDynamicGrids(
+  keyframesList: KeyframeRecord[],
+  opts: {
+    dramaName?: string;
+    saveSnapshot?: boolean;
+    charBook?: CharacterBook | null;
+    preselected?: boolean;
+    config?: CoWatchConfig | null;
+    helperBin?: string;
+  } = {},
+): string[] {
+  const cfg = opts.config ?? getConfig();
+  const selected = opts.preselected
+    ? keyframesList.slice(0, GRID_MAX_TOTAL_PANELS)
+    : selectKeyframesForGrid(keyframesList, GRID_MAX_TOTAL_PANELS);
+  if (selected.length === 0) return [];
+
+  const chunks: KeyframeRecord[][] = [];
+  for (
+    let i = 0;
+    i < selected.length && chunks.length < GRID_MAX_IMAGES;
+    i += GRID_MAX_PANELS_PER_IMAGE
+  ) {
+    chunks.push(selected.slice(i, i + GRID_MAX_PANELS_PER_IMAGE));
+  }
+
+  const clearSecondaryOnDisk = (): void => {
+    if (existsSync(cfg.secondaryGridPath)) {
+      try {
+        unlinkSync(cfg.secondaryGridPath);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const results: string[] = [];
+  const protectedSnaps = new Set<string>();
+  const builtFirst = build2x2Grid(chunks[0]!, {
+    outGridPath: cfg.gridPath,
+    dramaName: opts.dramaName,
+    saveSnapshot: opts.saveSnapshot,
+    charBook: opts.charBook,
+    preselected: true,
+    config: cfg,
+    helperBin: opts.helperBin,
+    indexOffset: 0,
+    includeCast: true,
+    snapSuffix: "p1",
+    protectedSnapPaths: protectedSnaps,
+  });
+  if (!builtFirst) {
+    // 图 1 失败时绝不把图 2 前移顶替图 1，并清理磁盘残留的旧图 2
+    clearSecondaryOnDisk();
+    return [];
+  }
+  results.push(builtFirst);
+  protectedSnaps.add(builtFirst);
+
+  if (chunks.length >= 2) {
+    const builtSecond = build2x2Grid(chunks[1]!, {
+      outGridPath: cfg.secondaryGridPath,
+      dramaName: opts.dramaName,
+      saveSnapshot: opts.saveSnapshot,
+      charBook: opts.charBook,
+      preselected: true,
+      config: cfg,
+      helperBin: opts.helperBin,
+      indexOffset: GRID_MAX_PANELS_PER_IMAGE,
+      includeCast: false,
+      snapSuffix: "p2",
+      protectedSnapPaths: protectedSnaps,
+    });
+    if (builtSecond) {
+      results.push(builtSecond);
+    } else {
+      // 图 2 失败时同步清理磁盘残留的旧图 2，避免读到上一场/上一轮陈旧分镜
+      clearSecondaryOnDisk();
+    }
+  } else {
+    clearSecondaryOnDisk();
+  }
+  return results;
 }
 
 export function getLookbackFrames(opts: {
@@ -682,6 +823,32 @@ export function buildKeyframeRecord(opts: {
   };
 }
 
+export function persistKeyframeAndGrids(opts: {
+  kfObj: KeyframeRecord;
+  gridKfs: KeyframeRecord[];
+  protectedPaths: Set<string>;
+  dramaName: string;
+  charBook?: CharacterBook | null;
+  config?: CoWatchConfig | null;
+  helperBin?: string;
+}): string[] {
+  const cfg = opts.config ?? getConfig();
+  appendFrameIndex(opts.kfObj, opts.dramaName, cfg);
+  cleanupOldFiles(
+    cfg.framesDir,
+    ["kf_", "mcp_kf_"],
+    MAX_KEYFRAMES_ON_DISK,
+    opts.protectedPaths,
+  );
+  return buildDynamicGrids(opts.gridKfs, {
+    dramaName: opts.dramaName,
+    charBook: opts.charBook,
+    preselected: true,
+    config: cfg,
+    helperBin: opts.helperBin,
+  });
+}
+
 export function persistKeyframeAndGrid(opts: {
   kfObj: KeyframeRecord;
   gridKfs: KeyframeRecord[];
@@ -691,20 +858,5 @@ export function persistKeyframeAndGrid(opts: {
   config?: CoWatchConfig | null;
   helperBin?: string;
 }): string {
-  const cfg = opts.config ?? getConfig();
-  appendFrameIndex(opts.kfObj, opts.dramaName, cfg);
-  cleanupOldFiles(
-    cfg.framesDir,
-    ["kf_", "mcp_kf_"],
-    MAX_KEYFRAMES_ON_DISK,
-    opts.protectedPaths,
-  );
-  return build2x2Grid(opts.gridKfs, {
-    outGridPath: cfg.gridPath,
-    dramaName: opts.dramaName,
-    charBook: opts.charBook,
-    preselected: true,
-    config: cfg,
-    helperBin: opts.helperBin,
-  });
+  return persistKeyframeAndGrids(opts)[0] || "";
 }

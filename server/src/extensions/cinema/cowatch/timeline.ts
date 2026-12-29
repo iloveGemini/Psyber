@@ -5,21 +5,24 @@ import { resolve } from "node:path";
 import { CharacterBook, selectKeyframesForGrid } from "./character_book.js";
 import {
   CoWatchConfig,
+  EMPTY_SCENE_CUT_MIN_INTERVAL,
+  FACE_SHOT_CHANGE_MIN_INTERVAL,
+  GRID_MAX_PANELS_PER_IMAGE,
+  GRID_MAX_TOTAL_PANELS,
+  LONG_SHOT_FACE_SAMPLE_INTERVAL,
   MIN_KEYFRAME_INTERVAL,
   MOTION_PEAK_MIN_INTERVAL,
-  MOTION_PEAK_THRESHOLD,
   SCENE_CUT_MIN_INTERVAL,
   SCENE_FALLBACK_INTERVAL,
   SCENE_TEXT_MIN_INTERVAL,
   SILENT_VISUAL_COOLDOWN,
   SILENT_VISUAL_MIN_INTERVAL,
-  STATIC_FRAME_THRESHOLD,
-  SUB_CUT_DIFF_THRESHOLD,
   SUB_SCENE_CUT_MIN_INTERVAL,
+  TRANSITION_FRAME_REPLACE_WINDOW,
   UNTRUSTED_CONTENT_HINT,
   WINDOW_REVISIT_REFRESH_INTERVAL,
-  WINDOW_REVISIT_THRESHOLD,
   getConfig,
+  resolveVisualDiffThresholds,
 } from "./config.js";
 import {
   VarietySpeakerTracker,
@@ -84,6 +87,7 @@ export interface CaptureStepResult {
   trigger_reason: string | null;
   trigger_kind: string;
   trigger_entry_idx: number | null;
+  replace_last_keyframe?: boolean;
   subs: string;
   scene_txt: string;
   face_ctx: string;
@@ -123,6 +127,7 @@ function shortPanelLabel(kfObj: KeyframeRecord): string {
     sub_cut: "台词+切镜",
     scene_text: "画面文字",
     scene_cut: "切镜",
+    face_sample: "表情",
     motion: "动作",
     fallback: "抽帧",
     sub: "台词",
@@ -215,6 +220,29 @@ function isTransientHallucinationBounce(opts: {
   return isSimilarSubtitle(curTxt, prev2Txt, { isVariety });
 }
 
+export function faceShotTier(faceCtx: string): "none" | "closeup" | "single" | "duo" | "group" {
+  const s = (faceCtx || "").trim();
+  if (!s) return "none";
+  if (s.includes("单人特写")) return "closeup";
+  if (s.includes("双人同框")) return "duo";
+  if (s.includes("多人同框")) return "group";
+  if (s.includes("单人画面")) return "single";
+  return "single";
+}
+
+function isFaceShotUpgraded(prevFaceCtx: string, curFaceCtx: string): boolean {
+  const cur = faceShotTier(curFaceCtx);
+  if (cur === "none") return false;
+  const prev = faceShotTier(prevFaceCtx);
+  if (prev === cur) return false;
+  return (
+    prev === "none" ||
+    cur === "closeup" ||
+    (prev === "single" && (cur === "duo" || cur === "group")) ||
+    (prev === "duo" && cur === "single")
+  );
+}
+
 export function evaluateCaptureStep(opts: {
   data: Record<string, unknown>;
   nowStr: string;
@@ -225,6 +253,8 @@ export function evaluateCaptureStep(opts: {
   lastSubtitle: string;
   lastSceneText: string;
   lastKfTime: number;
+  lastKfFaceCtx?: string;
+  lastKfIsEmptyTransition?: boolean;
   subtitlesBuf: SubtitleRecord[];
   windowRefMap?: Record<string, string> | null;
   contentMode?: string;
@@ -241,6 +271,8 @@ export function evaluateCaptureStep(opts: {
     epTitle,
     isPaused,
     lastKfTime,
+    lastKfFaceCtx = "",
+    lastKfIsEmptyTransition = false,
     subtitlesBuf,
     windowRefMap = null,
     contentMode = "auto",
@@ -260,6 +292,7 @@ export function evaluateCaptureStep(opts: {
         ? dataMode
         : detectContentMode(epTitle);
   const isVariety = effectiveMode === "variety";
+  const diffThresholds = resolveVisualDiffThresholds(data.fp_revision);
   const diff = data.visual_diff != null ? Number(data.visual_diff) : null;
   const isSceneChange = isPaused ? false : Boolean(data.is_scene_change);
   const rawSubs = Array.isArray(data.subtitles) ? data.subtitles : [];
@@ -286,6 +319,7 @@ export function evaluateCaptureStep(opts: {
       nowT,
       isSceneChange,
       visualDiff: diff,
+      sameShotThreshold: diffThresholds.varietySameShot,
       knownNames: knownSpeakers,
     });
   }
@@ -310,7 +344,7 @@ export function evaluateCaptureStep(opts: {
   const matchedWinLabel = String(data.matched_window_label || "").trim();
   const matchedWinPath = matchedWinLabel && windowRefMap ? windowRefMap[matchedWinLabel] || "" : "";
   const isWindowRevisit =
-    minWinDiff !== null && minWinDiff < WINDOW_REVISIT_THRESHOLD && Boolean(matchedWinLabel);
+    minWinDiff !== null && minWinDiff < diffThresholds.windowRevisit && Boolean(matchedWinLabel);
   const timeSinceKf = nowT - lastKfTime;
 
   const subConf = extractSubtitleOcrConfidence(data);
@@ -340,6 +374,7 @@ export function evaluateCaptureStep(opts: {
   let triggerReason: string | null = null;
   let triggerKind = "";
   let triggerEntryIdx: number | null = null;
+  let replaceLastKeyframe = false;
   let hasNewSub = false;
   let subUpdated = false;
   let hasNewSceneText = false;
@@ -465,7 +500,7 @@ export function evaluateCaptureStep(opts: {
       lastSubtitle = subs;
       hasNewSub = true;
       updatedLastSubTime = nowT;
-      const cutWithSub = isSceneChange || (diff !== null && diff >= SUB_CUT_DIFF_THRESHOLD);
+      const cutWithSub = isSceneChange || (diff !== null && diff >= diffThresholds.subCut);
       let cutNote = "";
       if (cutWithSub && !isVariety) {
         cutNote = isWindowRevisit ? `切回 ${matchedWinLabel}` : "切镜";
@@ -487,30 +522,72 @@ export function evaluateCaptureStep(opts: {
       });
       const subIdx = pendingEntries.length - 1;
 
+      const hasFace = !isVariety && Boolean(faceCtx);
+      const faceUpgraded = !isVariety && isFaceShotUpgraded(lastKfFaceCtx, faceCtx);
+      // 仅当新出现的人脸帧属于同一镜头的延续落定（非大幅切镜）时，才顶替刚才的无人脸空过渡帧；
+      // 若切回人脸时画面剧烈跳变（cutWithSub），说明前一张空镜是独立插入的证物/静景特写，绝不顶替
+      const canReplaceTransition =
+        !isVariety &&
+        lastKfIsEmptyTransition &&
+        hasFace &&
+        !cutWithSub &&
+        !isWindowRevisit &&
+        timeSinceKf >= 0.8 &&
+        timeSinceKf <= TRANSITION_FRAME_REPLACE_WINDOW;
+
       if (cutWithSub && !isWindowRevisit && timeSinceKf >= SUB_SCENE_CUT_MIN_INTERVAL) {
         triggerReason = `台词+切镜: ${subs}`;
         triggerKind = "sub_cut";
         triggerEntryIdx = subIdx;
+      } else if (canReplaceTransition) {
+        // 紧接纯空镜过渡帧之后同镜头落定出清晰人脸+台词：顶替过渡帧并保留场景锚点身份
+        triggerReason = `台词+切镜: ${subs}`;
+        triggerKind = "sub_cut";
+        triggerEntryIdx = subIdx;
+        replaceLastKeyframe = true;
       } else if (
         !cutWithSub &&
-        (!isWindowRevisit || timeSinceKf >= WINDOW_REVISIT_REFRESH_INTERVAL) &&
-        timeSinceKf >= MIN_KEYFRAME_INTERVAL
+        !isWindowRevisit &&
+        faceUpgraded &&
+        timeSinceKf >= FACE_SHOT_CHANGE_MIN_INTERVAL
       ) {
-        triggerReason = `台词: ${subs}`;
-        triggerKind = "sub";
+        triggerReason = `人物表情: ${subs}`;
+        triggerKind = "face_sample";
+        triggerEntryIdx = subIdx;
+      } else if (
+        !cutWithSub &&
+        (!isWindowRevisit || timeSinceKf >= LONG_SHOT_FACE_SAMPLE_INTERVAL) &&
+        timeSinceKf >= (hasFace ? LONG_SHOT_FACE_SAMPLE_INTERVAL : MIN_KEYFRAME_INTERVAL)
+      ) {
+        triggerReason = hasFace ? `长镜表情: ${subs}` : `台词: ${subs}`;
+        triggerKind = hasFace ? "face_sample" : "sub";
         triggerEntryIdx = subIdx;
       } else if (
         cutWithSub &&
         isWindowRevisit &&
-        timeSinceKf >= WINDOW_REVISIT_REFRESH_INTERVAL &&
+        timeSinceKf >= LONG_SHOT_FACE_SAMPLE_INTERVAL &&
         !triggerReason
       ) {
-        triggerReason = `台词: ${subs}`;
-        triggerKind = "sub";
+        triggerReason = hasFace ? `长镜表情: ${subs}` : `台词: ${subs}`;
+        triggerKind = hasFace ? "face_sample" : "sub";
         triggerEntryIdx = subIdx;
       }
     } else {
-      if (isSceneChange || (isWindowRevisit && diff !== null && diff >= SUB_CUT_DIFF_THRESHOLD)) {
+      const hasFace = !isVariety && Boolean(faceCtx);
+      const faceUpgraded = !isVariety && isFaceShotUpgraded(lastKfFaceCtx, faceCtx);
+      const prevHadFace = !isVariety && Boolean(lastKfFaceCtx);
+      // 仅当画面属于同一镜头摇稳落定（非大幅切镜 isSceneChange）时才顶替前一张空镜过渡帧，
+      // 保护「人物 → 关键证物特写 → 切回人物惊恐脸」的独立插入镜头不被顶掉
+      const canReplaceTransition =
+        !isVariety &&
+        lastKfIsEmptyTransition &&
+        hasFace &&
+        !isSceneChange &&
+        !isWindowRevisit &&
+        timeSinceKf >= 0.8 &&
+        timeSinceKf <= TRANSITION_FRAME_REPLACE_WINDOW;
+
+      if (isSceneChange || (isWindowRevisit && diff !== null && diff >= diffThresholds.subCut)) {
         if (isWindowRevisit) {
           if (
             !isVariety &&
@@ -528,22 +605,48 @@ export function evaluateCaptureStep(opts: {
               subtitle: "",
             });
           }
-        } else if (timeSinceKf >= SCENE_CUT_MIN_INTERVAL && !triggerReason) {
-          triggerReason = "镜头切换";
-          triggerKind = "scene_cut";
+        } else if (!triggerReason) {
+          // 有人脸、综艺模式、或从人脸镜头大幅切向独立静物/关键证物特写走 1.8s 快通道；
+          // 空镜接空镜（双雕像）及同背景走出画面的普通空镜走 4.5s 防连抓
+          const isHighContrastInsertShot =
+            !hasFace && prevHadFace && diff !== null && diff >= diffThresholds.insertShot;
+          const cutMinGap =
+            hasFace || isVariety || isHighContrastInsertShot
+              ? SCENE_CUT_MIN_INTERVAL
+              : EMPTY_SCENE_CUT_MIN_INTERVAL;
+          if (timeSinceKf >= cutMinGap) {
+            triggerReason = "镜头切换";
+            triggerKind = "scene_cut";
+          }
         }
+      } else if (canReplaceTransition && !triggerReason) {
+        // 紧接无人脸过渡帧后 3 秒内同镜头落定清晰人脸画面：顶替过渡帧并继承场景锚点
+        triggerReason = "镜头落定";
+        triggerKind = "scene_cut";
+        replaceLastKeyframe = true;
       } else if (
         diff !== null &&
-        diff >= MOTION_PEAK_THRESHOLD &&
+        diff >= diffThresholds.motionPeak &&
         timeSinceKf >= MOTION_PEAK_MIN_INTERVAL
       ) {
         if (!isWindowRevisit && !triggerReason) {
           triggerReason = "动作剧变";
           triggerKind = "motion";
         }
+      } else if (
+        !isWindowRevisit &&
+        faceUpgraded &&
+        timeSinceKf >= FACE_SHOT_CHANGE_MIN_INTERVAL &&
+        !triggerReason
+      ) {
+        triggerReason = "景别特写";
+        triggerKind = "face_sample";
+      } else if (hasFace && timeSinceKf >= LONG_SHOT_FACE_SAMPLE_INTERVAL && !triggerReason) {
+        triggerReason = "长镜表情采样";
+        triggerKind = "face_sample";
       } else if (timeSinceKf >= SCENE_FALLBACK_INTERVAL) {
         if (
-          (diff === null || diff >= STATIC_FRAME_THRESHOLD) &&
+          (diff === null || diff >= diffThresholds.staticFrame) &&
           (!isWindowRevisit || timeSinceKf >= WINDOW_REVISIT_REFRESH_INTERVAL) &&
           !triggerReason
         ) {
@@ -554,6 +657,7 @@ export function evaluateCaptureStep(opts: {
 
       if (
         !isVariety &&
+        !replaceLastKeyframe &&
         (triggerKind === "scene_cut" || triggerKind === "motion") &&
         !hasNewSceneText &&
         nowT - effectiveLastSubTime >= SILENT_VISUAL_MIN_INTERVAL &&
@@ -581,13 +685,14 @@ export function evaluateCaptureStep(opts: {
   const shouldUpdateCompareRef = Boolean(
     isWindowRevisit &&
       !triggerReason &&
-      (isSceneChange || (diff !== null && diff >= MOTION_PEAK_THRESHOLD)),
+      (isSceneChange || (diff !== null && diff >= diffThresholds.motionPeak)),
   );
 
   return {
     trigger_reason: triggerReason,
     trigger_kind: triggerKind,
     trigger_entry_idx: triggerEntryIdx,
+    ...(replaceLastKeyframe ? { replace_last_keyframe: true } : {}),
     subs,
     scene_txt: sceneTxt,
     face_ctx: faceCtx,
@@ -625,6 +730,7 @@ export function formatContextPack(opts: {
   subtitles: SubtitleRecord[];
   keyframes: KeyframeRecord[];
   gridPath: string;
+  gridPaths?: string[];
   isPaused?: boolean;
   dramaName?: string;
   charBook?: CharacterBook | null;
@@ -648,8 +754,8 @@ export function formatContextPack(opts: {
       : detectContentMode(cleanTitle, targetDrama);
   const isVariety = effectiveMode === "variety";
   const selectedKfs = opts.preselected
-    ? (opts.keyframes || []).slice(0, 4)
-    : selectKeyframesForGrid(opts.keyframes, 4);
+    ? (opts.keyframes || []).slice(0, GRID_MAX_TOTAL_PANELS)
+    : selectKeyframesForGrid(opts.keyframes, GRID_MAX_TOTAL_PANELS);
 
   const cleanSubs: SubtitleRecord[] = [];
   const cleanSubEvents: TimelineEvent[] = [];
@@ -1003,9 +1109,25 @@ export function formatContextPack(opts: {
       : cb.formatPromptSection(targetDrama);
   const progDisplay = opts.progress || "未知";
   const statusStr = isPaused ? `${progDisplay}（已暂停）` : progDisplay;
+  const rawGridCandidates =
+    Array.isArray(opts.gridPaths) && opts.gridPaths.length > 0
+      ? opts.gridPaths
+      : opts.gridPath
+        ? [opts.gridPath]
+        : [];
+  const validGrids =
+    selectedKfs.length > 0
+      ? rawGridCandidates.filter((p) => Boolean(p && existsSync(p)))
+      : [];
+  const validGrid = validGrids[0] || "";
+
+  const splitHint =
+    validGrids.length > 1
+      ? `分镜共 ${selectedKfs.length} 格（拆为 ${validGrids.length} 张图，图一 #1–#${GRID_MAX_PANELS_PER_IMAGE}、图二 #${GRID_MAX_PANELS_PER_IMAGE + 1}–#${selectedKfs.length}）；`
+      : "";
   const gridGuide = isVariety
-    ? `注：${UNTRUSTED_CONTENT_HINT}`
-    : `注：回看更早帧可用 get_frame_at；${UNTRUSTED_CONTENT_HINT}`;
+    ? `注：${splitHint}${UNTRUSTED_CONTENT_HINT}`
+    : `注：${splitHint}回看更早帧可用 get_frame_at；${UNTRUSTED_CONTENT_HINT}`;
 
   const promptParts = [
     "<video_cowatch_context>",
@@ -1015,9 +1137,6 @@ export function formatContextPack(opts: {
   promptParts.push(gridGuide, "", timelineBody, "</video_cowatch_context>");
   const promptBlock = promptParts.join("\n");
 
-  const validGrid =
-    opts.gridPath && existsSync(opts.gridPath) && selectedKfs.length > 0 ? opts.gridPath : "";
-
   const pack: Record<string, unknown> = {
     updated_at: nowYmdHms(),
     drama_name: targetDrama,
@@ -1026,6 +1145,7 @@ export function formatContextPack(opts: {
     latest_playback_progress: opts.progress,
     is_paused: isPaused,
     grid_image_path: validGrid,
+    grid_image_paths: validGrids,
     characters: charsList,
     grid_panels: selectedKfs.map((kf, idx) => ({
       panel: idx + 1,

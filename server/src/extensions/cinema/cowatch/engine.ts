@@ -6,26 +6,28 @@ import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { DeliveryTracker, type HostAdapter, createAdapter } from "./adapters.js";
 import { normalizeMatchKey } from "../../hub/types.js";
-import { CharacterBook } from "./character_book.js";
+import { CharacterBook, isSceneAnchorKeyframe } from "./character_book.js";
 import {
   CoWatchConfig,
   FAST_SUB_INTERVAL,
   FULL_ANALYSIS_INTERVAL,
+  GRID_MAX_PANELS_PER_IMAGE,
+  GRID_MAX_TOTAL_PANELS,
   MAX_KEYFRAMES_ON_DISK,
   PAUSED_POLL_INTERVAL,
-  STATIC_FRAME_THRESHOLD,
   getConfig,
+  resolveVisualDiffThresholds,
 } from "./config.js";
 import {
   appendFrameIndex,
-  build2x2Grid,
+  buildDynamicGrids,
   buildHelperDaemonRefs,
   buildKeyframeRecord,
   cleanupOldFiles,
   downscaleKeyframeInplace,
   getGridKeyframes,
   getLookbackFrames,
-  persistKeyframeAndGrid,
+  persistKeyframeAndGrids,
   reserveKeyframeCopy,
   resetFrameIndex,
   resolveFrameByProgress,
@@ -140,10 +142,15 @@ export class CoWatchEngine implements WindowSwitchTarget {
   lastIsPaused = false;
   lastPackTime = 0.0;
   lastKfTime = 0.0;
+  lastKfFaceCtx = "";
+  lastKfIsEmptyTransition = false;
   lastSubTime = 0.0;
+  lastPullTs = Date.now() / 1000;
+  lastSceneCutTs = 0.0;
   lastKfPath: string | null = null;
   compareRefPath: string | null = null;
   lastGridOut: string;
+  lastGridOuts: string[] = [];
 
   contextEpoch = 0;
   publishSeq = 0;
@@ -210,7 +217,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
     this.subtitleLang = this.resolveSubtitleLang();
     this.dramaGuard = new DramaSwitchGuard(3);
     this.speakerTracker = new VarietySpeakerTracker();
-    this.lastGridOut = this.config.gridPath;
+    this.lastGridOut = "";
     this.helperDaemon = new HelperDaemonClient(this.helperBin);
     this.subTrackManager = new LocalSubtitleTrackManager({
       logFn: (m) => this.log(m),
@@ -410,6 +417,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
     subtitles: SubtitleRecord[];
     keyframes: KeyframeRecord[];
     gridPath: string;
+    gridPaths?: string[];
     isPaused?: boolean;
     dramaName?: string;
     preselected?: boolean;
@@ -423,6 +431,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
       subtitles: opts.subtitles,
       keyframes: opts.keyframes,
       gridPath: opts.gridPath,
+      gridPaths: opts.gridPaths,
       isPaused: opts.isPaused ?? false,
       dramaName: opts.dramaName ?? "",
       charBook: this.charBook,
@@ -480,13 +489,22 @@ export class CoWatchEngine implements WindowSwitchTarget {
       const gridKfs =
         this.lastGridPanels.length > 0
           ? [...this.lastGridPanels]
-          : getGridKeyframes(this.keyframes, this.unpulledKeyframes, { maxPanels: 4 });
+          : getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
+              maxPanels: GRID_MAX_TOTAL_PANELS,
+            });
+      const existingGrids =
+        this.lastGridOuts.length > 0
+          ? [...this.lastGridOuts]
+          : this.lastGridOut
+            ? [this.lastGridOut]
+            : [];
       const pack = this.publishPack({
         episodeTitle: this.episodeTitle,
         progress: this.latestProgress,
         subtitles: this.subtitles,
         keyframes: gridKfs,
-        gridPath: gridKfs.length > 0 ? this.lastGridOut : "",
+        gridPath: gridKfs.length > 0 ? existingGrids[0] || "" : "",
+        gridPaths: gridKfs.length > 0 ? existingGrids : [],
         isPaused: this.lastIsPaused,
         dramaName: cleanCanonical,
         preselected: true,
@@ -528,8 +546,20 @@ export class CoWatchEngine implements WindowSwitchTarget {
     this.lastKfPath = null;
     this.compareRefPath = null;
     this.lastKfTime = 0.0;
+    this.lastKfFaceCtx = "";
+    this.lastKfIsEmptyTransition = false;
     this.lastSubTime = 0.0;
+    this.lastPullTs = Date.now() / 1000;
+    this.lastSceneCutTs = 0.0;
     this.lastGridOut = "";
+    this.lastGridOuts = [];
+    if (existsSync(this.config.secondaryGridPath)) {
+      try {
+        unlinkSync(this.config.secondaryGridPath);
+      } catch {
+        // ignore
+      }
+    }
     this.metadataContentMode = "";
     this.bilingualDetected = false;
     this.subtitleLang = this.resolveSubtitleLang();
@@ -561,37 +591,39 @@ export class CoWatchEngine implements WindowSwitchTarget {
     const gridKfs =
       this.lastGridPanels.length > 0
         ? [...this.lastGridPanels]
-        : getGridKeyframes(this.keyframes, this.unpulledKeyframes, { maxPanels: 4 });
+        : getGridKeyframes(this.keyframes, this.unpulledKeyframes, { maxPanels: GRID_MAX_TOTAL_PANELS });
     const subsSnap = this.subtitles.map((s) => ({ ...s }));
     const epTitle = this.episodeTitle;
     const progress = this.latestProgress;
     const isPaused = this.lastIsPaused;
     const drama = this.currentDrama;
-    const lastGrid = this.lastGridOut;
+    const lastGrids = this.lastGridOuts.length > 0 ? [...this.lastGridOuts] : this.lastGridOut ? [this.lastGridOut] : [];
     const curMode = this.contentMode;
     const hasWinSnap = Boolean(this.targetWin);
 
-    let gridOut = "";
+    let gridOuts: string[] = [];
     if (gridKfs.length > 0) {
-      gridOut = build2x2Grid(gridKfs, {
-        outGridPath: this.config.gridPath,
+      gridOuts = buildDynamicGrids(gridKfs, {
         dramaName: drama,
         charBook: this.charBook,
         preselected: true,
         config: this.config,
         helperBin: this.helperBin,
       });
-      if (gridOut && this.contextEpoch === epoch) {
-        this.lastGridOut = gridOut;
+      if (gridOuts.length > 0 && this.contextEpoch === epoch) {
+        this.lastGridOuts = gridOuts;
+        this.lastGridOut = gridOuts[0]!;
         this.gridAlreadyDelivered = false;
       }
     }
+    const effectiveGrids = gridOuts.length > 0 ? gridOuts : lastGrids;
     const pack = this.publishPack({
       episodeTitle: epTitle,
       progress,
       subtitles: subsSnap,
       keyframes: gridKfs,
-      gridPath: gridOut || lastGrid || this.config.gridPath,
+      gridPath: effectiveGrids[0] || this.config.gridPath,
+      gridPaths: effectiveGrids,
       isPaused,
       dramaName: drama,
       preselected: true,
@@ -614,14 +646,14 @@ export class CoWatchEngine implements WindowSwitchTarget {
     let gridKfs: KeyframeRecord[];
     if (this.unpulledKeyframes.length > 0) {
       gridKfs = getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
-        maxPanels: 4,
+        maxPanels: GRID_MAX_TOTAL_PANELS,
         excludePaths: excludedPaths,
       });
     } else if (this.lastGridPanels.length > 0) {
       gridKfs = [...this.lastGridPanels];
     } else {
       gridKfs = getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
-        maxPanels: 4,
+        maxPanels: GRID_MAX_TOTAL_PANELS,
         excludePaths: excludedPaths,
       });
     }
@@ -632,7 +664,12 @@ export class CoWatchEngine implements WindowSwitchTarget {
     const pausedSnap = this.lastIsPaused;
     const dramaSnap = this.currentDrama;
     const modeSnap = this.contentMode;
-    const lastGridSnap = this.lastGridOut;
+    const lastGridsSnap =
+      this.lastGridOuts.length > 0
+        ? [...this.lastGridOuts]
+        : this.lastGridOut
+          ? [this.lastGridOut]
+          : [];
     const hasWinSnap = Boolean(this.targetWin);
 
     if (gridKfs.length > 0) {
@@ -641,26 +678,34 @@ export class CoWatchEngine implements WindowSwitchTarget {
     if (clear) {
       this.subtitles.length = 0;
       this.unpulledKeyframes.length = 0;
+      this.lastKfIsEmptyTransition = false;
       this.gridAlreadyDelivered = true;
+      this.lastPullTs = pullTs;
     }
 
-    const gridOut =
+    const gridOuts =
       gridKfs.length > 0
-        ? build2x2Grid(gridKfs, {
-            outGridPath: this.config.gridPath,
+        ? buildDynamicGrids(gridKfs, {
             dramaName: dramaSnap,
             charBook: this.charBook,
             preselected: true,
             config: this.config,
             helperBin: this.helperBin,
           })
-        : "";
+        : [];
+    const effectiveGrids =
+      gridOuts.length > 0
+        ? gridOuts
+        : gridKfs.length <= GRID_MAX_PANELS_PER_IMAGE
+          ? lastGridsSnap.slice(0, 1)
+          : lastGridsSnap;
     const pack = this.publishPack({
       episodeTitle: epTitleSnap,
       progress: progressSnap,
       subtitles: subsSnap,
       keyframes: gridKfs,
-      gridPath: gridOut || lastGridSnap,
+      gridPath: effectiveGrids[0] || "",
+      gridPaths: effectiveGrids,
       isPaused: pausedSnap,
       dramaName: dramaSnap,
       preselected: true,
@@ -668,10 +713,17 @@ export class CoWatchEngine implements WindowSwitchTarget {
       hasWindow: hasWinSnap,
     });
     if (this.contextEpoch === epoch) {
-      if (gridOut) this.lastGridOut = gridOut;
+      if (gridOuts.length > 0) {
+        this.lastGridOuts = gridOuts;
+        this.lastGridOut = gridOuts[0]!;
+      } else if (gridKfs.length > 0) {
+        this.lastGridOuts = [];
+      } else if (gridKfs.length <= GRID_MAX_PANELS_PER_IMAGE && this.lastGridOuts.length > 1) {
+        this.lastGridOuts = this.lastGridOuts.slice(0, 1);
+      }
       this.deliveryTracker.recordPull(gridKfs, {
         clear,
-        gridImagePath: gridOut || lastGridSnap,
+        gridImagePath: effectiveGrids[0] || "",
         nowTs: pullTs,
       });
       if (this.publishSeq === pubSeq) {
@@ -1003,6 +1055,15 @@ export class CoWatchEngine implements WindowSwitchTarget {
 
   getHealth(): Record<string, unknown> {
     const hasWindow = Boolean(this.targetWin);
+    const nowT = Date.now() / 1000;
+    const unpulledSceneFrames = this.unpulledKeyframes.filter((kf) =>
+      isSceneAnchorKeyframe(kf),
+    ).length;
+    const secondsSinceLastSub =
+      this.lastSubTime > 0 ? Math.max(0, Math.round((nowT - this.lastSubTime) * 10) / 10) : null;
+    const secondsSinceLastPull =
+      this.lastPullTs > 0 ? Math.max(0, Math.round((nowT - this.lastPullTs) * 10) / 10) : null;
+    const lastEventWasSceneCut = this.lastSceneCutTs > 0 && nowT - this.lastSceneCutTs <= 12.0;
     return {
       ok: true,
       adapter: this.adapter.name,
@@ -1021,6 +1082,18 @@ export class CoWatchEngine implements WindowSwitchTarget {
       bilingual_detected: this.bilingualDetected,
       subtitles_buffered: this.subtitles.length,
       keyframes_buffered: this.keyframes.length,
+      unpulled_keyframes: this.unpulledKeyframes.length,
+      unpulled_scene_frames: unpulledSceneFrames,
+      seconds_since_last_sub: secondsSinceLastSub,
+      seconds_since_last_pull: secondsSinceLastPull,
+      last_event_was_scene_cut: lastEventWasSceneCut,
+      grid_count:
+        this.lastGridOuts.length > 0
+          ? this.lastGridOuts.filter((p) => Boolean(p && existsSync(p))).length
+          : this.lastGridOut && existsSync(this.lastGridOut)
+            ? 1
+            : 0,
+      panels_count: this.lastGridPanels.length,
       audio_rewind_enabled: this.audioRewindEnabled,
       audio_rewind_supported: true,
     };
@@ -1041,9 +1114,25 @@ export class CoWatchEngine implements WindowSwitchTarget {
     return sortWindows(await listAvailableWindowsAsync(this.config, signal));
   }
 
-  resolveGridFile(): string | null {
-    for (const p of [this.lastGridOut, this.config.gridPath]) {
-      if (p && existsSync(p)) return p;
+  resolveGridFile(index = 0): string | null {
+    const idx = Number.isFinite(index) ? Math.max(0, Math.trunc(index)) : 0;
+    if (idx === 0) {
+      for (const p of [this.lastGridOuts[0], this.lastGridOut, this.config.gridPath]) {
+        if (p && existsSync(p)) return p;
+      }
+      return null;
+    }
+    // 严格校验当前面板数确实超过单图上限，防止单图轮/异步 IO 窗口/切剧后漏读旧图 2
+    if (this.lastGridPanels.length <= GRID_MAX_PANELS_PER_IMAGE) {
+      return null;
+    }
+    if (this.lastGridOuts.length > 0) {
+      if (idx >= this.lastGridOuts.length) return null;
+      const p = this.lastGridOuts[idx];
+      return p && existsSync(p) ? p : null;
+    }
+    if (idx === 1 && existsSync(this.config.secondaryGridPath)) {
+      return this.config.secondaryGridPath;
     }
     return null;
   }
@@ -1071,7 +1160,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
     const panelsSnap =
       this.lastGridPanels.length > 0
         ? [...this.lastGridPanels]
-        : getGridKeyframes(this.keyframes, this.unpulledKeyframes, { maxPanels: 4 });
+        : getGridKeyframes(this.keyframes, this.unpulledKeyframes, { maxPanels: GRID_MAX_TOTAL_PANELS });
     const gridFile =
       this.lastGridOut && existsSync(this.lastGridOut) ? this.lastGridOut : this.config.gridPath;
 
@@ -1223,6 +1312,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
     pubSeq: number;
     nowT: number;
     lastGrid: string;
+    lastGrids: string[];
     hasWindow: boolean;
   }): void {
     this.enqueueIo(() => {
@@ -1240,7 +1330,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
         );
         return;
       }
-      const gridOut = persistKeyframeAndGrid({
+      const gridOuts = persistKeyframeAndGrids({
         kfObj: opts.kfObj,
         gridKfs: opts.gridKfs,
         protectedPaths: opts.protectedPaths,
@@ -1249,9 +1339,22 @@ export class CoWatchEngine implements WindowSwitchTarget {
         config: this.config,
         helperBin: this.helperBin,
       });
-      const finalGrid = gridOut || opts.lastGrid;
-      if (gridOut && this.contextEpoch === opts.epoch) {
-        this.lastGridOut = gridOut;
+      const fallbackGrids =
+        opts.gridKfs.length <= GRID_MAX_PANELS_PER_IMAGE
+          ? (opts.lastGrids.length > 0 ? opts.lastGrids : opts.lastGrid ? [opts.lastGrid] : []).slice(0, 1)
+          : opts.lastGrids.length > 0
+            ? opts.lastGrids
+            : opts.lastGrid
+              ? [opts.lastGrid]
+              : [];
+      const finalGrids = gridOuts.length > 0 ? gridOuts : fallbackGrids;
+      if (this.contextEpoch === opts.epoch) {
+        if (gridOuts.length > 0) {
+          this.lastGridOuts = gridOuts;
+          this.lastGridOut = gridOuts[0]!;
+        } else if (opts.gridKfs.length > 0) {
+          this.lastGridOuts = [];
+        }
       }
       if (this.contextEpoch !== opts.epoch || this.publishSeq !== opts.pubSeq) return;
       const pack = this.publishPack({
@@ -1259,7 +1362,8 @@ export class CoWatchEngine implements WindowSwitchTarget {
         progress: opts.progress,
         subtitles: opts.subsSnap,
         keyframes: opts.gridKfs,
-        gridPath: opts.gridKfs.length > 0 ? finalGrid : "",
+        gridPath: opts.gridKfs.length > 0 ? finalGrids[0] || "" : "",
+        gridPaths: opts.gridKfs.length > 0 ? finalGrids : [],
         isPaused: opts.isPaused,
         dramaName: opts.curDrama,
         preselected: true,
@@ -1289,25 +1393,34 @@ export class CoWatchEngine implements WindowSwitchTarget {
     pubSeq: number;
     nowT: number;
     lastGrid: string;
+    lastGrids?: string[];
     hasWindow: boolean;
   }): void {
     this.enqueueIo(() => {
       if (!this.running || this.contextEpoch !== opts.epoch || this.publishSeq !== opts.pubSeq) return;
-      let finalGrid = opts.lastGrid;
+      let finalGrids =
+        opts.lastGrids && opts.lastGrids.length > 0
+          ? [...opts.lastGrids]
+          : opts.lastGrid
+            ? [opts.lastGrid]
+            : [];
       if (opts.forceGrid && opts.gridKfs.length > 0) {
-        const gridOut = build2x2Grid(opts.gridKfs, {
-          outGridPath: this.config.gridPath,
+        const gridOuts = buildDynamicGrids(opts.gridKfs, {
           dramaName: opts.curDrama,
           charBook: this.charBook,
           preselected: true,
           config: this.config,
           helperBin: this.helperBin,
         });
-        if (gridOut) {
-          finalGrid = gridOut;
+        if (gridOuts.length > 0) {
+          finalGrids = gridOuts;
           if (this.contextEpoch === opts.epoch) {
-            this.lastGridOut = gridOut;
+            this.lastGridOuts = gridOuts;
+            this.lastGridOut = gridOuts[0]!;
           }
+        } else if (this.contextEpoch === opts.epoch) {
+          this.lastGridOuts = [];
+          finalGrids = [];
         }
       }
       if (opts.needPack) {
@@ -1317,7 +1430,8 @@ export class CoWatchEngine implements WindowSwitchTarget {
           progress: opts.progress,
           subtitles: opts.subsSnap,
           keyframes: opts.gridKfs,
-          gridPath: opts.gridKfs.length > 0 ? finalGrid : "",
+          gridPath: opts.gridKfs.length > 0 ? finalGrids[0] || "" : "",
+          gridPaths: opts.gridKfs.length > 0 ? finalGrids : [],
           isPaused: opts.isPaused,
           dramaName: opts.curDrama,
           preselected: true,
@@ -1600,10 +1714,11 @@ export class CoWatchEngine implements WindowSwitchTarget {
                     : this.lastGridPanels.length > 0
                       ? [...this.lastGridPanels]
                       : getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
-                          maxPanels: 4,
+                          maxPanels: GRID_MAX_TOTAL_PANELS,
                           excludePaths: this.deliveryTracker.deliveredPathsSet(),
                         });
                   const lastGridSnap = this.gridAlreadyDelivered ? "" : this.lastGridOut;
+                  const lastGridsSnap = this.gridAlreadyDelivered ? [] : [...this.lastGridOuts];
                   this.lastPackTime = nowT;
                   this.scheduleBgPublish({
                     forceGrid: false,
@@ -1619,6 +1734,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
                     pubSeq,
                     nowT,
                     lastGrid: lastGridSnap,
+                    lastGrids: lastGridsSnap,
                     hasWindow: hasWinSnap,
                   });
                 }
@@ -1670,7 +1786,8 @@ export class CoWatchEngine implements WindowSwitchTarget {
             const titleFromOcr = Boolean(data.title_from_ocr);
             const isPaused = Boolean(data.is_paused);
             const diff = typeof data.visual_diff === "number" ? data.visual_diff : null;
-            const isStatic = diff !== null && diff < STATIC_FRAME_THRESHOLD;
+            const staticThresh = resolveVisualDiffThresholds(data.fp_revision).staticFrame;
+            const isStatic = diff !== null && diff < staticThresh;
             const nowT = Date.now() / 1000;
 
             const cursorSynced = this.deliveryTracker.syncCursor(
@@ -1772,6 +1889,8 @@ export class CoWatchEngine implements WindowSwitchTarget {
               lastSubtitle: this.lastSubtitle,
               lastSceneText: this.lastSceneText,
               lastKfTime: this.lastKfTime,
+              lastKfFaceCtx: this.lastKfFaceCtx,
+              lastKfIsEmptyTransition: this.lastKfIsEmptyTransition,
               subtitlesBuf: this.subtitles,
               windowRefMap: winRefMap,
               contentMode: effectiveMode,
@@ -1786,6 +1905,13 @@ export class CoWatchEngine implements WindowSwitchTarget {
             this.lastSubtitle = step.last_subtitle;
             this.lastSceneText = step.last_scene_text;
             this.lastSubTime = step.last_sub_time;
+            if (
+              (step.is_scene_change && !step.is_window_revisit) ||
+              step.trigger_kind === "scene_cut" ||
+              step.trigger_kind === "sub_cut"
+            ) {
+              this.lastSceneCutTs = nowT;
+            }
             if (step.should_update_compare_ref && step.matched_win_path) {
               this.compareRefPath = step.matched_win_path;
             }
@@ -1835,12 +1961,26 @@ export class CoWatchEngine implements WindowSwitchTarget {
                 const pubSeq = this.publishSeq;
                 const hasWinSnap = Boolean(this.targetWin);
                 this.lastKfTime = nowT;
+                this.lastKfFaceCtx = faceCtx;
+                this.lastKfIsEmptyTransition = Boolean(
+                  step.trigger_kind === "scene_cut" && !faceCtx && !subs && !sceneTxt,
+                );
                 this.lastKfPath = kfPath;
                 this.compareRefPath = kfPath;
+                if (step.replace_last_keyframe && this.unpulledKeyframes.length > 0) {
+                  const replaced = this.unpulledKeyframes.pop();
+                  if (
+                    replaced?.path &&
+                    this.keyframes.length > 0 &&
+                    this.keyframes[this.keyframes.length - 1]?.path === replaced.path
+                  ) {
+                    this.keyframes.pop();
+                  }
+                }
                 pushBounded(this.keyframes, kfObj, MAX_KEYFRAMES_ON_DISK);
                 pushBounded(this.unpulledKeyframes, kfObj, MAX_KEYFRAMES_ON_DISK);
                 const gridKfsSnap = getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
-                  maxPanels: 4,
+                  maxPanels: GRID_MAX_TOTAL_PANELS,
                   excludePaths: this.deliveryTracker.deliveredPathsSet(),
                 });
                 this.lastGridPanels = [...gridKfsSnap];
@@ -1853,7 +1993,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
                   ...this.deliveryTracker.protectedPaths(),
                 ]);
                 const faceLog = faceCtx ? ` [${faceCtx}]` : "";
-                this.log(`📸 [${triggerReason}]${faceLog} (进度 ${progress || "--"}) -> 已更新四宫格`);
+                this.log(`📸 [${triggerReason}]${faceLog} (进度 ${progress || "--"}) -> 已更新分镜 (${gridKfsSnap.length} 格)`);
                 this.scheduleBgPersistKf({
                   kfPath,
                   kfObj,
@@ -1869,6 +2009,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
                   pubSeq,
                   nowT,
                   lastGrid: this.lastGridOut,
+                  lastGrids: [...this.lastGridOuts],
                   hasWindow: hasWinSnap,
                 });
               }
@@ -1884,7 +2025,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
               if (needPack) {
                 if (forceRebuildGrid) {
                   gridKfsSnap = getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
-                    maxPanels: 4,
+                    maxPanels: GRID_MAX_TOTAL_PANELS,
                     excludePaths: this.deliveryTracker.deliveredPathsSet(),
                   });
                   this.lastGridPanels = [...gridKfsSnap];
@@ -1896,13 +2037,15 @@ export class CoWatchEngine implements WindowSwitchTarget {
                     this.lastGridPanels.length > 0
                       ? [...this.lastGridPanels]
                       : getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
-                          maxPanels: 4,
+                          maxPanels: GRID_MAX_TOTAL_PANELS,
                           excludePaths: this.deliveryTracker.deliveredPathsSet(),
                         });
                 }
               }
               const lastGridSnap =
                 !forceRebuildGrid && this.gridAlreadyDelivered ? "" : this.lastGridOut;
+              const lastGridsSnap =
+                !forceRebuildGrid && this.gridAlreadyDelivered ? [] : [...this.lastGridOuts];
 
               if ((forceRebuildGrid && gridKfsSnap.length > 0) || needPack) {
                 if (this.contextEpoch === epoch) {
@@ -1925,6 +2068,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
                     pubSeq,
                     nowT,
                     lastGrid: lastGridSnap,
+                    lastGrids: lastGridsSnap,
                     hasWindow: hasWinSnap,
                   });
                 }

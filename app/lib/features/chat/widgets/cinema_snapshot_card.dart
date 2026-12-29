@@ -48,7 +48,13 @@ class CinemaSnapshotCard extends StatelessWidget {
     }
     final parts = <String>[];
     if (snapshot.hasGridImage) {
-      parts.add('四宫格');
+      final gridCount = snapshot.resolvedGridPaths.length;
+      final panels = snapshot.panelsCount;
+      if (panels != null && panels > 0) {
+        parts.add(gridCount > 1 ? '$panels 格分镜 · $gridCount 张' : '$panels 格分镜');
+      } else {
+        parts.add(gridCount > 1 ? '分镜图 · $gridCount 张' : '分镜图');
+      }
     }
     if (snapshot.subtitlesCount > 0) {
       parts.add('${snapshot.subtitlesCount} 条台词');
@@ -560,7 +566,7 @@ class _CinemaSnapshotDetailContentState
       context,
       profile: profile,
       mediaPath: mediaPath,
-      errorMessage: '四宫格快照已过期或无法读取',
+      errorMessage: '分镜快照已过期或无法读取',
     );
   }
 
@@ -595,7 +601,7 @@ class _CinemaSnapshotDetailContentState
   Widget build(BuildContext context) {
     final colors = context.colors;
     final snap = widget.snapshot;
-    final gridPath = snap.resolvedGridPath;
+    final gridPaths = snap.resolvedGridPaths;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -804,75 +810,101 @@ class _CinemaSnapshotDetailContentState
                   ),
                 ),
               ],
-              if (gridPath != null && widget.profile != null) ...[
-                const SizedBox(height: 12),
-                GestureDetector(
-                  key: const Key('cinema_snapshot_detail_grid'),
-                  onTap: () => _openFullscreenGrid(context, gridPath),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: colors.hairline),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: Stack(
-                      children: [
-                        Image.network(
-                          widget.profile!.resolveMediaUrl(gridPath),
-                          headers: {
-                            'Authorization': 'Bearer ${widget.profile!.token}',
-                          },
-                          width: double.infinity,
-                          fit: BoxFit.contain,
-                          errorBuilder: (_, __, ___) => Container(
-                            height: 120,
-                            color: colors.mineralCanvas,
-                            alignment: Alignment.center,
-                            child: Text(
-                              '四宫格快照已过期或无法读取',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: colors.inkQuiet,
+              if (gridPaths.isNotEmpty && widget.profile != null) ...[
+                for (var gIdx = 0; gIdx < gridPaths.length; gIdx++) ...[
+                  const SizedBox(height: 12),
+                  GestureDetector(
+                    key: gIdx == 0
+                        ? const Key('cinema_snapshot_detail_grid')
+                        : Key('cinema_snapshot_detail_grid_$gIdx'),
+                    onTap: () => _openFullscreenGrid(context, gridPaths[gIdx]),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: colors.hairline),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: Stack(
+                        children: [
+                          Image.network(
+                            widget.profile!.resolveMediaUrl(gridPaths[gIdx]),
+                            headers: {
+                              'Authorization': 'Bearer ${widget.profile!.token}',
+                            },
+                            width: double.infinity,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, __, ___) => Container(
+                              height: 120,
+                              color: colors.mineralCanvas,
+                              alignment: Alignment.center,
+                              child: Text(
+                                '分镜快照已过期或无法读取',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: colors.inkQuiet,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        Positioned(
-                          right: 8,
-                          bottom: 8,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.55),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  PhosphorIconsLight.eye,
-                                  size: 12,
-                                  color: Colors.white,
+                          if (gridPaths.length > 1)
+                            Positioned(
+                              left: 8,
+                              bottom: 8,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 3,
                                 ),
-                                SizedBox(width: 4),
-                                Text(
-                                  '查看大图',
-                                  style: TextStyle(
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.55),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  '分镜 ${gIdx + 1} / ${gridPaths.length}',
+                                  style: const TextStyle(
                                     fontSize: 10.5,
                                     color: Colors.white,
                                   ),
                                 ),
-                              ],
+                              ),
+                            ),
+                          Positioned(
+                            right: 8,
+                            bottom: 8,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.55),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    PhosphorIconsLight.eye,
+                                    size: 12,
+                                    color: Colors.white,
+                                  ),
+                                  SizedBox(width: 4),
+                                  Text(
+                                    '查看大图',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
+                ],
               ],
               const SizedBox(height: 14),
               Text(

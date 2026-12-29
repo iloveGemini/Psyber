@@ -336,7 +336,9 @@ export class InProcessCoWatchBridge {
     const pathname = parsedUrl.pathname;
     let filePath: string | null = null;
     if (pathname === "/api/grid.jpg") {
-      filePath = engine.resolveGridFile();
+      const rawIndex = parsedUrl.searchParams.get("index");
+      const idx = rawIndex != null ? parseIntParam(rawIndex, 0) : 0;
+      filePath = engine.resolveGridFile(idx);
     } else if (pathname === "/api/avatar") {
       const name = parsedUrl.searchParams.get("name") || "";
       const drama = parsedUrl.searchParams.get("drama") || "";

@@ -1046,6 +1046,15 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             },
           }
         : {}),
+      ...(Array.isArray(o.inlineImages) && o.inlineImages.length > 0
+        ? {
+            inlineImages: o.inlineImages.map((img) => ({
+              type: "image" as const,
+              data: img.data,
+              mimeType: img.mimeType,
+            })),
+          }
+        : {}),
       signal: o.signal,
     });
   };
@@ -3434,6 +3443,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   let cinemaRelayInFlight = false;
   let cinemaWakeInFlight = false;
   let lastCinemaProactiveWakeMs = 0;
+  let cinemaSilentDebounceUntilMs = 0;
   let cinemaProactiveErrorBackoffUntilMs = 0;
   let lastEvaluatedCinemaRelayWatermark = 0;
   let consecutiveUnansweredCinemaWakes = 0;
@@ -3446,6 +3456,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       lastCinemaSessionIdForWake = nextId;
       consecutiveUnansweredCinemaWakes = 0;
       lastCinemaProactiveWakeMs = 0;
+      cinemaSilentDebounceUntilMs = 0;
       cinemaProactiveErrorBackoffUntilMs = 0;
       lastEvaluatedCinemaRelayWatermark = 0;
       lastCinemaBlockLogKey = "";
@@ -3517,6 +3528,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         blockReason = "recent_user_message";
       } else if (cinemaProactiveErrorBackoffUntilMs > nowMs) {
         blockReason = "error_backoff";
+      } else if (cinemaSilentDebounceUntilMs > nowMs) {
+        blockReason = "silent_debounce";
       } else if (lastCinemaProactiveWakeMs > 0 && nowMs - lastCinemaProactiveWakeMs < cooldownMs) {
         blockReason = "cooldown";
       }
@@ -3539,7 +3552,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         const sessionIdBeforeWake = active?.id ?? null;
         const title = harvested.title || active?.title || "一起看视频";
         const progPart = harvested.progress ? `（进度：${harvested.progress}）` : "";
-        const wakeReason = `一起看《${title}》${progPart}，对方有一会儿没发言，刚收拢了一段新剧情与台词`;
+        const wakeReason = `一起看《${title}》${progPart}，对方暂未发言，刚攒满一段新画面与台词`;
         const wakeOutcome = await executeWakeTurn(wakeReason, {
           countTowardsUnanswered: false,
         });
@@ -3547,6 +3560,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         if (wakeOutcome.replied) {
           if (sameSession) {
             lastCinemaProactiveWakeMs = clock.now();
+            cinemaSilentDebounceUntilMs = 0;
             cinemaProactiveErrorBackoffUntilMs = 0;
             lastEvaluatedCinemaRelayWatermark = Math.max(
               lastEvaluatedCinemaRelayWatermark,
@@ -3563,7 +3577,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         }
         if (wakeOutcome.ok && wakeOutcome.silent) {
           if (sameSession) {
-            lastCinemaProactiveWakeMs = clock.now();
+            // 主动选择沉默不打扰时，不吃满完整 proactiveCooldownMin，仅设 30s 极短防抖并等待下一批新节奏水位
+            cinemaSilentDebounceUntilMs = clock.now() + Math.min(30_000, cooldownMs);
             cinemaProactiveErrorBackoffUntilMs = 0;
             lastEvaluatedCinemaRelayWatermark = Math.max(
               lastEvaluatedCinemaRelayWatermark,

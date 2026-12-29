@@ -2396,8 +2396,8 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
           Divider(height: 1, color: colors.hairline),
           _QuietSwitchTile(
             key: const Key('cinema_relay_enabled_switch'),
-            title: '长时静默自动暂存台词',
-            subtitle: '不说话期间队列接近上限（${cinema.relayThreshold} 条）时静默收拢到前情缓冲，不漏剧情',
+            title: '按节奏静默收拢剧情',
+            subtitle: '不说话期间攒满 ${cinema.relayGridFrames} 帧新画面或台词达气口/上限（${cinema.relayThreshold} 条）时自动暂存剧情',
             value: cinema.relayEnabled,
             onChanged: (v) => unawaited(_patchCinemaSwitch({'relayEnabled': v})),
           ),
@@ -2405,7 +2405,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
           _QuietSwitchTile(
             key: const Key('cinema_proactive_comment_switch'),
             title: '看剧时允许主动搭话',
-            subtitle: '默认关闭；开启后，长时未发言且收拢到新剧情时可主动聊一句（冷却 ${cinema.proactiveCooldownMin} 分钟）',
+            subtitle: '默认关闭；开启后，按画面节奏收拢新剧情时可自主决定是否搭话（开口冷却 ${cinema.proactiveCooldownMin} 分钟）',
             value: cinema.proactiveCommentEnabled,
             onChanged: (v) => unawaited(_patchCinemaSwitch({'proactiveCommentEnabled': v})),
           ),
@@ -3248,6 +3248,7 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
   late final TextEditingController _argsCtrl;
   late final TextEditingController _cwdCtrl;
   late final TextEditingController _startTimeoutCtrl;
+  late final TextEditingController _relayGridFramesCtrl;
   late final TextEditingController _relayThresholdCtrl;
   late final TextEditingController _proactiveCooldownCtrl;
   late bool _syncPauseResume;
@@ -3262,6 +3263,7 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
     _argsCtrl = TextEditingController(text: widget.initial.args.join(' '));
     _cwdCtrl = TextEditingController(text: widget.initial.cwd ?? '');
     _startTimeoutCtrl = TextEditingController(text: '${widget.initial.startTimeoutMs}');
+    _relayGridFramesCtrl = TextEditingController(text: '${widget.initial.relayGridFrames}');
     _relayThresholdCtrl = TextEditingController(text: '${widget.initial.relayThreshold}');
     _proactiveCooldownCtrl = TextEditingController(text: '${widget.initial.proactiveCooldownMin}');
     _syncPauseResume = widget.initial.syncPauseResume;
@@ -3274,6 +3276,7 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
     _argsCtrl.dispose();
     _cwdCtrl.dispose();
     _startTimeoutCtrl.dispose();
+    _relayGridFramesCtrl.dispose();
     _relayThresholdCtrl.dispose();
     _proactiveCooldownCtrl.dispose();
     super.dispose();
@@ -3287,6 +3290,11 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
         setState(() => _errText = '拉起超时须为 1000..30000 之间的毫秒整数');
         return;
       }
+    }
+    final relayGridFrames = int.tryParse(_relayGridFramesCtrl.text.trim());
+    if (relayGridFrames == null || relayGridFrames < 4 || relayGridFrames > 18) {
+      setState(() => _errText = '分镜节奏须为 4..18 之间的帧数整数');
+      return;
     }
     final relayThreshold = int.tryParse(_relayThresholdCtrl.text.trim());
     if (relayThreshold == null || relayThreshold < 10 || relayThreshold > 95) {
@@ -3304,6 +3312,7 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
     });
     try {
       final cinemaPatch = <String, dynamic>{
+        'relayGridFrames': relayGridFrames,
         'relayThreshold': relayThreshold,
         'proactiveCooldownMin': proactiveCooldownMin,
         'syncPauseResume': _syncPauseResume,
@@ -3425,6 +3434,17 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
                 ),
                 const SizedBox(height: 10),
               ],
+              TextField(
+                key: const Key('cinema_relay_grid_frames_field'),
+                controller: _relayGridFramesCtrl,
+                keyboardType: TextInputType.number,
+                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                decoration: const InputDecoration(
+                  labelText: '分镜节奏（攒满多少帧发一次，4..18）',
+                  hintText: '9',
+                ),
+              ),
+              const SizedBox(height: 10),
               Row(
                 children: [
                   Expanded(
@@ -3434,7 +3454,7 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
                       keyboardType: TextInputType.number,
                       style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
                       decoration: const InputDecoration(
-                        labelText: '暂存水位（条，10..95）',
+                        labelText: '台词兜底水位（条，10..95）',
                         hintText: '75',
                       ),
                     ),
@@ -3447,8 +3467,8 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
                       keyboardType: TextInputType.number,
                       style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
                       decoration: const InputDecoration(
-                        labelText: '搭话冷却（分钟，1..60）',
-                        hintText: '5',
+                        labelText: '开口冷却（分钟，1..60）',
+                        hintText: '2',
                       ),
                     ),
                   ),

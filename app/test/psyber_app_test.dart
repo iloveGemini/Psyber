@@ -9768,7 +9768,7 @@ void main() {
     // 开口伴看唤醒：显示伴看卡（左对齐）+ 下方助手消息
     expect(find.byKey(const Key('cinema_snapshot_card_wt_cinema_spoken')), findsOneWidget);
     expect(find.text('12:03 · 测试悬疑剧'), findsOneWidget);
-    expect(find.text('四宫格 · 2 段新剧情'), findsOneWidget);
+    expect(find.text('分镜图 · 2 段新剧情'), findsOneWidget);
     expect(find.text('他居然这么快就找到钥匙了。'), findsOneWidget);
 
     // 沉默伴看唤醒：显示伴看卡 + 下方沉默行

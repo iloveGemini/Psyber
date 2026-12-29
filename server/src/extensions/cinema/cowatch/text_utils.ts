@@ -1563,12 +1563,19 @@ export class VarietySpeakerTracker {
       nowT: number;
       isSceneChange?: boolean;
       visualDiff?: number | null;
+      sameShotThreshold?: number;
       knownNames?: string[] | null;
     },
   ): [string, string] {
     const t = (text || "").trim();
     if (!t) return ["", ""];
-    const { nowT, isSceneChange = false, visualDiff = null, knownNames = null } = opts;
+    const {
+      nowT,
+      isSceneChange = false,
+      visualDiff = null,
+      sameShotThreshold = 0.62,
+      knownNames = null,
+    } = opts;
     const lex = this.lexicon(knownNames);
 
     // Case A: Explicit `Speaker：body`
@@ -1631,7 +1638,8 @@ export class VarietySpeakerTracker {
     }
 
     // Case D: Missing speaker badge -> inherit previous speaker on same shot within short window
-    const sameShot = !isSceneChange && (visualDiff === null || Number(visualDiff) < 0.42);
+    // 随 fp_revision 动态切换阈值（macOS 14+ Rev2 默认 0.62，macOS 13 Rev1 回落 0.42）
+    const sameShot = !isSceneChange && (visualDiff === null || Number(visualDiff) < sameShotThreshold);
     if (
       this.lastSpeaker &&
       sameShot &&

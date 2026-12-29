@@ -383,6 +383,7 @@ export interface CinemaDigestSnapshotInput {
   episodeTitle?: string;
   progress?: string;
   gridMediaHash?: string;
+  gridMediaHashes?: string[];
   reusedGrid?: boolean;
   subtitlesCount?: number;
   sceneTextsCount?: number;
@@ -1177,18 +1178,31 @@ export async function generateCinemaTurnDigest(
   if (!shouldDigestCinemaSnapshot(opts.snapshot)) return null;
 
   const images: ChatImageContent[] = [];
-  if (opts.media && opts.snapshot.gridMediaHash && !opts.snapshot.reusedGrid) {
-    try {
-      const asset = await opts.media.readForLlm(opts.snapshot.gridMediaHash.trim().toLowerCase());
-      if (asset && !asset.expired && asset.mimeType.startsWith("image/")) {
-        images.push({
-          type: "image",
-          data: asset.base64,
-          mimeType: asset.mimeType,
-        });
+  if (opts.media && !opts.snapshot.reusedGrid) {
+    const rawHashes =
+      Array.isArray(opts.snapshot.gridMediaHashes) && opts.snapshot.gridMediaHashes.length > 0
+        ? opts.snapshot.gridMediaHashes
+        : opts.snapshot.gridMediaHash
+          ? [opts.snapshot.gridMediaHash]
+          : [];
+    const seenHashes = new Set<string>();
+    for (const rawHash of rawHashes) {
+      const cleanHash = rawHash.trim().toLowerCase();
+      if (!cleanHash || seenHashes.has(cleanHash)) continue;
+      seenHashes.add(cleanHash);
+      try {
+        const asset = await opts.media.readForLlm(cleanHash);
+        if (asset && !asset.expired && asset.mimeType.startsWith("image/")) {
+          images.push({
+            type: "image",
+            data: asset.base64,
+            mimeType: asset.mimeType,
+          });
+        }
+      } catch {
+        // 缺图时仍按纯台词或其余分镜图生成摘要
       }
-    } catch {
-      // 缺图时仍按纯台词生成摘要
+      if (images.length >= 2) break;
     }
   }
 
@@ -1382,20 +1396,27 @@ export interface GenerateCinemaRelayDigestOptions {
   castNames?: string[];
   priorContext?: CinemaPriorContext;
   inlineImage?: ChatImageContent;
+  inlineImages?: ChatImageContent[];
   timeoutMs?: number;
   signal?: AbortSignal;
 }
 
 /**
- * 后台防溢出收拢（cinema_relay）的客观剧情摘要器：
+ * 后台按节奏收拢（cinema_relay）的客观剧情摘要器：
  * - 复用与当轮伴看剧情摘要相同的提示词、长度上限、滚动前情上下文与人名统一规范；
- * - 支持附带当刻 2×2 四宫格画面（可选）与台词/字卡时间轴，失败或超时静默返回 null。
+ * - 支持附带当刻 1–2 张动态分镜图（可选）与台词/字卡时间轴，失败或超时静默返回 null。
  */
 export async function generateCinemaRelayDigest(
   opts: GenerateCinemaRelayDigestOptions,
 ): Promise<string | null> {
+  const relayImages: ChatImageContent[] =
+    Array.isArray(opts.inlineImages) && opts.inlineImages.length > 0
+      ? opts.inlineImages.slice(0, 2)
+      : opts.inlineImage
+        ? [opts.inlineImage]
+        : [];
   const rawTimeline = opts.timelineText.trim();
-  if (!rawTimeline && !opts.inlineImage) return null;
+  if (!rawTimeline && relayImages.length === 0) return null;
 
   const timelineText =
     rawTimeline.length <= 4200
@@ -1429,9 +1450,10 @@ export async function generateCinemaRelayDigest(
   }
   textParts.push("请客观概括这一段新推进的剧情与画面要点（不要重复前情，2–4 句，≤ 220 字）。");
 
-  const userContent = opts.inlineImage
-    ? [{ type: "text" as const, text: textParts.join("\n\n") }, opts.inlineImage]
-    : textParts.join("\n\n");
+  const userContent =
+    relayImages.length > 0
+      ? [{ type: "text" as const, text: textParts.join("\n\n") }, ...relayImages]
+      : textParts.join("\n\n");
 
   const { signal, cleanup } = withTimeoutSignal(
     opts.signal,

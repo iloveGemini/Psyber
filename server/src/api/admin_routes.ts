@@ -1637,6 +1637,18 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         );
       }
       if (
+        body.cinema.relayGridFrames !== undefined &&
+        (typeof body.cinema.relayGridFrames !== "number" ||
+          !Number.isInteger(body.cinema.relayGridFrames) ||
+          body.cinema.relayGridFrames < 4 ||
+          body.cinema.relayGridFrames > 18)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.relayGridFrames 须为 4..18 的整数" } },
+          400,
+        );
+      }
+      if (
         body.cinema.relayThreshold !== undefined &&
         (typeof body.cinema.relayThreshold !== "number" ||
           !Number.isFinite(body.cinema.relayThreshold) ||

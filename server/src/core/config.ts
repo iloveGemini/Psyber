@@ -1443,15 +1443,17 @@ export interface CinemaConfig {
   audioRewindEnabled: boolean;
   /** 观影活跃期间是否启用防溢出静默接力缓冲（默认 true；在 cowatch 队列满 100 句前自动收割纯文字时间轴，长时间不说话也不丢剧情） */
   relayEnabled: boolean;
-  /** 观影活跃期间后台探查 cowatch /health 队列水位的间隔（单位：秒，默认 20，范围 5..120；调小更及时，调大更省本机轮询） */
+  /** 观影活跃期间后台探查 cowatch /health 队列水位的间隔（单位：秒，默认 10，范围 5..120；调小更及时卡到切场气口，调大更省本机轮询） */
   relayPollIntervalSec: number;
-  /** cowatch 的 subtitles_buffered 达到此条数时提前触发静默收割（单位：条，默认 75，范围 10..95；建议低于 cowatch 100 上限留出安全余量） */
+  /** 视觉节奏主轨：未拉取新关键帧达到此数量（默认 9，即凑齐一张 3×3 九宫格，范围 4..18）时触发自然收割 */
+  relayGridFrames: number;
+  /** cowatch 的 subtitles_buffered 达到此条数时触发兜底静默收割（单位：条，默认 75，范围 10..95；建议低于 cowatch 100 上限留出安全余量） */
   relayThreshold: number;
   /** 接力缓冲注入单轮上下文的最大字符预算（单位：字符，默认 3600，范围 800..12000；超限时优先用 digest 槽位压成前情提要，未配则按预算保留最新段） */
   relayMaxChars: number;
-  /** 伴看期间对方较久未发言且后台收到新剧情段落时，是否允许 Psyber 主动搭话（默认 false；开启后受冷却与连续未回上限约束，选 [SILENT] 仍保留接力缓冲） */
+  /** 伴看期间对方暂未发言且后台按节奏收拢新画面与剧情时，是否允许 Psyber 自主决定是否搭话（默认 false；开启后受冷却与连续未回上限约束，选 [SILENT] 不重罚冷却且保留接力缓冲） */
   proactiveCommentEnabled: boolean;
-  /** 伴看主动搭话的最小冷却与静默观看门槛（单位：分钟，默认 5，范围 1..60；调小更频繁搭话，调大更克制） */
+  /** 伴看主动开口搭话的最小冷却与用户静默门槛（单位：分钟，默认 2，范围 1..60；调小更贴合快节奏剪辑，调大更克制） */
   proactiveCooldownMin: number;
 }
 
@@ -1696,11 +1698,12 @@ export const DEFAULT_CINEMA_CONFIG: CinemaConfig = {
   stopOnEnd: true,
   audioRewindEnabled: true,
   relayEnabled: true,
-  relayPollIntervalSec: 20,
+  relayPollIntervalSec: 10,
+  relayGridFrames: 9,
   relayThreshold: 75,
   relayMaxChars: 3600,
   proactiveCommentEnabled: false,
-  proactiveCooldownMin: 5,
+  proactiveCooldownMin: 2,
 };
 
 function sanitizeCinemaArgs(raw: unknown): string[] | undefined {
@@ -1748,6 +1751,13 @@ export function mergeCinemaConfig(
     Math.min(
       120,
       Math.floor(pickFinite(b?.relayPollIntervalSec, p?.relayPollIntervalSec, DEFAULT_CINEMA_CONFIG.relayPollIntervalSec)),
+    ),
+  );
+  const relayGridFrames = Math.max(
+    4,
+    Math.min(
+      18,
+      Math.floor(pickFinite(b?.relayGridFrames, p?.relayGridFrames, DEFAULT_CINEMA_CONFIG.relayGridFrames)),
     ),
   );
   const relayThreshold = Math.max(
@@ -1812,6 +1822,7 @@ export function mergeCinemaConfig(
     ),
     relayEnabled: pickBool(b?.relayEnabled, p?.relayEnabled, DEFAULT_CINEMA_CONFIG.relayEnabled),
     relayPollIntervalSec,
+    relayGridFrames,
     relayThreshold,
     relayMaxChars,
     proactiveCommentEnabled: pickBool(

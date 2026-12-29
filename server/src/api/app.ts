@@ -2384,9 +2384,12 @@ export function createApp(deps: AppDeps): Hono {
     });
 
     app.get("/api/v1/activities/cinema/grid", async (c) => {
-      const img = await cinema.proxyLatestGridImage();
+      const rawIdx = c.req.query("index");
+      const parsedIdx = rawIdx !== undefined ? Number.parseInt(rawIdx, 10) : 0;
+      const index = Number.isFinite(parsedIdx) && parsedIdx >= 0 ? parsedIdx : 0;
+      const img = await cinema.proxyLatestGridImage(undefined, index);
       if (!img) {
-        return c.json({ error: { code: "GRID_UNAVAILABLE", message: "尚未生成四宫格画面" } }, 404);
+        return c.json({ error: { code: "GRID_UNAVAILABLE", message: "尚未生成分镜画面" } }, 404);
       }
       return new Response(new Uint8Array(img.bytes), {
         status: 200,
