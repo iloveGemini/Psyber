@@ -46,7 +46,7 @@ describe("历史原话证据补充轨（recall.verbatim）", () => {
     expect(merged.verbatim?.recentWindowDays).toBe(14);
     expect(merged.verbatim?.recentMaxDf).toBe(15);
     expect(merged.verbatim?.maxItems).toBe(2);
-    expect(merged.verbatim?.charBudget).toBe(450);
+    expect(merged.verbatim?.charBudget).toBe(1100);
 
     expect(hasPastCallbackCue("还是美式清爽 下次不许点了")).toBe(true);
     expect(hasPastCallbackCue("明明是你挑的那个味道")).toBe(true);
@@ -317,6 +317,39 @@ describe("历史原话证据补充轨（recall.verbatim）", () => {
     expect(hitsC[0]?.startSeq).toBe(u3.seq);
     expect(hitsC[0]?.endSeq).toBe(u3.seq);
     expect(hitsC[0]?.snippet).not.toContain("晚饭打算吃啥");
+
+    // 案例 D：命中 user 时，配对的 ~250 字长 assistant 回复后半段关键结论不被旧 85 字上限切丢
+    ctx.clock.setTime(baseMs - 5 * DAY_MS);
+    ctx.events.append({
+      sessionId: "sess-pair-d",
+      turnId: "t-d1",
+      role: "user",
+      kind: "chat",
+      content: "小锅还在洗碗机里洗，外卖有点吃够了，我们中午看什么电影？",
+    });
+    ctx.clock.advance(40_000);
+    ctx.events.append({
+      sessionId: "sess-pair-d",
+      turnId: "t-d1",
+      role: "assistant",
+      kind: "chat",
+      content:
+        "这张卡片长得真顺眼，米色底子配俩按钮干净利落。外卖吃腻了就别硬点了，小锅在洗碗机里转着，拿炒锅随便下碗面卧俩蛋，总比外卖强。中午看啥我直接挑三个稳的：想边吃边刷剧开《猫头鹰谋杀案》，想看电影私心首推《致命魔术》，想看带刺硬刚解气的就翻《三块广告牌》的牌子。",
+    });
+    const hitsD = collectVerbatimCandidates({
+      db: ctx.db,
+      sessionId: "sess-now",
+      nowMs: baseMs,
+      timeZone: ctx.clock.timeZone,
+      searchQuery: "洗碗机",
+      rawQuery: "洗碗机",
+      recentTurns: [],
+      pastCallbackCue: false,
+    });
+    expect(hitsD.length).toBe(1);
+    expect(hitsD[0]?.snippet).toContain("《猫头鹰谋杀案》");
+    expect(hitsD[0]?.snippet).toContain("《致命魔术》");
+    expect(hitsD[0]?.snippet).toContain("《三块广告牌》");
   });
 
   test("高 DF 不一刀切：全库超 maxDf 时收窄近 14 天局部低频复查，且近 7 天命中保底占坑不被半年前冷门挤掉", async () => {

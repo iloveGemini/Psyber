@@ -670,7 +670,7 @@ export function collectVerbatimCandidates(opts: {
     if (hit.role === "assistant") {
       assistantPart = {
         seq: hit.seq,
-        text: clipAroundMatchedTerms(hitClean, item.matchedTerms, 115),
+        text: clipAroundMatchedTerms(hitClean, item.matchedTerms, 350),
       };
       const prev = prevNeighborStmt.get(hit.session_id, hit.seq) as RawEventRow | null;
       if (
@@ -683,14 +683,14 @@ export function collectVerbatimCandidates(opts: {
         if (prevClean) {
           userPart = {
             seq: prev.seq,
-            text: clipAroundMatchedTerms(prevClean, item.matchedTerms, 75),
+            text: clipAroundMatchedTerms(prevClean, item.matchedTerms, 150),
           };
         }
       }
     } else {
       userPart = {
         seq: hit.seq,
-        text: clipAroundMatchedTerms(hitClean, item.matchedTerms, 105),
+        text: clipAroundMatchedTerms(hitClean, item.matchedTerms, 180),
       };
       const next = nextNeighborStmt.get(hit.session_id, hit.seq, opts.nowMs) as RawEventRow | null;
       if (
@@ -703,7 +703,7 @@ export function collectVerbatimCandidates(opts: {
         if (nextClean) {
           assistantPart = {
             seq: next.seq,
-            text: clipAroundMatchedTerms(nextClean, item.matchedTerms, 85),
+            text: clipAroundMatchedTerms(nextClean, item.matchedTerms, 320),
           };
         }
       }

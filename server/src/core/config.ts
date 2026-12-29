@@ -115,7 +115,7 @@ export interface RecallVerbatimConfig {
   rerankThreshold: number;
   /** 单轮最多注入上下文的历史原话切片条数（单位：条，默认 2） */
   maxItems: number;
-  /** 单轮历史原话切片的独立字符总预算（单位：字符，默认 450；不挤占核心记忆卡主预算） */
+  /** 单轮历史原话切片的独立字符总预算（单位：字符，默认 1100；留足两条最长 ~508 字原话切片加标题开销，不挤占核心记忆卡主预算） */
   charBudget: number;
 }
 
@@ -201,7 +201,7 @@ export const DEFAULT_RECALL_CONFIG: RecallConfig = {
     maxCandidates: 4,
     rerankThreshold: 0.55,
     maxItems: 2,
-    charBudget: 450,
+    charBudget: 1100,
   },
   lessons: {
     deliveryMode: "hint_only",

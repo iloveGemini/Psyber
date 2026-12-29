@@ -1543,7 +1543,7 @@ export async function recallMemories(opts: {
       for (let i = 0; i < verbatimCandidates.length; i++) {
         const v = verbatimCandidates[i]!;
         const seqLabel = v.startSeq === v.endSeq ? `#${v.startSeq}` : `#${v.startSeq}–#${v.endSeq}`;
-        lines.push(`[e${i}] ${v.whenLabel} | ${seqLabel} | ${escapePromptXml(clipForGate(v.snippet, 220))}`);
+        lines.push(`[e${i}] ${v.whenLabel} | ${seqLabel} | ${escapePromptXml(clipForGate(v.snippet, 520))}`);
         questions[`e${i}`] = buildNoulQuestion(promptInst.eventRelevance, `[e${i}]`);
       }
       inputParts.push("<verbatim_candidates>", lines.join("\n"), "</verbatim_candidates>");
