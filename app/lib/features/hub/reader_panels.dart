@@ -1180,6 +1180,7 @@ class _ReaderNoteDialogState extends State<ReaderNoteDialog> {
   late final TextEditingController _quoteCtrl;
   late String _selectedType;
   bool _spoilerGuard = true;
+  String? _quoteError;
 
   @override
   void initState() {
@@ -1224,9 +1225,14 @@ class _ReaderNoteDialogState extends State<ReaderNoteDialog> {
               TextField(
                 controller: _quoteCtrl,
                 maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: '引用原文（可选）',
-                  border: OutlineInputBorder(),
+                onChanged: (_) {
+                  if (_quoteError != null) setState(() => _quoteError = null);
+                },
+                decoration: InputDecoration(
+                  labelText: '引用原文（必填）',
+                  hintText: '请保留或粘贴正文原句…',
+                  errorText: _quoteError,
+                  border: const OutlineInputBorder(),
                 ),
               ),
               const SizedBox(height: 10),
@@ -1256,11 +1262,16 @@ class _ReaderNoteDialogState extends State<ReaderNoteDialog> {
         TextButton(onPressed: () => Navigator.of(context).pop(null), child: const Text('取消')),
         FilledButton(
           onPressed: () {
+            final q = _quoteCtrl.text.trim();
             final b = _bodyCtrl.text.trim();
+            if (q.isEmpty) {
+              setState(() => _quoteError = '书房批注需要填写正文引文');
+              return;
+            }
             if (b.isEmpty) return;
             Navigator.of(context).pop((
               body: b,
-              quote: _quoteCtrl.text.trim(),
+              quote: q,
               noteType: _selectedType,
               spoilerGuard: _spoilerGuard,
             ));

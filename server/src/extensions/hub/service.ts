@@ -78,6 +78,7 @@ import {
   getHubStatusLabel,
   HubError,
   isPlaceholderCinemaTitle,
+  effectiveProgressValue,
   isSpoilerLocked,
   isValidHubMusicType,
   isValidNoteType,
@@ -195,6 +196,7 @@ interface HubParticipantRow {
   mode: string;
   progress_unit: string | null;
   progress_value: number;
+  furthest_progress_value?: number | null;
   progress_max: number | null;
   progress_label: string | null;
   stance: string | null;
@@ -335,6 +337,7 @@ function mapParticipantRow(row: HubParticipantRow): HubParticipantRecord {
     mode: (row.mode === "together" ? "together" : "solo") as HubParticipantMode,
     progressUnit: row.progress_unit,
     progressValue: row.progress_value,
+    furthestProgressValue: Math.max(row.furthest_progress_value ?? 0, row.progress_value),
     progressMax: row.progress_max,
     progressLabel: row.progress_label,
     stance: (row.stance as HubStance | null) ?? null,
@@ -2949,10 +2952,26 @@ export class HubService {
             tp.finished_at !== null && sp.finished_at !== null
               ? Math.max(tp.finished_at, sp.finished_at)
               : (tp.finished_at ?? sp.finished_at);
+          const nextProgressValue = useSourceProgress ? sp.progress_value : tp.progress_value;
+          const nextFurthestProgressValue = sameUnit
+            ? Math.max(
+                tp.furthest_progress_value ?? 0,
+                sp.furthest_progress_value ?? 0,
+                tp.progress_value,
+                sp.progress_value,
+                nextProgressValue,
+              )
+            : Math.max(
+                useSourceProgress
+                  ? (sp.furthest_progress_value ?? 0)
+                  : (tp.furthest_progress_value ?? 0),
+                nextProgressValue,
+              );
           this.deps.db
             .query(
               `UPDATE hub_participants
                SET status = ?, mode = ?, progress_unit = ?, progress_value = ?,
+                   furthest_progress_value = ?,
                    progress_max = ?, progress_label = ?, stance = ?, impression = ?,
                    recommended_by = ?, recommendation_note = ?,
                    started_at = ?, finished_at = ?, updated_at = ?
@@ -2962,7 +2981,8 @@ export class HubService {
               nextStatus,
               nextMode,
               useSourceProgress ? sp.progress_unit : tp.progress_unit,
-              useSourceProgress ? sp.progress_value : tp.progress_value,
+              nextProgressValue,
+              nextFurthestProgressValue,
               useSourceProgress ? sp.progress_max : tp.progress_max,
               useSourceProgress ? sp.progress_label : tp.progress_label,
               tp.stance?.trim() ? tp.stance : sp.stance,
@@ -3576,6 +3596,33 @@ export class HubService {
           : null
         : existing?.recommendationNote ?? null;
 
+    // 仅在真正显式清空进度时归零 furthestProgressValue；
+    // 传入「序章/前言/在看」等无法解析出数字坐标的非空 progressLabel 不应误清空历史最远进度
+    const explicitlyClearedStructuredCoord =
+      (item.kind === "screen" &&
+        (patch.season !== undefined ||
+          patch.episode !== undefined ||
+          patch.positionSec !== undefined)) ||
+      (item.kind === "book" &&
+        (patch.chapter !== undefined || patch.para !== undefined));
+    const explicitlyClearedLabel =
+      patch.progressValue === undefined &&
+      patch.progressLabel !== undefined &&
+      !progressLabel;
+    const explicitlyClearedValue = patch.progressValue === 0;
+    const explicitlyClearedProgress =
+      progressValue === 0 &&
+      (status === "want" ||
+        explicitlyClearedStructuredCoord ||
+        explicitlyClearedLabel ||
+        explicitlyClearedValue);
+    const furthestProgressValue = explicitlyClearedProgress
+      ? 0
+      : Math.max(
+          existing?.furthestProgressValue ?? 0,
+          existing?.progressValue ?? 0,
+          progressValue,
+        );
     const nowMs = this.deps.clock.now();
     const meaningfulChanged =
       !existing ||
@@ -3583,6 +3630,7 @@ export class HubService {
       existing.mode !== mode ||
       existing.progressUnit !== progressUnit ||
       existing.progressValue !== progressValue ||
+      existing.furthestProgressValue !== furthestProgressValue ||
       existing.progressMax !== progressMax ||
       existing.progressLabel !== progressLabel ||
       existing.stance !== stance ||
@@ -3623,13 +3671,14 @@ export class HubService {
     this.deps.db
       .query(
         `INSERT INTO hub_participants
-         (item_id, actor, status, mode, progress_unit, progress_value, progress_max, progress_label, stance, impression, recommended_by, recommendation_note, started_at, finished_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (item_id, actor, status, mode, progress_unit, progress_value, furthest_progress_value, progress_max, progress_label, stance, impression, recommended_by, recommendation_note, started_at, finished_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(item_id, actor) DO UPDATE SET
            status = excluded.status,
            mode = excluded.mode,
            progress_unit = excluded.progress_unit,
            progress_value = excluded.progress_value,
+           furthest_progress_value = excluded.furthest_progress_value,
            progress_max = excluded.progress_max,
            progress_label = excluded.progress_label,
            stance = excluded.stance,
@@ -3647,6 +3696,7 @@ export class HubService {
         mode,
         progressUnit,
         progressValue,
+        furthestProgressValue,
         progressMax,
         progressLabel,
         stance,
@@ -3702,23 +3752,26 @@ export class HubService {
     return out;
   }
 
-  private computeRecentNoteHintForUser(
+  private computeRecentNoteHintsForUser(
     item: HubItemRecord,
     userPart: HubParticipantRecord | null,
-  ): HubRecentNoteHint | null {
+    limit = 12,
+  ): HubRecentNoteHint[] {
     const rows = this.deps.db
       .query(
         `SELECT * FROM hub_notes
          WHERE item_id = ? AND actor = 'resident'
          ORDER BY created_at DESC
-         LIMIT 10`,
+         LIMIT 40`,
       )
       .all(item.id) as HubNoteRow[];
-    if (rows.length === 0) return null;
+    if (rows.length === 0) return [];
     const recs = rows.map(mapNoteRow);
     const parentMap = this.loadNoteParentsByIds(
       recs.map((r) => r.replyToNoteId ?? "").filter(Boolean),
     );
+    const effectiveProgress = effectiveProgressValue(userPart);
+    const hints: HubRecentNoteHint[] = [];
 
     for (const rec of recs) {
       const locked =
@@ -3738,7 +3791,7 @@ export class HubService {
       const inReadRange =
         Boolean(userPart) &&
         (userPart!.status === "done" ||
-          (rec.anchorOrder > 0 && userPart!.progressValue >= rec.anchorOrder));
+          (rec.anchorOrder > 0 && effectiveProgress >= rec.anchorOrder));
 
       if (!isReplyToUser && !inReadRange) continue;
 
@@ -3746,7 +3799,7 @@ export class HubService {
         item.kind === "book" && rec.anchorOrder >= BOOK_CHAPTER_STRIDE
           ? decodeBookProgress(rec.anchorOrder)
           : null;
-      return {
+      hints.push({
         noteId: rec.id,
         anchorOrder: rec.anchorOrder,
         anchorLabel: rec.anchorLabel,
@@ -3756,9 +3809,17 @@ export class HubService {
         isReplyToUser,
         inReadRange,
         updatedAt: rec.updatedAt,
-      };
+      });
+      if (hints.length >= limit) break;
     }
-    return null;
+    return hints;
+  }
+
+  private computeRecentNoteHintForUser(
+    item: HubItemRecord,
+    userPart: HubParticipantRecord | null,
+  ): HubRecentNoteHint | null {
+    return this.computeRecentNoteHintsForUser(item, userPart, 1)[0] ?? null;
   }
 
   addNote(
@@ -3832,6 +3893,9 @@ export class HubService {
         parentNote = targetRec;
       }
       resolvedReplyToNoteId = parentNote.id;
+    }
+    if (item.kind === "book" && !parentNote && !quoteText) {
+      throw new HubError("QUOTE_REQUIRED", "书房批注需要选中正文句子（quoteText）", 400);
     }
 
     const hasExplicitAnchor =
@@ -4066,6 +4130,9 @@ export class HubService {
         : existing.anchorLabel;
     let anchorOrder = existing.anchorOrder;
     const item = this.getItemById(itemId);
+    if (item?.kind === "book" && !existing.replyToNoteId && !quoteText) {
+      throw new HubError("QUOTE_REQUIRED", "书房批注需要保留正文引文（quoteText）", 400);
+    }
     if (
       typeof patch.anchorOrder === "number" &&
       Number.isFinite(patch.anchorOrder) &&
@@ -6362,9 +6429,10 @@ export class HubService {
     const unseenEntry = unseenMap[itemId];
     const hasUnreadNote =
       unseenEntry?.reason === "note" || typeof unseenEntry?.noteUpdatedAt === "number";
-    const recentNoteHint = hasUnreadNote
-      ? this.computeRecentNoteHintForUser(summary.item, summary.participants.user)
-      : null;
+    const recentNoteHints = hasUnreadNote
+      ? this.computeRecentNoteHintsForUser(summary.item, summary.participants.user, 12)
+      : [];
+    const recentNoteHint = recentNoteHints[0] ?? null;
 
     return {
       itemId,
@@ -6381,6 +6449,7 @@ export class HubService {
         resident: mapPartCoord(summary.participants.resident),
       },
       ...(recentNoteHint ? { recentNoteHint } : {}),
+      ...(recentNoteHints.length > 0 ? { recentNoteHints } : {}),
     };
   }
 
@@ -6450,7 +6519,8 @@ export class HubService {
         anchorLabel: rec.anchorLabel,
         spoilerGuard: rec.spoilerGuard,
         locked,
-        quoteText: locked ? null : rec.quoteText,
+        // 章节阅读器内保留 quoteText 以便在正文原句上画待拆阅虚线（详情页 getItemDetail 仍对锁定批注隐藏 quoteText）
+        quoteText: rec.quoteText,
         body: locked ? null : rec.body,
         openedByOtherAt: rec.openedByOtherAt,
         replyToNoteId: rec.replyToNoteId,
@@ -6939,7 +7009,7 @@ export class HubService {
         const inRead =
           Boolean(resPart) &&
           (resPart!.status === "done" ||
-            (rec.anchorOrder > 0 && resPart!.progressValue >= rec.anchorOrder));
+            (rec.anchorOrder > 0 && effectiveProgressValue(resPart) >= rec.anchorOrder));
         if (inRead && !stat.inReadRangeAnchor && rec.anchorLabel) {
           stat.inReadRangeAnchor = rec.anchorLabel;
         }
@@ -7143,7 +7213,7 @@ export class HubService {
         const inRead =
           Boolean(resPart) &&
           (resPart!.status === "done" ||
-            (rec.anchorOrder > 0 && resPart!.progressValue >= rec.anchorOrder));
+            (rec.anchorOrder > 0 && effectiveProgressValue(resPart) >= rec.anchorOrder));
         if (inRead && !stat.inReadRangeAnchor && rec.anchorLabel) {
           stat.inReadRangeAnchor = rec.anchorLabel;
         }
@@ -7334,7 +7404,7 @@ export class HubService {
         const inRead =
           Boolean(resPart) &&
           (resPart!.status === "done" ||
-            (rec.anchorOrder > 0 && resPart!.progressValue >= rec.anchorOrder));
+            (rec.anchorOrder > 0 && effectiveProgressValue(resPart) >= rec.anchorOrder));
         if (inRead && !entry.inReadAnchor && rec.anchorLabel) {
           entry.inReadAnchor = rec.anchorLabel;
         }

@@ -12,6 +12,7 @@ import 'package:psyber_app/features/chat/chat_page.dart';
 import 'package:psyber_app/features/hub/book_file_picker.dart';
 import 'package:psyber_app/features/hub/book_reader_page.dart';
 import 'package:psyber_app/features/hub/hub_models.dart';
+import 'package:psyber_app/features/hub/reader_panels.dart';
 import 'package:psyber_app/features/hub/shelf_page.dart';
 import 'package:psyber_app/features/shell/root_overlay_host.dart';
 import 'package:psyber_app/shared/theme.dart';
@@ -268,11 +269,11 @@ void main() {
     expect(find.text('星图示意'), findsOneWidget);
     expect(find.textContaining('[image:media:'), findsNothing);
 
-    // 2. 点击插图卡片的「批注 / 聊聊」弹出操作条（隐藏文本「摘录」，显示「写批注」与「带这段去聊」）
-    await tester.tap(find.text('批注 / 聊聊'));
-    await tester.pumpAndSettle();
-    expect(find.text('写批注'), findsOneWidget);
-    expect(find.text('带这段去聊'), findsOneWidget);
+    // 2. 插图卡片已精简为点图放大 + 「聊聊」（不再展示「批注 / 聊聊」或展开「写批注」）
+    expect(find.text('批注 / 聊聊'), findsNothing);
+    expect(find.text('聊聊'), findsOneWidget);
+    expect(find.text('写批注'), findsNothing);
+    expect(find.text('带这段去聊'), findsNothing);
     expect(find.text('摘录'), findsNothing);
 
     // 3. 不点任何「下一章」按钮，直接向下滚动：自然滑过章末分隔线并进入第二章，顶栏同步更新为第 2 / 2 章
@@ -2291,6 +2292,139 @@ void main() {
     await tester.tap(find.byKey(const Key('reader_toc_item_1_p1')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('reader_toc_item_1_p1')), findsNothing);
+  });
+
+  testWidgets('ReaderNoteDialog 必填引文校验与同段锁定批注不串卡', (tester) async {
+    // 1. ReaderNoteDialog 清空引文点保存时拦截并提示，不关闭弹窗
+    ({String body, String quote, String noteType, bool spoilerGuard})? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Builder(
+          builder: (ctx) => Scaffold(
+            body: TextButton(
+              onPressed: () async {
+                result = await showDialog<
+                    ({String body, String quote, String noteType, bool spoilerGuard})?>(
+                  context: ctx,
+                  builder: (_) => const ReaderNoteDialog(
+                    chapterIndex: 1,
+                    paraIndex: 0,
+                    initialQuote: '保留这段原句',
+                    initialNoteType: 'note',
+                  ),
+                );
+              },
+              child: const Text('打开弹窗'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开弹窗'));
+    await tester.pumpAndSettle();
+    expect(find.text('引用原文（必填）'), findsOneWidget);
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.at(0), '   ');
+    await tester.enterText(fields.at(1), '一条心得');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.text('书房批注需要填写正文引文'), findsOneWidget);
+    expect(result, isNull);
+    await tester.enterText(fields.at(0), '保留这段原句');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(result?.quote, '保留这段原句');
+    expect(result?.body, '一条心得');
+
+    // 2. 同段中不同句子的有引文锁定批注不应混入普通划线叠卡
+    tester.view.physicalSize = const Size(430, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    const bookId = 'book_no_locked_bleed';
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '防串卡测试书',
+      hasContent: true,
+      chapterCount: 1,
+      totalChars: 60,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章', charCount: 60, paraCount: 1),
+      ],
+    );
+    api.hubBookChapters[bookId] = <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 1,
+        title: '第一章',
+        paragraphs: const <String>['窗外的海面很平静，而灯塔深处藏着另一个秘密。'],
+        notes: <HubNoteView>[
+          HubNoteView(
+            id: 'note_unlocked_left',
+            itemId: bookId,
+            actor: 'user',
+            noteType: 'note',
+            quoteText: '窗外的海面很平静',
+            body: '平静开头很舒服',
+            anchorOrder: encodeBookProgress(1, 0),
+          ),
+          HubNoteView(
+            id: 'note_locked_right',
+            itemId: bookId,
+            actor: 'resident',
+            noteType: 'note',
+            quoteText: '灯塔深处藏着另一个秘密',
+            body: null,
+            locked: true,
+            spoilerGuard: true,
+            anchorOrder: encodeBookProgress(1, 0),
+          ),
+        ],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '防串卡测试书',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final richTextFinder = find.byWidgetPredicate(
+      (w) => w is RichText && w.text.toPlainText().contains('窗外的海面很平静'),
+    );
+    final richText = tester.widget<RichText>(richTextFinder);
+    final plain = richText.text.toPlainText();
+    final targetOffset = plain.indexOf('窗外的海面很平静') + 2;
+    final renderParagraph = tester.renderObject(richTextFinder) as RenderParagraph;
+    final charRect = renderParagraph
+        .getBoxesForSelection(
+          TextSelection(baseOffset: targetOffset, extentOffset: targetOffset + 1),
+        )
+        .first;
+    await tester.tapAt(
+      renderParagraph.localToGlobal(
+        Offset(charRect.left + 2, (charRect.top + charRect.bottom) / 2),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final stackDialog = find.byKey(const Key('reader_highlight_stack_dialog'));
+    expect(stackDialog, findsOneWidget);
+    expect(find.descendant(of: stackDialog, matching: find.text('平静开头很舒服')), findsOneWidget);
+    expect(find.textContaining('共 1 条批注'), findsOneWidget);
+    expect(find.descendant(of: stackDialog, matching: find.textContaining('点此拆阅')), findsNothing);
   });
 }
 

@@ -314,22 +314,39 @@ describe("架子 Phase 2（2a + 2b）：书房电子书解析、统一 hub.upser
         body: JSON.stringify({ status: "doing", chapter: 1, para: 0 }),
       });
       rt.hub.upsertParticipant(bookId, "resident", { status: "doing", chapter: 2, para: 1 });
-      rt.hub.addNote(bookId, "resident", {
+      // 书籍顶层批注必填 quoteText（回复不要求）
+      expect(() =>
+        rt.hub.addNote(bookId, "resident", {
+          body: "没选原句的批注",
+          chapter: 2,
+          para: 1,
+        }),
+      ).toThrow("书房批注需要选中正文句子");
+      const lockedResNote = rt.hub.addNote(bookId, "resident", {
         body: "原来信号来自未来的自己！",
+        quoteText: "灯塔发出了微弱的脉冲",
         chapter: 2,
         para: 1,
       });
+      expect(() =>
+        rt.hub.updateNote(bookId, lockedResNote.id, "resident", { quoteText: "" }),
+      ).toThrow("书房批注需要保留正文引文");
 
       const ch2LockedRes = await rt.app.request(`/api/v1/hub/items/${bookId}/book/chapters/2`, {
         headers: authHeaders,
       });
       expect(ch2LockedRes.status).toBe(200);
       const ch2Locked = (await ch2LockedRes.json()) as {
-        notes: Array<{ locked: boolean; body: string | null; anchorLabel: string | null }>;
+        notes: Array<{ locked: boolean; body: string | null; quoteText: string | null; anchorLabel: string | null }>;
       };
       expect(ch2Locked.notes.length).toBe(1);
       expect(ch2Locked.notes[0]?.locked).toBe(true);
       expect(ch2Locked.notes[0]?.body).toBeNull();
+      // 章节阅读器内保留 quoteText 用于正文虚线下划线；详情页 getItemDetail 仍隐藏 quoteText 防列表泄密
+      expect(ch2Locked.notes[0]?.quoteText).toBe("灯塔发出了微弱的脉冲");
+      const detailLocked = rt.hub.getItemDetail(bookId, "user");
+      expect(detailLocked?.notes[0]?.locked).toBe(true);
+      expect(detailLocked?.notes[0]?.quoteText).toBeNull();
 
       // User 追到第 2 章第 1 段后自动解锁
       await rt.app.request(`/api/v1/hub/items/${bookId}/participants/user`, {
@@ -459,6 +476,7 @@ describe("架子 Phase 2（2a + 2b）：书房电子书解析、统一 hub.upser
       rt.hub.upsertParticipant(bookItem.id, "user", { status: "doing", chapter: 2, para: 1 });
       rt.hub.addNote(bookItem.id, "user", {
         body: "高能剧透：灯塔其实是回声！",
+        quoteText: "灯塔发出了微弱的脉冲",
         chapter: 2,
         para: 1,
       });
@@ -513,6 +531,7 @@ describe("架子 Phase 2（2a + 2b）：书房电子书解析、统一 hub.upser
       rt.hub.upsertParticipant(bookId, "user", { status: "doing", chapter: 1, para: 2 });
       rt.hub.addNote(bookId, "user", {
         body: "隐藏批注不应泄露给未解锁的 resident",
+        quoteText: "雨点敲打着玻璃窗",
         chapter: 1,
         para: 2,
       });
@@ -623,6 +642,7 @@ describe("架子 Phase 2（2a + 2b）：书房电子书解析、统一 hub.upser
 
       const note = rt.hub.addNote(bookId, "user", {
         body: "临时测试批注",
+        quoteText: "窗外下着细雨",
         chapter: 1,
         para: 0,
       });
@@ -1158,6 +1178,7 @@ ${longBodyParas}
 
       const para0Note = rt.hub.addNote(bookId, "user", {
         body: "首段批注",
+        quoteText: "第二章首段原句",
         chapter: 2,
         para: 0,
       });
@@ -1165,6 +1186,7 @@ ${longBodyParas}
 
       const chapterOnlyNote = rt.hub.addNote(bookId, "resident", {
         body: "整章批注",
+        quoteText: "第二章关键原句",
         chapter: 2,
         anchorLabel: "自定义整章标题",
       });
@@ -1692,6 +1714,145 @@ ${longBodyParas}
       expect(reanchored).toBeDefined();
       expect(reanchored?.anchorOrder).toBe(200_001);
       expect(reanchored?.anchorLabel).toBe("第 2 章 · 第 2 段");
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("双游标最远进度：往回翻退出重进后已解锁批注不会重锁，且 TOC 返回未读提示列表", async () => {
+    const { dir, rt } = await setupRuntime();
+    try {
+      const textContent = [
+        "第一章 开始",
+        "第一章第一段内容。",
+        "",
+        "第二章 中途",
+        "第二章第一段内容，有重要伏笔。",
+        "",
+        "第三章 后半",
+        "第三章第一段内容，已经读到这里。",
+      ].join("\n");
+      const imported = await rt.hub.importBookFile({
+        bytes: new TextEncoder().encode(textContent),
+        filename: "dual.txt",
+        title: "双游标测试书",
+      });
+
+      // Resident 在第 2 章留一条带防剧透保护的批注
+      const resNote = rt.hub.addNote(imported.item.id, "resident", {
+        body: "第 2 章伏笔解析",
+        quoteText: "第二章第一段内容",
+        chapter: 2,
+        para: 0,
+        spoilerGuard: true,
+      });
+
+      // 用户先读到第 3 章（解锁第 2 章批注）
+      const p3 = rt.hub.upsertParticipant(imported.item.id, "user", {
+        status: "doing",
+        chapter: 3,
+        para: 0,
+      });
+      expect(p3.progressValue).toBe(300_000);
+      expect(p3.furthestProgressValue).toBe(300_000);
+
+      // 用户往回翻到第 1 章并退出保存
+      const p1 = rt.hub.upsertParticipant(imported.item.id, "user", {
+        status: "doing",
+        chapter: 1,
+        para: 0,
+      });
+      expect(p1.progressValue).toBe(100_000);
+      expect(p1.furthestProgressValue).toBe(300_000);
+
+      // 再次查看第 2 章时，先前解锁的批注不应重新被锁
+      const ch2 = rt.hub.getBookChapter(imported.item.id, 2, "user");
+      const found = ch2.notes.find((n) => n.id === resNote.id);
+      expect(found).toBeDefined();
+      expect(found?.locked).toBe(false);
+
+      // TOC 应返回 recentNoteHints（供批注栏未读入口与目录/进度条微点渲染）
+      const toc = rt.hub.getBookToc(imported.item.id);
+      expect(toc.recentNoteHints?.some((h) => h.noteId === resNote.id)).toBe(true);
+
+      // 边界 1：同时传 chapter: 3 与 progressValue: 0 不应写脏 furthestProgressValue
+      const pMixed = rt.hub.upsertParticipant(imported.item.id, "user", {
+        status: "doing",
+        chapter: 3,
+        para: 0,
+        progressValue: 0,
+      });
+      expect(pMixed.progressValue).toBe(300_000);
+      expect(pMixed.furthestProgressValue).toBe(300_000);
+      const rawMixed = rt.db
+        .query("SELECT furthest_progress_value FROM hub_participants WHERE item_id = ? AND actor = 'user'")
+        .get(imported.item.id) as { furthest_progress_value: number };
+      expect(rawMixed.furthest_progress_value).toBe(300_000);
+
+      // 边界 2：doing 状态下显式传 { chapter: 0, para: 0 } 应清零 furthestProgressValue
+      const pClearChap = rt.hub.upsertParticipant(imported.item.id, "user", {
+        status: "doing",
+        chapter: 0,
+        para: 0,
+      });
+      expect(pClearChap.progressValue).toBe(0);
+      expect(pClearChap.furthestProgressValue).toBe(0);
+
+      // 边界 3：doing 状态下显式传 { progressLabel: "" } 应清零 furthestProgressValue
+      rt.hub.upsertParticipant(imported.item.id, "user", { status: "doing", chapter: 3, para: 0 });
+      const pClearLabel = rt.hub.upsertParticipant(imported.item.id, "user", {
+        status: "doing",
+        progressLabel: "",
+      });
+      expect(pClearLabel.progressValue).toBe(0);
+      expect(pClearLabel.furthestProgressValue).toBe(0);
+
+      // 边界 4：status="want" + progressLabel: null 应清零 furthestProgressValue
+      rt.hub.upsertParticipant(imported.item.id, "user", { status: "doing", chapter: 3, para: 0 });
+      const pClearWant = rt.hub.upsertParticipant(imported.item.id, "user", {
+        status: "want",
+        progressLabel: null,
+      });
+      expect(pClearWant.progressValue).toBe(0);
+      expect(pClearWant.furthestProgressValue).toBe(0);
+
+      // 边界 5：doing 状态下传入非空但无法解析出章号的 progressLabel（如「序章」）不应误清 furthestProgressValue
+      rt.hub.upsertParticipant(imported.item.id, "user", { status: "doing", chapter: 3, para: 0 });
+      const pUnparsedLabel = rt.hub.upsertParticipant(imported.item.id, "user", {
+        status: "doing",
+        progressLabel: "序章",
+      });
+      expect(pUnparsedLabel.progressValue).toBe(0);
+      expect(pUnparsedLabel.furthestProgressValue).toBe(300_000);
+      const ch2AfterUnparsed = rt.hub.getBookChapter(imported.item.id, 2, "user");
+      expect(ch2AfterUnparsed.notes.find((n) => n.id === resNote.id)?.locked).toBe(false);
+
+      // buildDelta 与 getPulseSignals：resident 读到第 3 章又翻回第 1 章时，第 2 章的用户批注仍应识别为已读区间
+      rt.hub.upsertParticipant(imported.item.id, "resident", { status: "doing", chapter: 3, para: 0 });
+      rt.hub.upsertParticipant(imported.item.id, "resident", { status: "doing", chapter: 1, para: 0 });
+      const userNote = rt.hub.addNote(imported.item.id, "user", {
+        body: "第 2 章这里前后呼应太妙了",
+        quoteText: "第二章第一段内容",
+        chapter: 2,
+        para: 0,
+        spoilerGuard: true,
+      });
+      const sinceMs = userNote.updatedAt - 1;
+      const delta = rt.hub.buildDelta(sinceMs);
+      expect(delta.lines.join("\n")).toContain("你读过的第 2 章");
+      const signals = rt.hub.getPulseSignals(sinceMs);
+      expect(signals.some((s) => s.includes("你读过的 第 2 章"))).toBe(true);
+
+      // mergeItems 同单位合并（影视条目）应保留两张卡中更大的 furthestProgressValue
+      const scrTarget = rt.hub.createItem({ kind: "screen", title: "双游标合并主片", createdBy: "user" });
+      const scrSource = rt.hub.createItem({ kind: "screen", title: "双游标合并副片", createdBy: "user" });
+      rt.hub.upsertParticipant(scrTarget.item.id, "user", { status: "doing", season: 1, episode: 2 });
+      rt.hub.upsertParticipant(scrSource.item.id, "user", { status: "doing", season: 1, episode: 5 });
+      rt.hub.upsertParticipant(scrSource.item.id, "user", { status: "doing", season: 1, episode: 1 });
+      const merged = rt.hub.mergeItems(scrTarget.item.id, { sourceItemId: scrSource.item.id });
+      expect(merged.detail.participants.user?.progressValue).toBe(1_020_000);
+      expect(merged.detail.participants.user?.furthestProgressValue).toBe(1_050_000);
     } finally {
       await rt.stop();
       await fs.rm(dir, { recursive: true, force: true });

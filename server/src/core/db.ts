@@ -724,4 +724,22 @@ export function runMigrations(db: Database, nowMs: number): void {
     );
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (20, ?)").run(nowMs);
   }
+  const v21 = db.query("SELECT 1 FROM _migrations WHERE version = 21").get();
+  if (!v21) {
+    // 书房/片单双游标：持久记录「读过的最远进度」，避免往回翻后再进入时已解锁批注重锁
+    const hasFurthestProgress = db
+      .query(
+        "SELECT 1 FROM pragma_table_info('hub_participants') WHERE name = 'furthest_progress_value'",
+      )
+      .get();
+    if (!hasFurthestProgress) {
+      db.exec(
+        "ALTER TABLE hub_participants ADD COLUMN furthest_progress_value INTEGER NOT NULL DEFAULT 0;",
+      );
+    }
+    db.exec(
+      "UPDATE hub_participants SET furthest_progress_value = progress_value WHERE furthest_progress_value < progress_value;",
+    );
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (21, ?)").run(nowMs);
+  }
 }

@@ -128,6 +128,7 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
         anchorOrder: 8,
         anchorLabel: "第 8 章",
         spoilerGuard: true,
+        quoteText: "第 8 章原句",
         body: "这是 Roy 留在第 8 章的感想",
       });
 
@@ -334,6 +335,7 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
         anchorOrder: 10,
         anchorLabel: "第 10 章",
         spoilerGuard: true,
+        quoteText: "第 10 章原句",
         body: "剧透内容不准出现",
       });
 
@@ -376,7 +378,7 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
           autoEnrich: false,
         });
         clock.advance(100);
-        rt.hub.addNote(bk.item.id, "user", { anchorOrder: 1, anchorLabel: "第 1 章", body: `批注 ${i}` });
+        rt.hub.addNote(bk.item.id, "user", { anchorOrder: 1, anchorLabel: "第 1 章", quoteText: `原句 ${i}`, body: `批注 ${i}` });
       }
       const deltaRes = rt.hub.buildDelta(0);
       expect(deltaRes.lines.some((l) => l.includes("另有 2 部作品也有新批注"))).toBe(true);

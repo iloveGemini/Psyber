@@ -829,6 +829,8 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     String? prefillAnchor,
   }) async {
     final isMusic = _detail?.item.isMusic == true;
+    final isBook = _detail?.item.isBook == true;
+    final requireQuote = isBook && existing?.replyToNoteId == null;
     final bodyCtrl = TextEditingController(text: existing?.body ?? '');
     final quoteCtrl = TextEditingController(text: existing?.quoteText ?? prefillQuote ?? '');
     final anchorCtrl = TextEditingController(
@@ -837,6 +839,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           (isMusic ? '' : (_detail?.userParticipant?.progressLabel ?? '')),
     );
     bool spoilerGuard = existing?.spoilerGuard ?? (!isMusic);
+    String? quoteError;
 
     final saved = await showDialog<bool>(
       context: context,
@@ -870,8 +873,18 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                       controller: quoteCtrl,
                       minLines: 1,
                       maxLines: 3,
+                      onChanged: (_) {
+                        if (quoteError != null) {
+                          setDialogState(() => quoteError = null);
+                        }
+                      },
                       decoration: InputDecoration(
-                        labelText: isMusic ? '歌词摘录（选填）' : '台词摘录（选填）',
+                        labelText: isMusic
+                            ? '歌词摘录（选填）'
+                            : isBook
+                                ? (requireQuote ? '引用原文（必填）' : '引用原文（选填）')
+                                : '台词摘录（选填）',
+                        errorText: quoteError,
                         isDense: true,
                       ),
                     ),
@@ -905,7 +918,16 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
             ),
             actions: [
               TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
-              FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
+              FilledButton(
+                onPressed: () {
+                  if (requireQuote && quoteCtrl.text.trim().isEmpty) {
+                    setDialogState(() => quoteError = '书房批注需要填写正文引文');
+                    return;
+                  }
+                  Navigator.of(ctx).pop(true);
+                },
+                child: const Text('保存'),
+              ),
             ],
           );
         },

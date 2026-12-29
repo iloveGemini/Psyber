@@ -231,6 +231,8 @@ export interface HubBookTocView {
   };
   /** 若 TA 在用户已读章节新贴了纸条或接了用户的纸条，透出轻量跳转提醒 */
   recentNoteHint?: HubRecentNoteHint | null;
+  /** TA 在用户已读区间内的新批注/接茬列表（供批注栏未读入口与目录/进度条微点使用） */
+  recentNoteHints?: HubRecentNoteHint[];
 }
 
 export interface HubBookChapterDetail {
@@ -316,6 +318,7 @@ export interface HubParticipantRecord {
   mode: HubParticipantMode;
   progressUnit: string | null;
   progressValue: number;
+  furthestProgressValue: number;
   progressMax: number | null;
   progressLabel: string | null;
   stance: HubStance | null;
@@ -807,14 +810,28 @@ export function parseBookProgressLabel(raw?: string | null): {
 }
 
 /**
+ * 计算参与者用于防剧透与已读区间判定的有效进度：
+ * 取当前游标 `progressValue` 与历史最远游标 `furthestProgressValue` 的较大值。
+ */
+export function effectiveProgressValue(
+  part: { progressValue?: number | null; furthestProgressValue?: number | null } | null | undefined,
+): number {
+  return Math.max(part?.progressValue ?? 0, part?.furthestProgressValue ?? 0);
+}
+
+/**
  * 双向防剧透判定（User 与 Psyber 完全对称）：
  * - 自己写的批注永不锁定；
  * - 未开启 spoilerGuard 时不锁定；
  * - 查看者已是 done 状态时不锁定；
- * - 其余情况：当 anchorOrder > viewer.progressValue 时锁定。
+ * - 其余情况：当 anchorOrder > effectiveProgressValue(viewer) 时锁定。
  */
 export function isSpoilerLocked(opts: {
-  viewer: Pick<HubParticipantRecord, "status" | "progressValue"> | null;
+  viewer:
+    | (Pick<HubParticipantRecord, "status" | "progressValue"> & {
+        furthestProgressValue?: number;
+      })
+    | null;
   anchorOrder: number;
   spoilerGuard: boolean;
   isOwn: boolean;
@@ -822,6 +839,6 @@ export function isSpoilerLocked(opts: {
   if (opts.isOwn) return false;
   if (!opts.spoilerGuard) return false;
   if (opts.viewer?.status === "done") return false;
-  const viewerProgress = opts.viewer?.progressValue ?? 0;
+  const viewerProgress = effectiveProgressValue(opts.viewer);
   return opts.anchorOrder > viewerProgress;
 }

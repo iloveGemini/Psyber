@@ -656,7 +656,11 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           description:
             "note（批注/心得/吐槽/回应对方批注，默认；只要是在写评论或感想，即使附带了 quote_text 引用原文也一律用 note）或 excerpt（仅当你纯粹想收藏/摘录某句经典原文、台词或歌词本身时才用）",
         },
-        quote_text: { type: "string", description: "引用的原文句子、台词或歌词（可选）" },
+        quote_text: {
+          type: "string",
+          description:
+            "引用的原文句子、台词或歌词（书籍顶层批注必填，需摘自正文原句以便在阅读器正文划线挂载；回复已有批注或影视/音乐可选）",
+        },
         season: { type: "integer", description: "锚点季数（影视可选）" },
         episode: { type: "integer", description: "锚点集数（影视可选）" },
         chapter: { type: "integer", description: "锚点章号，从 1 开始（书籍可选）" },

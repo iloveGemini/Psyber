@@ -463,8 +463,8 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | `POST /api/v1/hub/items` | 扩展 `kind='book'` 手动建档（支持 `title`/`subtitle`/`creator`/`year`/`overview`/`tags`/`isbn`/`publisher`/`status`） |
 | `POST /api/v1/hub/items/book/import` | 上传电子书（`multipart/form-data` `file`）或按 `hub.libraryDirs` 本地路径导入，自动解析封面、元数据与章节建档；支持传入 `itemId` 为已有纸质书档案挂载/替换电子书 |
 | `POST /api/v1/hub/items/:id/cover` | 上传或更换作品封面图（`multipart/form-data` `file`，写入 `media/` `hub_cover` 并锁定 `cover_media_hash`） |
-| `GET /api/v1/hub/items/:id/book/toc` | 返回电子书目录（章号、标题、字数、段数）及双方当前章节/段落坐标 |
-| `GET /api/v1/hub/items/:id/book/chapters/:chapterIndex` | 返回指定章节完整段落数组、章节内/书末自动解析的交互式脚注表（`footnotes`）与该章（按 User 视角防剧透处理后的）批注列表 |
+| `GET /api/v1/hub/items/:id/book/toc` | 返回电子书目录（章号、标题、字数、段数）、双方当前章节/段落坐标，以及已读区间内的未读批注/接茬提示列表 `recentNoteHints`（兼保留首条 `recentNoteHint`） |
+| `GET /api/v1/hub/items/:id/book/chapters/:chapterIndex` | 返回指定章节完整段落数组、章节内/书末自动解析的交互式脚注表（`footnotes`）与该章（按 User 视角防剧透处理后的）批注列表；防剧透锁定批注在此接口保留 `quoteText` 供阅读器正文画虚线下划线（`body` 仍为 `null`，详情页 `getItemDetail` 仍隐藏 `quoteText`）；书房顶层批注必填 `quoteText`（回复不要求） |
 | `GET /api/v1/hub/items/:id/book/search?q=&limit=` | 全书正文关键词检索（`q` 去首尾空白、上限 200 字符；`limit` 默认 `50`、范围 `1..100`）；流式遍历 `hub_book_chapters` 跳过纯插图占位段（`parseBookImageToken`），按不重叠出现次数返回 `{ itemId, query, totalMatches, truncated, hits: [{ chapterIndex, chapterTitle, paraIndex, snippet, matchStart, matchLength }] }`（`matchStart`/`matchLength` 为 `snippet` 中原始 UTF-16 安全偏移） |
 | `POST /api/v1/hub/items/:id/book/reindex` | 从原文件重新解析重建 `hub_book_chapters` 派生索引 |
 | `POST /api/v1/activities/reading/start` | 开启「一起读」实时伴读会话（`{ itemId, chapterIndex?, paraIndex? }`；若已有伴看 `cinema` 活跃则返回 `409 ACTIVITY_CONFLICT`），广播 `activity.updated` |

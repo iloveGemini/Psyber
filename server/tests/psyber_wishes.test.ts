@@ -188,6 +188,7 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
       rt.hub.upsertParticipant(itemId, "user", { status: "doing", chapter: 3, para: 0 });
       const spoilerNote = rt.hub.addNote(itemId, "user", {
         body: "第 3 章枪声太震撼了。",
+        quoteText: "海滩上响起了枪声。",
         chapter: 3,
         para: 0,
         spoilerGuard: true,
@@ -214,6 +215,7 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
       clock.advance(5_000);
       const residentRoot = rt.hub.addNote(itemId, "resident", {
         body: "第 2 章的海边阳光写得太毒辣了。",
+        quoteText: "阳光刺痛了眼睛。",
         chapter: 2,
         para: 0,
       });
@@ -570,7 +572,7 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
       });
       const bookId = imported.item.id;
       rt.hub.upsertParticipant(bookId, "user", { status: "doing", chapter: 2, para: 0 });
-      rt.hub.addNote(bookId, "resident", { body: "这句好温柔", chapter: 1, para: 0 });
+      rt.hub.addNote(bookId, "resident", { body: "这句好温柔", quoteText: "海风吹过窗台", chapter: 1, para: 0 });
       rt.hub.markResidentUpdate(bookId, "note", { emit: false });
       clock.advance(2_000);
       rt.hub.markResidentUpdate(bookId, "progress", { emit: false });

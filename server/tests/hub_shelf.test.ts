@@ -2260,6 +2260,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
           item_id: itemId,
           chapter: 1,
           para: 2,
+          quote_text: "第一章第二段原句",
           body: "这一段的伏笔埋得很深",
         },
         toolCtx,
@@ -2296,6 +2297,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       rt.hub.addNote(itemId, "user", {
         chapter: 5,
         para: 1,
+        quoteText: "第五章原句",
         body: "第五章剧透密文XYZ",
         spoilerGuard: true,
       });
@@ -2313,6 +2315,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
           item_id: itemId,
           chapter: 8,
           para: 0,
+          quote_text: "第八章原句",
           body: "第八章大结局剧透ABC",
           spoiler_guard: true,
         },
@@ -2328,6 +2331,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       rt.hub.addNote(itemId, "resident", {
         chapter: 1,
         para: 3,
+        quoteText: "表情段原句",
         body: longEmojiBody,
         spoilerGuard: false,
       });
@@ -2342,6 +2346,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       rt.hub.addNote(itemId, "resident", {
         chapter: 1,
         para: 4,
+        quoteText: "睡眠窗原句",
         body: "凌晨睡眠窗内悄悄写的批注",
         spoilerGuard: false,
       });
@@ -2356,6 +2361,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       rt.hub.addNote(itemId, "resident", {
         chapter: 1,
         para: 5,
+        quoteText: "勿扰段原句",
         body: "勿扰模式下写的批注",
         spoilerGuard: false,
       });

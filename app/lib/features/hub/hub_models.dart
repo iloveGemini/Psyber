@@ -975,6 +975,7 @@ class HubParticipantRecord {
     this.mode = 'solo',
     this.progressUnit,
     this.progressValue = 0,
+    this.furthestProgressValue = 0,
     this.progressMax,
     this.progressLabel,
     this.stance,
@@ -988,6 +989,7 @@ class HubParticipantRecord {
   final String mode;
   final String? progressUnit;
   final int progressValue;
+  final int furthestProgressValue;
   final int? progressMax;
   final String? progressLabel;
   final String? stance;
@@ -995,13 +997,16 @@ class HubParticipantRecord {
   final int updatedAt;
 
   factory HubParticipantRecord.fromJson(Map<String, dynamic> json) {
+    final progressValue = _optInt(json['progressValue']) ?? 0;
+    final rawFurthest = _optInt(json['furthestProgressValue']) ?? 0;
     return HubParticipantRecord(
       itemId: (json['itemId'] ?? '').toString(),
       actor: (json['actor'] ?? 'user').toString(),
       status: (json['status'] ?? 'want').toString(),
       mode: (json['mode'] ?? 'solo').toString(),
       progressUnit: _optStr(json['progressUnit']),
-      progressValue: _optInt(json['progressValue']) ?? 0,
+      progressValue: progressValue,
+      furthestProgressValue: rawFurthest > progressValue ? rawFurthest : progressValue,
       progressMax: _optInt(json['progressMax']),
       progressLabel: _optStr(json['progressLabel']),
       stance: _optStr(json['stance']),
@@ -1371,6 +1376,7 @@ class HubBookTocView {
     this.userCoord,
     this.residentCoord,
     this.recentNoteHint,
+    this.recentNoteHints = const <HubRecentNoteHint>[],
   });
 
   final String itemId;
@@ -1384,6 +1390,14 @@ class HubBookTocView {
   final HubBookParticipantCoord? userCoord;
   final HubBookParticipantCoord? residentCoord;
   final HubRecentNoteHint? recentNoteHint;
+  final List<HubRecentNoteHint> recentNoteHints;
+
+  /// 兼容仅传单条 `recentNoteHint` 的构造方式，统一返回去重后的提示列表。
+  List<HubRecentNoteHint> get effectiveRecentNoteHints => recentNoteHints.isNotEmpty
+      ? recentNoteHints
+      : (recentNoteHint != null
+            ? <HubRecentNoteHint>[recentNoteHint!]
+            : const <HubRecentNoteHint>[]);
 
   factory HubBookTocView.fromJson(Map<String, dynamic> json) {
     final rawChapters = json['chapters'] is List<dynamic>
@@ -1398,6 +1412,16 @@ class HubBookTocView {
     final rawUser = parts['user'];
     final rawResident = parts['resident'];
     final rawHint = json['recentNoteHint'];
+    final parsedHint = rawHint is Map<String, dynamic>
+        ? HubRecentNoteHint.fromJson(rawHint)
+        : null;
+    final rawHints = json['recentNoteHints'] is List<dynamic>
+        ? json['recentNoteHints'] as List<dynamic>
+        : const <dynamic>[];
+    final parsedHints = rawHints
+        .whereType<Map<String, dynamic>>()
+        .map(HubRecentNoteHint.fromJson)
+        .toList(growable: false);
     return HubBookTocView(
       itemId: (json['itemId'] ?? '').toString(),
       title: (json['title'] ?? '').toString(),
@@ -1419,9 +1443,12 @@ class HubBookTocView {
       residentCoord: rawResident is Map<String, dynamic>
           ? HubBookParticipantCoord.fromJson(rawResident)
           : null,
-      recentNoteHint: rawHint is Map<String, dynamic>
-          ? HubRecentNoteHint.fromJson(rawHint)
-          : null,
+      recentNoteHint: parsedHint,
+      recentNoteHints: parsedHints.isNotEmpty
+          ? parsedHints
+          : (parsedHint != null
+                ? <HubRecentNoteHint>[parsedHint]
+                : const <HubRecentNoteHint>[]),
     );
   }
 }

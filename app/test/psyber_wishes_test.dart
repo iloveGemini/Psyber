@@ -176,7 +176,7 @@ void main() {
       isTrue,
     );
 
-    // 验证 BookReaderPage 展示「TA 在你读过的章节新贴了纸条」轻提醒胶囊并可关闭
+    // 验证 BookReaderPage 不再展示顶部浮动胶囊，改为批注栏未读入口 + 批注红点并可忽略
     await tester.pumpWidget(
       MaterialApp(
         theme: PsyberTheme.light(),
@@ -189,11 +189,16 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('reader_recent_note_hint_pill')), findsOneWidget);
-    expect(find.textContaining('在你读过的第 1 章'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('reader_recent_note_hint_dismiss')));
-    await tester.pumpAndSettle();
     expect(find.byKey(const Key('reader_recent_note_hint_pill')), findsNothing);
+    expect(find.byKey(const Key('reader_mobile_notes_tab_unread_dot')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_tab_notes')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_unread_notes_banner')), findsOneWidget);
+    expect(find.textContaining('新批注/接茬'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_unread_notes_dismiss')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_unread_notes_banner')), findsNothing);
+    expect(find.byKey(const Key('reader_mobile_notes_tab_unread_dot')), findsNothing);
   });
 
   testWidgets('3. 书桌置顶便利贴墙支持「粘一张」/「回粘一张」与 DeskCard 置顶徽章', (tester) async {
@@ -294,7 +299,7 @@ void main() {
     insertInlineMediaRef(ctrl, ref);
     expect(ctrl.text, '开头\n![插画]($ref)\n结尾');
 
-    // 5b) BookReaderPage 顶部轻提醒胶囊避让 iPhone 刘海/灵动岛安全区
+    // 5b) BookReaderPage 不再渲染顶部浮动胶囊，改为批注 Tab 红点 + 目录/进度条微点
     final fakeApi = _ToggleFailDoorNoteApiClient();
     fakeApi.hubBookTocs['book-safe'] = const HubBookTocView(
       itemId: 'book-safe',
@@ -350,8 +355,14 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final pillTop = tester.getTopLeft(find.byKey(const Key('reader_recent_note_hint_pill'))).dy;
-    expect(pillTop, greaterThanOrEqualTo(59 + 40));
+    expect(find.byKey(const Key('reader_recent_note_hint_pill')), findsNothing);
+    expect(find.byKey(const Key('reader_mobile_notes_tab_unread_dot')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_tab_toc')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_toc_unread_dot_1')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_tab_progress')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_progress_unread_dot_1')), findsOneWidget);
 
     // 5c) AppController.openDoorNote 失败回滚本地 openedAt；移动端 DrawerPage 弹窗仅在成功后变为「已拆阅」
     controller.timelineNotifier.value = <TimelineItem>[

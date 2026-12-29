@@ -92,7 +92,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
   int _bookSearchSeq = 0;
 
   HubBookTocView? _toc;
-  HubRecentNoteHint? _recentNoteHint;
+  List<HubRecentNoteHint> _unreadNoteHints = const <HubRecentNoteHint>[];
+  final Set<String> _dismissedHintNoteIds = <String>{};
   final Map<int, HubBookChapterDetail> _loadedChapters = <int, HubBookChapterDetail>{};
   final Map<int, ({Map<String, String> notes, Set<int> defParaIndices})> _chapterFootnotesCache =
       <int, ({Map<String, String> notes, Set<int> defParaIndices})>{};
@@ -107,12 +108,41 @@ class _BookReaderPageState extends State<BookReaderPage> {
   int _chapterIndex = 1;
   int _currentParaIndex = 0;
   // 仅用于正文插图卡展开「写批注 / 带这段去聊」
-  ({int chapterIndex, int paraIndex})? _selectedPara;
+
 
   // 沉浸式顶栏显隐（开始滑动自动收起，单击正文唤出）
   bool _showChrome = true;
   double? _chromeScrollAnchor;
   bool _programmaticScrolling = false;
+  bool _hasUserScrolled = false;
+  bool _unreadBannerExpanded = false;
+
+  List<HubRecentNoteHint> get _unreadHints => _unreadNoteHints
+      .where(
+        (h) =>
+            !_dismissedHintNoteIds.contains(h.noteId) &&
+            h.chapterIndex != null &&
+            h.chapterIndex! >= 1 &&
+            (h.isReplyToUser ||
+                h.inReadRange ||
+                h.chapterIndex! < _chapterIndex ||
+                (h.chapterIndex == _chapterIndex && (h.paraIndex ?? 0) <= _currentParaIndex)),
+      )
+      .toList(growable: false);
+
+  Set<int> get _unreadHintChapters =>
+      _unreadHints.map((h) => h.chapterIndex!).toSet();
+
+  Map<int, HubRecentNoteHint> _unreadHintByChapter() {
+    final byCh = <int, HubRecentNoteHint>{};
+    for (final hint in _unreadHints) {
+      final ch = hint.chapterIndex;
+      if (ch != null) {
+        byCh.putIfAbsent(ch, () => hint);
+      }
+    }
+    return byCh;
+  }
 
   // 自由划线选字与多段复选状态
   String _selectedText = '';
@@ -210,6 +240,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     _syncDebounce?.cancel();
     _bookSearchDebounce?.cancel();
     if (_loadedChapters.isNotEmpty &&
+        _hasUserScrolled &&
         (_chapterIndex != _lastSyncedChapter || _currentParaIndex != _lastSyncedPara)) {
       unawaited(_flushProgressSync(allowAfterDispose: true));
     }
@@ -301,9 +332,25 @@ class _BookReaderPageState extends State<BookReaderPage> {
       final clampedPara = _currentParaIndex
           .clamp(0, math.max(0, detail.paragraphs.length - 1))
           .toInt();
+      final userCoord = toc.userCoord;
+      final alreadySyncedAtTarget =
+          userCoord != null &&
+          (userCoord.status == 'doing' || userCoord.status == 'done') &&
+          userCoord.chapterIndex == targetCh &&
+          userCoord.paraIndex == clampedPara;
+      _programmaticScrolling = false;
+      _hasUserScrolled = false;
+      _unreadBannerExpanded = false;
+      if (alreadySyncedAtTarget) {
+        _lastSyncedChapter = targetCh;
+        _lastSyncedPara = clampedPara;
+      } else {
+        _lastSyncedChapter = -1;
+        _lastSyncedPara = -1;
+      }
       setState(() {
         _toc = toc;
-        _recentNoteHint = toc.recentNoteHint;
+        _unreadNoteHints = toc.effectiveRecentNoteHints;
         _loadedChapters
           ..clear()
           ..[targetCh] = detail;
@@ -316,7 +363,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         _centerKey = ValueKey<String>('reader_center_${targetCh}_$seq');
         _chapterIndex = targetCh;
         _currentParaIndex = clampedPara;
-        _selectedPara = null;
+
         _selectedText = '';
         _selectionClearedAt = null;
         _hasSelectionNotifier.value = false;
@@ -324,7 +371,9 @@ class _BookReaderPageState extends State<BookReaderPage> {
         _loading = false;
       });
       _scheduleScrollToParagraph(targetCh, clampedPara, detail.paragraphs.length);
-      _scheduleProgressSync(immediate: true);
+      if (!alreadySyncedAtTarget) {
+        _scheduleProgressSync(immediate: true);
+      }
       // 主动预取下一章，滚到章末无需等待即可无感滑入下一章
       if (targetCh < toc.chapterCount) {
         unawaited(_loadNextChapter(expectedSeq: seq, autoFillBudget: 3));
@@ -356,7 +405,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
       final detail = results[1] as HubBookChapterDetail?;
       if (detail != null && _loadedChapters.containsKey(ch)) {
         setState(() {
-          if (toc != null) _toc = toc;
+          if (toc != null) {
+            _toc = toc;
+            _unreadNoteHints = toc.effectiveRecentNoteHints;
+          }
           _loadedChapters[ch] = detail;
           _chapterFootnotesCache.remove(ch);
         });
@@ -370,6 +422,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final total = _totalChapters;
     final clamped = nextChapter.clamp(1, total);
     final seq = ++_loadSeq;
+    _programmaticScrolling = false;
     setState(() {
       _loading = true;
       _loadingNextChapter = false;
@@ -377,7 +430,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
       _error = null;
       _nextChapterError = null;
       _prevChapterError = null;
-      _selectedPara = null;
+
       _selectedText = '';
       _selectionClearedAt = null;
       _hasSelectionNotifier.value = false;
@@ -397,6 +450,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
       }
       final clampedPara =
           targetPara.clamp(0, math.max(0, detail.paragraphs.length - 1)).toInt();
+      _programmaticScrolling = false;
+      _hasUserScrolled = false;
       setState(() {
         _loadedChapters
           ..clear()
@@ -599,17 +654,28 @@ class _BookReaderPageState extends State<BookReaderPage> {
       if (!mounted || seq != _loadSeq) return;
       final ctx = _paraKeys[(chapter: chapterIndex, para: paraIndex)]?.currentContext;
       if (ctx != null) {
+        double targetAlignment = 0.12;
+        if (_isWideViewport && mounted) {
+          final mq = MediaQuery.of(context);
+          final vpHeight = mq.size.height;
+          targetAlignment = vpHeight > 0
+              ? ((mq.padding.top + 116.0) / vpHeight).clamp(0.16, 0.36)
+              : 0.16;
+        }
         _programmaticScrolling = true;
         unawaited(
           Scrollable.ensureVisible(
             ctx,
-            alignment: 0.12,
+            alignment: targetAlignment,
             duration: Duration.zero,
           ).whenComplete(() {
-            _programmaticScrolling = false;
-            if (mounted && _scrollController.hasClients) {
-              _chromeScrollAnchor = _scrollController.position.pixels;
-            }
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || seq != _loadSeq) return;
+              _programmaticScrolling = false;
+              if (_scrollController.hasClients) {
+                _chromeScrollAnchor = _scrollController.position.pixels;
+              }
+            });
           }),
         );
         return;
@@ -622,8 +688,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
         if ((targetOffset - pos.pixels).abs() > 1.0) {
           _programmaticScrolling = true;
           _scrollController.jumpTo(targetOffset);
-          _programmaticScrolling = false;
           _chromeScrollAnchor = _scrollController.position.pixels;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && seq == _loadSeq) {
+              _programmaticScrolling = false;
+            }
+          });
         }
         _scheduleScrollToParagraph(chapterIndex, paraIndex, totalParas, attempt: attempt + 1);
       }
@@ -666,8 +736,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
       unawaited(_loadPrevChapter());
     }
 
-    // 3. 根据当前视口位置实时识别可见章节与段落
-    _updateVisiblePosition();
+    // 3. 仅在用户主动滚动后才根据视口位置更新当前段落，避免初始定位/重排引发进度漂移
+    if (!_programmaticScrolling && _hasUserScrolled) {
+      _updateVisiblePosition();
+    }
   }
 
   void _handleReaderTap() {
@@ -706,7 +778,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
       _chromeScrollAnchor = _scrollController.hasClients
           ? _scrollController.position.pixels
           : null;
-      _selectedPara = null;
+
       _selectedText = '';
       _selectionClearedAt = null;
       _hasSelectionNotifier.value = false;
@@ -872,7 +944,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final vpBox = _viewportKey.currentContext?.findRenderObject() as RenderBox?;
     if (vpBox == null || !vpBox.attached) return;
     final vpTop = vpBox.localToGlobal(Offset.zero).dy;
-    final topThreshold = (mounted ? MediaQuery.paddingOf(context).top : 0.0) + 48.0;
+    final topThreshold =
+        (mounted ? MediaQuery.paddingOf(context).top : 0.0) + (_isWideViewport ? 108.0 : 48.0);
 
     int? visibleChapter;
     int visiblePara = 0;
@@ -1102,7 +1175,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
       );
       _showToast('已保存批注');
       setState(() {
-        _selectedPara = null;
+
         _multiSelectMode = false;
         _selectedParas.clear();
       });
@@ -1136,7 +1209,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
       if (_showSidePanel) {
         setState(() {
           _sideTab = 1;
-          _selectedPara = null;
           _multiSelectMode = false;
           _selectedParas.clear();
           _chatInputCtrl.text = prompt;
@@ -1144,7 +1216,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
         });
       } else {
         setState(() {
-          _selectedPara = null;
           _multiSelectMode = false;
           _selectedParas.clear();
         });
@@ -1153,7 +1224,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
       return;
     }
     setState(() {
-      _selectedPara = null;
       _multiSelectMode = false;
       _selectedParas.clear();
       _activeBottomTab = null;
@@ -1663,16 +1733,15 @@ class _BookReaderPageState extends State<BookReaderPage> {
                   final decoded = decodeBookProgress(n.anchorOrder);
                   final nPara = decoded.chapterIndex == chapterIndex ? decoded.paraIndex : 0;
                   if (nPara == paraIndex) {
-                    if (n.locked) {
+                    final q = n.quoteText?.trim() ?? '';
+                    if (n.locked && q.isEmpty) {
+                      // 仅对无 quoteText 的旧锁定批注兜底；有引文的锁定批注按引文重叠匹配，避免同段串卡
                       matched = true;
-                    } else {
-                      final q = n.quoteText?.trim() ?? '';
-                      if (q.isNotEmpty &&
-                          (q == cleanQuote ||
-                              q.contains(cleanQuote) ||
-                              cleanQuote.contains(q))) {
-                        matched = true;
-                      }
+                    } else if (q.isNotEmpty &&
+                        (q == cleanQuote ||
+                            q.contains(cleanQuote) ||
+                            cleanQuote.contains(q))) {
+                      matched = true;
                     }
                   }
                 }
@@ -2426,6 +2495,21 @@ class _BookReaderPageState extends State<BookReaderPage> {
                     ],
                   ),
                 ),
+                if (item.isPrimary && _unreadHintChapters.contains(e.chapterIndex)) ...[
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message: '${_residentName()} 在本章有新批注',
+                    child: Container(
+                      key: Key('reader_toc_unread_dot_${e.chapterIndex}'),
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: colors.thresholdAmber,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                ],
                 if (isCur) ...[
                   const SizedBox(width: 8),
                   Icon(
@@ -2653,6 +2737,30 @@ class _BookReaderPageState extends State<BookReaderPage> {
                         borderRadius: BorderRadius.circular(2),
                       ),
                     ),
+                    for (final entry in _unreadHintByChapter().entries)
+                      Positioned(
+                        left: (w *
+                                    _computeBookProgressFraction(
+                                      entry.key,
+                                      entry.value.paraIndex ?? 0,
+                                    ) -
+                                3)
+                            .clamp(0.0, (w - 6).clamp(0.0, w)),
+                        child: Tooltip(
+                          message:
+                              '${_residentName()} 在${entry.value.anchorLabel ?? '第 ${entry.key} 章'}有新批注',
+                          child: Container(
+                            key: Key('reader_progress_unread_dot_${entry.key}'),
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: colors.thresholdAmber,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: colors.letterSurface, width: 1),
+                            ),
+                          ),
+                        ),
+                      ),
                     if (residentFrac != null)
                       Positioned(
                         left: (w * residentFrac - 4).clamp(0.0, (w - 8).clamp(0.0, w)),
@@ -3000,7 +3108,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
     final ranges = <({int start, int end, bool isResident, List<HubNoteView> notes})>[];
     for (final note in highlightNotes) {
-      if (note.locked) continue;
       final q = note.quoteText?.trim();
       if (q == null || q.isEmpty) continue;
       final isResident = note.actor == 'resident';
@@ -3135,11 +3242,16 @@ class _BookReaderPageState extends State<BookReaderPage> {
         final hlColor = activeHighlight != null
             ? (activeHighlight.isResident ? palette.residentHighlight : palette.userHighlight)
             : null;
+        final allLocked =
+            activeHighlight != null && activeHighlight.notes.every((n) => n.locked);
         segStyle = TextStyle(
           color: isAccented ? palette.punctuationAccent : null,
-          backgroundColor: hlColor?.withValues(alpha: palette.highlightBgAlpha),
+          backgroundColor: hlColor?.withValues(
+            alpha: allLocked ? palette.highlightBgAlpha * 0.45 : palette.highlightBgAlpha,
+          ),
           decoration: hlColor != null ? TextDecoration.underline : null,
-          decorationColor: hlColor?.withValues(alpha: 0.78),
+          decorationStyle: allLocked ? TextDecorationStyle.dashed : TextDecorationStyle.solid,
+          decorationColor: hlColor?.withValues(alpha: allLocked ? 0.65 : 0.78),
           decorationThickness: hlColor != null ? 1.4 : null,
         );
       }
@@ -3292,8 +3404,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
       final highlightNotes = (extraMultiNotes == null || extraMultiNotes.isEmpty)
           ? paraNotes
           : <HubNoteView>[...paraNotes, ...extraMultiNotes];
-      final isImageSelected =
-          _selectedPara?.chapterIndex == ch && _selectedPara?.paraIndex == paraIdx;
       final isMultiChecked = _multiSelectMode &&
           _selectedParas.contains((chapterIndex: ch, paraIndex: paraIdx));
       final imgToken = parseBookImageToken(text);
@@ -3353,7 +3463,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                               paraIndex: paraIdx,
                               hash: imgToken.hash,
                               alt: imgToken.alt,
-                              isSelected: false,
+                              onDiscuss: null,
                             ),
                           )
                         : _buildParagraphText(
@@ -3381,7 +3491,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
             paraIndex: paraIdx,
             hash: imgToken.hash,
             alt: imgToken.alt,
-            isSelected: isImageSelected,
+            onDiscuss: () => _discussParagraph(ch, paraIdx, text),
           ),
         );
       } else {
@@ -3408,89 +3518,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
               constraints: BoxConstraints(maxWidth: maxW),
               child: Padding(
                 padding: EdgeInsets.only(bottom: paraBottomGap),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    paragraphWidget,
-                    if (imgToken != null && isImageSelected)
-                      SelectionContainer.disabled(
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 6, left: 6, right: 6),
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            children: [
-                              ActionChip(
-                                avatar: Icon(PhosphorIconsLight.notePencil, size: 15, color: colors.inkDeep),
-                                label: const Text('写批注', style: TextStyle(fontSize: 12)),
-                                onPressed: () => unawaited(
-                                  _openNoteComposer(
-                                    chapterIndex: ch,
-                                    paraIndex: paraIdx,
-                                    quoteText: imgToken.alt != null ? '[插图：${imgToken.alt}]' : '[插图]',
-                                    noteType: 'note',
-                                  ),
-                                ),
-                              ),
-                              ActionChip(
-                                avatar: Icon(PhosphorIconsLight.chatCircleText, size: 15, color: colors.accent),
-                                label: Text(
-                                  '带这段去聊',
-                                  style: TextStyle(fontSize: 12, color: colors.accent),
-                                ),
-                                onPressed: () => _discussParagraph(ch, paraIdx, text),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    if (paraNotes.isNotEmpty)
-                      Builder(
-                        builder: (_) {
-                          final activeFootnotes = isFootnoteDef
-                              ? const <String, String>{}
-                              : chapterFootnotes.notes;
-                          // 已有正文可点下划线的批注直接点击划线弹卡，不再在段下堆放胶囊；
-                          // 仅对防剧透未拆阅批注、插图批注或无原文匹配的段落批注保留轻入口。
-                          final visibleInlineNotes = paraNotes
-                              .where(
-                                (n) =>
-                                    n.locked ||
-                                    imgToken != null ||
-                                    !_noteHasInlineHighlightInParagraph(
-                                      n,
-                                      text,
-                                      activeFootnotes,
-                                    ),
-                              )
-                              .toList(growable: false);
-                          if (visibleInlineNotes.isEmpty) {
-                            return const SizedBox.shrink();
-                          }
-                          return SelectionContainer.disabled(
-                            child: Padding(
-                              padding: const EdgeInsets.only(top: 4, left: 6, right: 6),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: visibleInlineNotes
-                                    .map(
-                                      (n) => _buildInlineParaNote(
-                                        colors,
-                                        n,
-                                        chapterIndex: ch,
-                                        paraIndex: paraIdx,
-                                        paraText: text,
-                                        paraNotes: paraNotes,
-                                      ),
-                                    )
-                                    .toList(growable: false),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                  ],
-                ),
+                child: paragraphWidget,
               ),
             ),
           ),
@@ -3583,7 +3611,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     required int paraIndex,
     required String hash,
     required String? alt,
-    required bool isSelected,
+    required VoidCallback? onDiscuss,
   }) {
     final profile = widget.controller.profileNotifier.value;
     final resolvedUrl = profile?.resolveMediaUrl('/api/v1/media/$hash');
@@ -3595,13 +3623,9 @@ class _BookReaderPageState extends State<BookReaderPage> {
       key: Key('book_inline_image_${chapterIndex}_$paraIndex'),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: isSelected
-            ? colors.accent.withValues(alpha: 0.08)
-            : colors.letterSurface,
+        color: colors.letterSurface,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: isSelected ? colors.accent.withValues(alpha: 0.45) : colors.hairline,
-        ),
+        border: Border.all(color: colors.hairline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3611,15 +3635,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
               if (resolvedUrl != null) {
                 _showImageLightbox(resolvedUrl, headers, alt);
               }
-            },
-            onLongPress: () {
-              setState(() {
-                _selectedPara =
-                    isSelected ? null : (chapterIndex: chapterIndex, paraIndex: paraIndex);
-                _chapterIndex = chapterIndex;
-                _currentParaIndex = paraIndex;
-              });
-              _scheduleProgressSync();
             },
             child: ClipRRect(
               borderRadius: BorderRadius.circular(6),
@@ -3666,25 +3681,18 @@ class _BookReaderPageState extends State<BookReaderPage> {
                   ),
                 ),
               ),
-              InkWell(
-                borderRadius: BorderRadius.circular(6),
-                onTap: () {
-                  setState(() {
-                    _selectedPara =
-                        isSelected ? null : (chapterIndex: chapterIndex, paraIndex: paraIndex);
-                    _chapterIndex = chapterIndex;
-                    _currentParaIndex = paraIndex;
-                  });
-                  _scheduleProgressSync();
-                },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  child: Text(
-                    isSelected ? '收起' : '批注 / 聊聊',
-                    style: TextStyle(fontSize: 11.5, color: colors.accent),
+              if (onDiscuss != null)
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: onDiscuss,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    child: Text(
+                      '聊聊',
+                      style: TextStyle(fontSize: 11.5, color: colors.accent),
+                    ),
                   ),
                 ),
-              ),
             ],
           ),
         ],
@@ -3873,8 +3881,11 @@ class _BookReaderPageState extends State<BookReaderPage> {
         ),
         child: NotificationListener<ScrollStartNotification>(
           onNotification: (notification) {
-            if (notification.depth == 0 && notification.dragDetails != null) {
-              _chromeScrollAnchor = notification.metrics.pixels;
+            if (notification.depth == 0 && !_programmaticScrolling) {
+              _hasUserScrolled = true;
+              if (notification.dragDetails != null) {
+                _chromeScrollAnchor = notification.metrics.pixels;
+              }
             }
             return false;
           },
@@ -3889,139 +3900,131 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  bool _noteHasInlineHighlightInParagraph(
-    HubNoteView note,
-    String text,
-    Map<String, String> activeFootnotes,
-  ) {
-    if (note.locked) return false;
-    final q = note.quoteText?.trim();
-    if (q == null || q.isEmpty) return false;
-    if (text.contains(q)) return true;
-    if (_findQuoteRangeIgnoringFootnotes(text, q, activeFootnotes) != null) return true;
-    if (q.contains('\n')) {
-      for (final line in q.split('\n')) {
-        final trimmed = line.trim();
-        if (trimmed.length < 2) continue;
-        if (text.contains(trimmed)) return true;
-        if (_findQuoteRangeIgnoringFootnotes(text, trimmed, activeFootnotes) != null) {
-          return true;
-        }
-      }
-    }
-    return false;
+  Widget _buildUnreadDot(PsyberColors colors, {Key? key}) {
+    return Container(
+      key: key,
+      width: 6,
+      height: 6,
+      decoration: BoxDecoration(
+        color: colors.thresholdAmber,
+        shape: BoxShape.circle,
+      ),
+    );
   }
 
-  Widget _buildInlineParaNote(
-    PsyberColors colors,
-    HubNoteView note, {
-    required int chapterIndex,
-    required int paraIndex,
-    required String paraText,
-    required List<HubNoteView> paraNotes,
-  }) {
-    final who = note.actor == 'resident' ? _residentName() : '我';
-    if (note.locked) {
-      return Padding(
-        padding: const EdgeInsets.only(bottom: 6),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: () => unawaited(_openLockedNote(note, chapterIndex: chapterIndex)),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            decoration: BoxDecoration(
-              color: colors.celadonWash,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: colors.hairline),
-            ),
-            child: Row(
-              children: [
-                Icon(PhosphorIconsLight.lockSimple, size: 14, color: colors.statusSuccess),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    '$who 在这里留了一条防剧透批注 · 点此拆阅',
-                    style: TextStyle(fontSize: 12, color: colors.statusSuccess),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    final imgFallback = parseBookImageToken(paraText);
-    final rawQuote = (note.quoteText ?? '').trim();
-    final quoteForStack = rawQuote.isNotEmpty
-        ? rawQuote
-        : (imgFallback != null
-            ? (imgFallback.alt != null ? '[插图：${imgFallback.alt}]' : '[插图]')
-            : paraText.trim());
-    final isResident = note.actor == 'resident';
-    final tint = isResident ? colors.statusSuccess : colors.accent;
-    final bodyPreview = (note.body ?? '').replaceAll(RegExp(r'\s*\n+\s*'), ' ').trim();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(999),
-          onTap: () => unawaited(
-            _showHighlightCardStack(
-              chapterIndex: chapterIndex,
-              paraIndex: paraIndex,
-              quoteText: quoteForStack,
-              initialNotes: <HubNoteView>[note],
-            ),
-          ),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: isResident
-                  ? colors.celadonWash.withValues(alpha: 0.65)
-                  : colors.letterSurface.withValues(alpha: 0.72),
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: colors.hairline),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(color: tint, shape: BoxShape.circle),
-                ),
-                const SizedBox(width: 7),
-                Text(
-                  '$who · ${note.noteType == 'excerpt' ? '摘录' : '批注'}',
+  Widget _buildUnreadNotesBanner(PsyberColors colors, {EdgeInsetsGeometry? margin}) {
+    final hints = _unreadHints;
+    if (hints.isEmpty) return const SizedBox.shrink();
+    final hasOverflow = hints.length > 4;
+    final visibleHints = _unreadBannerExpanded || !hasOverflow
+        ? hints
+        : hints.take(4).toList(growable: false);
+    return Container(
+      key: const Key('reader_unread_notes_banner'),
+      margin: margin ?? const EdgeInsets.fromLTRB(12, 10, 12, 8),
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: colors.slipPaper,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.thresholdAmber.withValues(alpha: 0.38)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              _buildUnreadDot(colors),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '${_residentName()} 有 ${hints.length} 条新批注/接茬',
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: tint,
+                    color: colors.inkDeep,
                   ),
                 ),
-                if (bodyPreview.isNotEmpty) ...[
-                  const SizedBox(width: 7),
-                  Expanded(
-                    child: Text(
-                      bodyPreview,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                    ),
-                  ),
-                ] else
-                  const Spacer(),
-                const SizedBox(width: 4),
-                Icon(
-                  PhosphorIconsLight.caretRight,
-                  size: 12,
-                  color: colors.inkFaint,
-                ),
-              ],
-            ),
+              ),
+              IconButton(
+                key: const Key('reader_unread_notes_dismiss'),
+                tooltip: '忽略全部提示',
+                constraints: const BoxConstraints.tightFor(width: 24, height: 24),
+                padding: EdgeInsets.zero,
+                icon: Icon(PhosphorIconsLight.x, size: 13, color: colors.inkQuiet),
+                onPressed: () => setState(() {
+                  _dismissedHintNoteIds.addAll(hints.map((h) => h.noteId));
+                  _unreadBannerExpanded = false;
+                }),
+              ),
+            ],
           ),
-        ),
+          const SizedBox(height: 4),
+          for (final hint in visibleHints)
+            InkWell(
+              key: Key('reader_unread_note_item_${hint.noteId}'),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () {
+                setState(() {
+                  _dismissedHintNoteIds.add(hint.noteId);
+                  _activeBottomTab = null;
+                });
+                unawaited(
+                  _jumpToChapterWithOrigin(
+                    hint.chapterIndex!,
+                    targetPara: hint.paraIndex ?? 0,
+                    recordSameChapterOrigin: true,
+                  ),
+                );
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 5),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        hint.isReplyToUser
+                            ? '在${hint.anchorLabel ?? '第 ${hint.chapterIndex} 章'}接了你的纸条'
+                            : '在${hint.anchorLabel ?? '第 ${hint.chapterIndex} 章'}新贴了纸条',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: colors.inkDeep),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '去看看',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                        color: colors.accent,
+                      ),
+                    ),
+                    Icon(PhosphorIconsLight.caretRight, size: 12, color: colors.accent),
+                  ],
+                ),
+              ),
+            ),
+          if (hasOverflow)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                key: const Key('reader_unread_notes_expand'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  minimumSize: const Size(0, 24),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => setState(() {
+                  _unreadBannerExpanded = !_unreadBannerExpanded;
+                }),
+                child: Text(
+                  _unreadBannerExpanded ? '收起' : '展开其余 ${hints.length - 4} 条',
+                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -4040,16 +4043,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                   style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: colors.inkDeep),
                 ),
               ),
-              TextButton.icon(
-                onPressed: () => unawaited(
-                  _openNoteComposer(
-                    chapterIndex: _chapterIndex,
-                    paraIndex: _currentParaIndex,
-                  ),
-                ),
-                icon: const Icon(PhosphorIconsLight.plus, size: 15),
-                label: const Text('记一笔', style: TextStyle(fontSize: 12.5)),
-              ),
+
               if (inBottomSheet)
                 IconButton(
                   onPressed: () => Navigator.of(context).pop(),
@@ -4059,6 +4053,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
           ),
         ),
         Divider(height: 1, color: colors.hairline),
+        _buildUnreadNotesBanner(colors),
         Expanded(
           child: ReaderNotesListView(
             colors: colors,
@@ -4287,11 +4282,22 @@ class _BookReaderPageState extends State<BookReaderPage> {
                               IconButton(
                                 tooltip: _showSidePanel ? '收起伴读栏' : '展开伴读栏',
                                 onPressed: () => setState(() => _showSidePanel = !_showSidePanel),
-                                icon: Icon(
-                                  _showSidePanel
-                                      ? PhosphorIconsLight.sidebarSimple
-                                      : PhosphorIconsLight.chatCircleDots,
-                                  size: 20,
+                                icon: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    Icon(
+                                      _showSidePanel
+                                          ? PhosphorIconsLight.sidebarSimple
+                                          : PhosphorIconsLight.chatCircleDots,
+                                      size: 20,
+                                    ),
+                                    if (!_showSidePanel && _unreadHints.isNotEmpty)
+                                      Positioned(
+                                        right: -2,
+                                        top: -2,
+                                        child: _buildUnreadDot(colors),
+                                      ),
+                                  ],
                                 ),
                               ),
                             ],
@@ -4905,43 +4911,28 @@ class _BookReaderPageState extends State<BookReaderPage> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: () => unawaited(
-                            _openNoteComposer(
-                              chapterIndex: _chapterIndex,
-                              paraIndex: _currentParaIndex,
-                            ),
-                          ),
-                          icon: const Icon(PhosphorIconsLight.plus, size: 15),
-                          label: const Text('记一笔', style: TextStyle(fontSize: 12.5)),
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                          ),
-                        ),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      key: const Key('reader_book_detail_button'),
+                      onPressed: () {
+                        setState(() => _activeBottomTab = null);
+                        unawaited(_openBookDetailPage());
+                      },
+                      icon: const Icon(PhosphorIconsLight.notebook, size: 15),
+                      label: const Text('书籍手账', style: TextStyle(fontSize: 12.5)),
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          key: const Key('reader_book_detail_button'),
-                          onPressed: () {
-                            setState(() => _activeBottomTab = null);
-                            unawaited(_openBookDetailPage());
-                          },
-                          icon: const Icon(PhosphorIconsLight.notebook, size: 15),
-                          label: const Text('书籍手账', style: TextStyle(fontSize: 12.5)),
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                 ],
               ),
             ),
+          ),
+          _buildUnreadNotesBanner(
+            colors,
+            margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
@@ -5089,6 +5080,29 @@ class _BookReaderPageState extends State<BookReaderPage> {
                 child: Stack(
                   alignment: Alignment.center,
                   children: [
+                    for (final entry in _unreadHintByChapter().entries)
+                      Positioned(
+                        left: (16 +
+                                (w - 32) *
+                                    _computeBookProgressFraction(
+                                      entry.key,
+                                      entry.value.paraIndex ?? 0,
+                                    ) -
+                                3)
+                            .clamp(12.0, math.max(12.0, w - 18)),
+                        child: IgnorePointer(
+                          child: Container(
+                            key: Key('reader_progress_unread_dot_${entry.key}'),
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: colors.thresholdAmber,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: colors.letterSurface, width: 1),
+                            ),
+                          ),
+                        ),
+                      ),
                     if (residentFrac != null)
                       Positioned(
                         left: (16 + (w - 32) * residentFrac - 4).clamp(12.0, math.max(12.0, w - 20)),
@@ -5282,10 +5296,25 @@ class _BookReaderPageState extends State<BookReaderPage> {
                                 child: Column(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   children: [
-                                    Icon(
-                                      item.icon,
-                                      size: 20,
-                                      color: active ? colors.accent : colors.inkQuiet,
+                                    Stack(
+                                      clipBehavior: Clip.none,
+                                      children: [
+                                        Icon(
+                                          item.icon,
+                                          size: 20,
+                                          color: active ? colors.accent : colors.inkQuiet,
+                                        ),
+                                        if (item.tab == _ReaderBottomTab.notes &&
+                                            _unreadHints.isNotEmpty)
+                                          Positioned(
+                                            right: -3,
+                                            top: -2,
+                                            child: _buildUnreadDot(
+                                              colors,
+                                              key: const Key('reader_mobile_notes_tab_unread_dot'),
+                                            ),
+                                          ),
+                                      ],
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
@@ -5376,9 +5405,24 @@ class _BookReaderPageState extends State<BookReaderPage> {
                                 Padding(
                                   padding: const EdgeInsets.all(10),
                                   child: SegmentedButton<int>(
-                                    segments: const <ButtonSegment<int>>[
-                                      ButtonSegment<int>(value: 0, label: Text('本章批注')),
-                                      ButtonSegment<int>(value: 1, label: Text('边读边聊')),
+                                    segments: <ButtonSegment<int>>[
+                                      ButtonSegment<int>(
+                                        value: 0,
+                                        label: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const Text('本章批注'),
+                                            if (_unreadHints.isNotEmpty) ...[
+                                              const SizedBox(width: 5),
+                                              _buildUnreadDot(
+                                                colors,
+                                                key: const Key('reader_notes_tab_unread_dot'),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                      const ButtonSegment<int>(value: 1, label: Text('边读边聊')),
                                     ],
                                     selected: <int>{_sideTab},
                                     onSelectionChanged: (s) => setState(() => _sideTab = s.first),
@@ -5416,81 +5460,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
                     ),
                   ),
                 _buildTopChrome(colors, isWide),
-                if (_recentNoteHint != null && !_multiSelectMode)
-                  Positioned(
-                    top: topSafe + (isWide ? 106 : (chromeVisible ? 64 : 40)),
-                    left: 16,
-                    right: 16,
-                    child: Center(
-                      child: Material(
-                        key: const Key('reader_recent_note_hint_pill'),
-                        color: colors.slipPaper.withValues(alpha: 0.96),
-                        elevation: 2,
-                        borderRadius: BorderRadius.circular(999),
-                        child: Container(
-                          padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: colors.thresholdAmber.withValues(alpha: 0.45),
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                PhosphorIconsLight.notePencil,
-                                size: 14,
-                                color: colors.thresholdAmber,
-                              ),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  _recentNoteHint!.isReplyToUser
-                                      ? '${_residentName()}在${_recentNoteHint!.anchorLabel ?? '你读过的章节'}接了你的纸条'
-                                      : '${_residentName()}在你读过的${_recentNoteHint!.anchorLabel ?? '章节'}新贴了纸条',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 12, color: colors.inkDeep),
-                                ),
-                              ),
-                              if (_recentNoteHint!.chapterIndex != null &&
-                                  _recentNoteHint!.chapterIndex! >= 1) ...[
-                                const SizedBox(width: 8),
-                                TextButton(
-                                  key: const Key('reader_recent_note_hint_jump'),
-                                  style: TextButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                    minimumSize: const Size(0, 26),
-                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                  ),
-                                  onPressed: () {
-                                    final hint = _recentNoteHint!;
-                                    setState(() => _recentNoteHint = null);
-                                    unawaited(
-                                      _jumpToChapterWithOrigin(
-                                        hint.chapterIndex!,
-                                        targetPara: hint.paraIndex ?? 0,
-                                        recordSameChapterOrigin: true,
-                                      ),
-                                    );
-                                  },
-                                  child: const Text('去看看', style: TextStyle(fontSize: 12)),
-                                ),
-                              ],
-                              IconButton(
-                                key: const Key('reader_recent_note_hint_dismiss'),
-                                tooltip: '收起',
-                                constraints: const BoxConstraints.tightFor(width: 24, height: 24),
-                                padding: EdgeInsets.zero,
-                                icon: Icon(PhosphorIconsLight.x, size: 13, color: colors.inkQuiet),
-                                onPressed: () => setState(() => _recentNoteHint = null),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
                 if (_returnOrigin != null && !_multiSelectMode && !mobileDockVisible)
                   _buildStandaloneReturnOriginPill(colors, isWide),
                 if (showMobileChromeOverlays && !_multiSelectMode)
