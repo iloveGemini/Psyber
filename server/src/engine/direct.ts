@@ -97,12 +97,15 @@ import type {
   ToolRegistry,
 } from "../tools/registry.ts";
 import {
+  AsideStreamFilter,
   compactMessageBlocks,
+  couldBeAsideStartPrefix,
   MAX_INLINE_IMAGES_PER_TURN,
   MAX_STICKERS_PER_TURN,
   parseMessageBlocks,
   renderBlocksForHistory,
   renderBlocksPlainText,
+  splitTrailingAside,
   StickerTagStreamParser,
   type MessageBlock,
   type StickerStreamPiece,
@@ -153,7 +156,9 @@ export function isSilentWakeModelOutput(
   rawText: string,
   pendingDoorNotes?: ReadonlyArray<{ content: string }>,
 ): boolean {
-  const trimmed = rawText.trim();
+  const asideSplit = splitTrailingAside(rawText);
+  if (asideSplit.sawAsideTag && asideSplit.visible.trim().length === 0) return true;
+  const trimmed = asideSplit.visible.trim();
   if (trimmed === "[SILENT]") return true;
   if (trimmed.startsWith("[SILENT]")) {
     const rest = trimmed.slice("[SILENT]".length).trim();
@@ -181,6 +186,7 @@ function couldBeSilentWakePrefix(
 ): boolean {
   const trimmed = rawText.trimStart();
   if ("[SILENT]".startsWith(trimmed)) return true;
+  if (couldBeAsideStartPrefix(trimmed)) return true;
 
   const hasPendingDoorNotes = (pendingDoorNotes?.length ?? 0) > 0;
   const matchesPendingPrefix = (candidate: string): boolean => {
@@ -196,6 +202,7 @@ function couldBeSilentWakePrefix(
   if (trimmed.startsWith("[SILENT]")) {
     const rest = trimmed.slice("[SILENT]".length).trimStart();
     if (!rest) return true;
+    if (couldBeAsideStartPrefix(rest)) return true;
     if (!hasPendingDoorNotes) return false;
     if (DOOR_NOTE_HISTORY_PREFIX.startsWith(rest)) return true;
     if (rest.startsWith(DOOR_NOTE_HISTORY_PREFIX)) {
@@ -864,6 +871,8 @@ export interface TurnCheckpoint {
   pendingToolSteps?: PendingToolStepRecord[];
   blocks?: MessageBlock[];
   sawAnyStickerTag?: boolean;
+  aside?: string | null;
+  sawAnyAsideTag?: boolean;
   expressions: ExpressionPayload[];
   shares: ShareCardRecord[];
   deskCards?: DeskCardRecord[];
@@ -2358,21 +2367,32 @@ export class DirectEngine {
         pendingToolCalls.clear();
         // 跨轮历史严格剥除 thinking；Psyber自己撤回的消息在自身上下文里保留原话；含内联贴纸分段时还原 [sticker:id]
         const isSilentWake = ev.kind === "wake" && ev.metadata?.silent === true;
+        const rawAside = typeof ev.metadata?.aside === "string" ? ev.metadata.aside : null;
+        const trimmedAside = rawAside ? rawAside.trim() : "";
         const parsedBlocks = parseMessageBlocks(ev.metadata?.blocks);
-        const rawBody =
-          isSilentWake
-            ? "[SILENT]"
-            : typeof ev.metadata?.finalStepText === "string"
-              ? ev.metadata.finalStepText
-              : parsedBlocks && parsedBlocks.some((b) => b.type !== "text")
-                ? renderBlocksForHistory(parsedBlocks)
-                : ev.content;
+        const rawBody = isSilentWake
+          ? rawAside !== null
+            ? trimmedAside
+              ? `<aside>${trimmedAside}</aside>`
+              : "<aside></aside>"
+            : "[SILENT]"
+          : typeof ev.metadata?.finalStepText === "string"
+            ? ev.metadata.finalStepText
+            : parsedBlocks && parsedBlocks.some((b) => b.type !== "text")
+              ? renderBlocksForHistory(parsedBlocks)
+              : ev.content;
         const baseContent =
           ev.kind === "door_note" ? `${DOOR_NOTE_HISTORY_PREFIX} ${rawBody}` : rawBody;
-        const content =
+        const withRetract =
           ev.status === "retracted"
             ? `${baseContent}\n（我后来撤回了这条消息，${userLabel}看不到内容）`
             : baseContent;
+        const content =
+          !isSilentWake && trimmedAside
+            ? withRetract.trim().length > 0
+              ? `${withRetract}\n<aside>${trimmedAside}</aside>`
+              : `<aside>${trimmedAside}</aside>`
+            : withRetract;
         history.push({ role: "assistant", content, timestamp: ev.createdAt });
       }
     }
@@ -4364,6 +4384,9 @@ export class DirectEngine {
 
     // 流式正文 `[sticker:id]` / `[image:media:<hash>]` 轻标签解析状态（支持跨 chunk 缓冲、跳过代码块、有序混排落盘）
     const stickerParser = new StickerTagStreamParser();
+    const asideFilter = new AsideStreamFilter();
+    let turnAside: string | null = cp?.aside ?? null;
+    let sawAnyAsideTag = cp?.sawAnyAsideTag ?? false;
     const turnBlocks: MessageBlock[] = cp?.blocks
       ? cp.blocks.map((b) => ({ ...b }))
       : cp?.fullText
@@ -4447,6 +4470,31 @@ export class DirectEngine {
           opts.callbacks?.onExpression?.(payload);
         }
       }
+    };
+
+    const pushVisibleChunk = (rawDelta: string, forwardToCallbacks: boolean) => {
+      const vis = asideFilter.push(rawDelta);
+      if (vis) {
+        emitParsedPieces(stickerParser.push(vis), forwardToCallbacks);
+      }
+    };
+
+    const flushAsideAndStickers = (forwardToCallbacks: boolean) => {
+      const asideTail = asideFilter.flush();
+      if (asideTail.visible) {
+        emitParsedPieces(stickerParser.push(asideTail.visible), forwardToCallbacks);
+      }
+      if (asideTail.sawAsideTag) {
+        sawAnyAsideTag = true;
+        const nextPart = (asideTail.aside ?? "").trim();
+        if (nextPart.length > 0) {
+          turnAside =
+            turnAside && turnAside.trim().length > 0 ? `${turnAside.trim()}\n${nextPart}` : nextPart;
+        } else if (turnAside === null) {
+          turnAside = "";
+        }
+      }
+      emitParsedPieces(stickerParser.flush(), forwardToCallbacks);
     };
 
     const retryDelays = this.deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
@@ -4536,7 +4584,7 @@ export class DirectEngine {
     let streamStarted = opts.mode !== "wake" || Boolean(cp);
     const pendingThinkingChunks: Array<{ delta: string; step: number }> = [];
     let pendingText = "";
-    const flushWakeStart = () => {
+    const flushWakeStart = (flushOpts?: { flushStepBuffers?: boolean }) => {
       if (streamStarted) return;
       streamStarted = true;
       this.activeTurn = { turnId, mode: opts.mode };
@@ -4549,7 +4597,12 @@ export class DirectEngine {
       if (pendingText) {
         const toProcess = pendingText;
         pendingText = "";
-        emitParsedPieces(stickerParser.push(toProcess), true);
+        pushVisibleChunk(toProcess, true);
+      }
+      if (flushOpts?.flushStepBuffers) {
+        flushAsideAndStickers(true);
+        asideFilter.reset();
+        stickerParser.reset();
       }
     };
 
@@ -4623,6 +4676,8 @@ export class DirectEngine {
     let committedText = visibleFullText;
     let committedBlocks: MessageBlock[] = turnBlocks.map((b) => ({ ...b }));
     let committedSawAnyStickerTag = sawAnyStickerTag;
+    let committedAside: string | null = turnAside;
+    let committedSawAnyAsideTag = sawAnyAsideTag;
     let committedThinking = fullThinking;
     let completedToolSteps = cp?.completedToolSteps ?? 0;
     let aborted = false;
@@ -4728,6 +4783,8 @@ export class DirectEngine {
           b.type === "text" ? { type: "text" as const, text: redactSecrets(b.text).text } : { ...b },
         ),
         sawAnyStickerTag: committedSawAnyStickerTag,
+        ...(committedAside !== null ? { aside: redactSecrets(committedAside).text } : {}),
+        sawAnyAsideTag: committedSawAnyAsideTag,
         expressions: [...toolCtx.expressions],
         shares: (toolCtx.shares ?? []).map((sh) => ({
           ...sh,
@@ -4891,10 +4948,10 @@ export class DirectEngine {
                     stepSilentChecked = true;
                     const toEmit = stepPendingSilentText;
                     stepPendingSilentText = "";
-                    emitParsedPieces(stickerParser.push(toEmit), true);
+                    pushVisibleChunk(toEmit, true);
                   }
                 } else {
-                  emitParsedPieces(stickerParser.push(chunk.delta), true);
+                  pushVisibleChunk(chunk.delta, true);
                 }
               } else {
                 pendingText += chunk.delta;
@@ -4974,16 +5031,18 @@ export class DirectEngine {
               stepToolCalls.length === 0 &&
               !lastError &&
               !aborted &&
-              isSilentWakeModelOutput(rawFullText, toolCtx.pendingDoorNotes);
+              visibleFullText.trim().length === 0 &&
+              isSilentWakeModelOutput(stepText, toolCtx.pendingDoorNotes);
             if (!shouldSuppressSilentStepText) {
-              emitParsedPieces(stickerParser.push(stepPendingSilentText), true);
+              pushVisibleChunk(stepPendingSilentText, true);
             }
             stepPendingSilentText = "";
           }
 
           if (streamStarted) {
-            emitParsedPieces(stickerParser.flush(), true);
+            flushAsideAndStickers(true);
           }
+          asideFilter.reset();
           stickerParser.reset();
 
           if (opts.signal?.aborted) {
@@ -5213,7 +5272,6 @@ export class DirectEngine {
         if (stepStopReason === "length" && stepToolCalls.length === 0) {
           const emptyWholeTurn =
             visibleFullText.trim().length === 0 &&
-            rawFullText.trim().length === 0 &&
             toolCtx.expressions.length === 0 &&
             (toolCtx.shares?.length ?? 0) === 0;
           const emptyPostToolStep = completedToolSteps > 0 && stepText.trim().length === 0;
@@ -5232,8 +5290,8 @@ export class DirectEngine {
 
         // 单轮多步工具循环：完整保留本步 thinking + signature（含多思考块与模型元信息）发回模型，并将工具调用与返回原样落库
         if (!isWrapUpStep && stepToolCalls.length > 0) {
-          // 唤醒轮一旦进入实质工具调用即刻转入前台可见态，先补推 turn.start 与前序思考再广播 turn.tool，确保中途打开客户端能实时衔接多步进度
-          flushWakeStart();
+          // 唤醒轮一旦进入实质工具调用即刻转入前台可见态，先补推 turn.start、冲刷并复位本步缓冲再广播 turn.tool，避免前序 <aside> 污染后续步
+          flushWakeStart({ flushStepBuffers: true });
           hadToolStepsInTurn = true;
           messages.push({
             role: "assistant",
@@ -5445,6 +5503,8 @@ export class DirectEngine {
           committedText = visibleFullText;
           committedBlocks = turnBlocks.map((b) => ({ ...b }));
           committedSawAnyStickerTag = sawAnyStickerTag;
+          committedAside = turnAside;
+          committedSawAnyAsideTag = sawAnyAsideTag;
           committedThinking = fullThinking;
           completedToolSteps = step + 1;
           continue;
@@ -5556,14 +5616,18 @@ export class DirectEngine {
       const cinemaProposalCount = toolCtx.cinemaProposals?.length ?? 0;
       const watchInviteCount = toolCtx.watchInvites?.length ?? 0;
 
-      // wake [SILENT] 判定（已发出观影邀请卡时必须落为可见消息，避免卡片被静默行吞掉）
+      // wake 静默判定：基于真实可见输出/非文本块与最后一步文本，避免跨步拼接的前序 <aside> 误吞后续正式回复
+      const hasVisibleOutput =
+        visibleFullText.trim().length > 0 || turnBlocks.some((b) => b.type !== "text");
+      const silenceCandidateText = hadToolStepsInTurn ? lastStepText : rawFullText;
       const isSilent =
         opts.mode === "wake" &&
         !lastError &&
         !aborted &&
+        !hasVisibleOutput &&
         watchInviteCount === 0 &&
-        (isSilentWakeModelOutput(rawFullText, toolCtx.pendingDoorNotes) ||
-          (rawFullText.trim() === "" &&
+        (isSilentWakeModelOutput(silenceCandidateText, toolCtx.pendingDoorNotes) ||
+          (silenceCandidateText.trim() === "" &&
             toolCtx.expressions.length === 0 &&
             shareCount === 0 &&
             deskCardCount === 0 &&
@@ -5695,6 +5759,24 @@ export class DirectEngine {
         if (cinemaProposalCount > 0 && toolCtx.cinemaProposals) {
           silentMeta.cinemaProposals = toolCtx.cinemaProposals.slice(0, 10);
         }
+        const silentSplit = splitTrailingAside(silenceCandidateText);
+        const silentSawAside = sawAnyAsideTag || silentSplit.sawAsideTag;
+        const splitAsideTrimmed = (silentSplit.aside ?? "").trim();
+        let silentAsideValue = sawAnyAsideTag && turnAside !== null ? turnAside.trim() : "";
+        if (!sawAnyAsideTag && splitAsideTrimmed) {
+          silentAsideValue = splitAsideTrimmed;
+        } else if (
+          sawAnyAsideTag &&
+          splitAsideTrimmed &&
+          !silentAsideValue.split("\n").includes(splitAsideTrimmed)
+        ) {
+          silentAsideValue = silentAsideValue
+            ? `${silentAsideValue}\n${splitAsideTrimmed}`
+            : splitAsideTrimmed;
+        }
+        if (silentSawAside) {
+          silentMeta.aside = silentAsideValue.trim();
+        }
         const { event: silentEvent } = this.deps.events.append({
           sessionId: turnSessionId,
           turnId,
@@ -5743,7 +5825,7 @@ export class DirectEngine {
           watchInviteCount > 0)
       ) {
         flushWakeStart();
-        emitParsedPieces(stickerParser.flush(), true);
+        flushAsideAndStickers(true);
       }
 
       const compactedBlocks = compactMessageBlocks(turnBlocks);
@@ -5752,7 +5834,10 @@ export class DirectEngine {
         ? renderBlocksPlainText(compactedBlocks)
         : sawAnyStickerTag
           ? visibleFullText.trim()
-          : visibleFullText;
+          : sawAnyAsideTag
+            ? visibleFullText.trimEnd()
+            : visibleFullText;
+      const normalizedAside = typeof turnAside === "string" ? turnAside.trim() : "";
 
       // Spec 02 §2.2 & Spec 09 §4.3：仅在非静默完成时推进 events_notice 与 desk_seen_at 游标
       const producedNonSilentTurn =
@@ -5825,6 +5910,31 @@ export class DirectEngine {
       }
       await syncStaticPrefixDelta();
 
+      // chat 模式仅输出 <aside> 且无任何可见正文/表达/卡片/工具动作时，不向时间线落一条空消息气泡
+      if (
+        opts.mode === "chat" &&
+        !lastError &&
+        !aborted &&
+        finalVisibleText.trim().length === 0 &&
+        normalizedAside.length > 0 &&
+        toolCtx.expressions.length === 0 &&
+        shareCount === 0 &&
+        deskCardCount === 0 &&
+        musicHandoverCount === 0 &&
+        drawerRequestCount === 0 &&
+        scheduleCardCount === 0 &&
+        cinemaProposalCount === 0 &&
+        watchInviteCount === 0 &&
+        recordedToolCalls.length === 0
+      ) {
+        lastError = {
+          code: "PROVIDER_ERROR",
+          message: "模型仅输出了心里话而未生成可见回复，请重试",
+          retryable: true,
+        };
+        opts.callbacks?.onTurnError?.({ turnId, ...lastError });
+      }
+
       let persisted: StoredEvent | null = null;
       if (
         !lastError &&
@@ -5855,10 +5965,11 @@ export class DirectEngine {
         if (hadToolStepsInTurn && lastStepText !== rawFullText) {
           const sanitizedFinalStep = sawAnyStickerTag
             ? renderBlocksForHistory(lastStepBlocks)
-            : lastStepText;
+            : splitTrailingAside(lastStepText).visible.trimEnd();
           metadata.finalStepText = sanitizedFinalStep;
         }
         if (hasNonTextBlocks) metadata.blocks = compactedBlocks;
+        if (normalizedAside.length > 0) metadata.aside = normalizedAside;
         if (toolCtx.expressions.length > 0) metadata.expressions = toolCtx.expressions;
         if (shareCount > 0 && toolCtx.shares) metadata.shares = toolCtx.shares;
         if (deskCardCount > 0 && toolCtx.deskCards) metadata.deskCards = toolCtx.deskCards.slice(0, 20);

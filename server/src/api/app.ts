@@ -330,7 +330,7 @@ export function toTimelineItem(
   const versionCount = ev.role === "assistant" && ev.groupId ? events.countGroupVersions(ev.groupId) : 1;
   let publicMetadata: Record<string, unknown> | null = null;
   if (ev.metadata && typeof ev.metadata === "object") {
-    const { toolCalls: _omitToolCalls, ...restMeta } = ev.metadata;
+    const { toolCalls: _omitToolCalls, aside: _omitAside, ...restMeta } = ev.metadata;
     publicMetadata = Object.keys(restMeta).length > 0 ? restMeta : null;
   }
 

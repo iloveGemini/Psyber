@@ -429,13 +429,18 @@ export function formatTidyTranscriptLine(
   const prefixStamp = opts?.omitTimestamp ? "" : `[${localDateTime(e.created_at, timeZone)}] `;
   const attSuffix = formatTidyAttachmentSuffix(e.metadata, opts);
   let safeContent = redactSecrets(e.content).text;
-  // 助手含内联贴纸 blocks（含纯贴纸回复）或旧版 expressions 贴纸时，保留自然贴纸语义，避免话单出现空行
+  let safeAside = "";
+  // 助手含内联贴纸 blocks（含纯贴纸回复）或旧版 expressions 贴纸时，保留自然贴纸语义，避免话单出现空行；同时提取心里话 aside
   if (e.role === "assistant" && e.metadata) {
     try {
       const parsedMeta = JSON.parse(e.metadata) as {
         blocks?: unknown;
         expressions?: Array<{ sticker?: { id?: unknown; label?: unknown } }>;
+        aside?: unknown;
       };
+      if (typeof parsedMeta.aside === "string" && parsedMeta.aside.trim().length > 0) {
+        safeAside = redactSecrets(parsedMeta.aside.trim()).text;
+      }
       const blocks = parseMessageBlocks(parsedMeta.blocks);
       if (blocks && blocks.some((b) => b.type !== "text")) {
         safeContent = redactSecrets(renderBlocksReadable(blocks)).text;
@@ -459,6 +464,7 @@ export function formatTidyTranscriptLine(
       // 忽略损坏 JSON
     }
   }
+  const asideSuffix = safeAside ? `（心里话：${safeAside}）` : "";
   if (e.role === "tool" || e.kind === "tool_result") {
     let toolName = "";
     let argsHint = "";
@@ -514,7 +520,7 @@ export function formatTidyTranscriptLine(
     if (e.role === "user") {
       return `${prefixStamp}${userLabel}: （${userLabel}撤回了一条消息）`;
     }
-    return `${prefixStamp}我: ${safeContent}${attSuffix}（已撤回，${userLabel}看不到内容）`;
+    return `${prefixStamp}我: ${safeContent}${attSuffix}${asideSuffix}（已撤回，${userLabel}看不到内容）`;
   }
   if (e.kind === "door_note") {
     return `${prefixStamp}[${userLabel}从门缝塞进来的纸条 · 当时门处于关闭状态] ${safeContent}${attSuffix}`;
@@ -523,13 +529,17 @@ export function formatTidyTranscriptLine(
     try {
       const meta = JSON.parse(e.metadata) as { silent?: unknown };
       if (meta.silent === true) {
-        return `${prefixStamp}我: [保持安静，未发言]`;
+        return safeAside
+          ? `${prefixStamp}我: [未发言｜心里话：${safeAside}]`
+          : `${prefixStamp}我: [保持安静，未发言]`;
       }
     } catch {
       // 忽略损坏 JSON
     }
   }
-  return `${prefixStamp}${e.role === "user" ? userLabel : "我"}: ${safeContent}${attSuffix}`;
+  return e.role === "user"
+    ? `${prefixStamp}${userLabel}: ${safeContent}${attSuffix}`
+    : `${prefixStamp}我: ${safeContent}${attSuffix}${asideSuffix}`;
 }
 
 function coarsePeriodLabel(hour: number): string {

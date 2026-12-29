@@ -431,3 +431,376 @@ export function parseMessageBlocks(raw: unknown): MessageBlock[] | undefined {
   }
   return out.length > 0 ? out : undefined;
 }
+
+export const ASIDE_OPEN_TAG = "<aside>";
+export const ASIDE_CLOSE_TAG = "</aside>";
+
+export interface AsideFlushResult {
+  visible: string;
+  aside: string | null;
+  sawAsideTag: boolean;
+}
+
+/**
+ * 流式 `<aside>...</aside>` 隐身心里话过滤器（挂在 `StickerTagStreamParser` 上游）：
+ * - 自动跳过 Markdown 围栏代码块（```` ``` ```` / `~~~`）、行内反引号（`` ` ``）与反斜杠转义（`\<aside>`），避免讨论 HTML/标签时误伤；
+ * - 遇到 `<` 仅在持续匹配 `<aside>` 前缀（最多 7 字符）时短暂缓冲，一旦失配（如 `<3`、`<div>`）立即放行；
+ * - 命中 `<aside>` 后切断对可见流的输出，后续字符进入心里话缓冲直到 `</aside>`；
+ * - `</aside>` 闭合后切回 `normal` 态，允许其后继续流出的正文/贴纸（如 `[sticker:...]`）正常上屏；若同一段内出现多个 `<aside>` 块则按顺序合并；
+ * - 若流中途断开或模型漏写闭合标签，`flush()` 时将未闭合内容全数兜底归入 `aside`，绝不漏进可见正文。
+ */
+export class AsideStreamFilter {
+  private atLineStart = true;
+  private fenceChar: "`" | "~" | "" = "";
+  private fenceLen = 0;
+  private closingFenceCandidate = false;
+  private inlineTicks = 0;
+  private pendingFenceChar: "`" | "~" | "" = "";
+  private pendingFenceRun = "";
+  private escaped = false;
+  private openBuf = "";
+  private closeBuf = "";
+  private asideBuf = "";
+  private asideParts: string[] = [];
+  private sawAsideTag = false;
+  private postAsideWs = "";
+  private hasEmittedVisible = false;
+  private state: "normal" | "in_aside" = "normal";
+
+  reset(): void {
+    this.atLineStart = true;
+    this.fenceChar = "";
+    this.fenceLen = 0;
+    this.closingFenceCandidate = false;
+    this.inlineTicks = 0;
+    this.pendingFenceChar = "";
+    this.pendingFenceRun = "";
+    this.escaped = false;
+    this.openBuf = "";
+    this.closeBuf = "";
+    this.asideBuf = "";
+    this.asideParts = [];
+    this.sawAsideTag = false;
+    this.postAsideWs = "";
+    this.hasEmittedVisible = false;
+    this.state = "normal";
+  }
+
+  private mergeAsideParts(extra?: string): string {
+    const parts = extra !== undefined ? [...this.asideParts, extra] : this.asideParts;
+    if (parts.length === 0) return "";
+    if (parts.length === 1) return parts[0]!;
+    return parts
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0)
+      .join("\n");
+  }
+
+  push(chunk: string): string {
+    if (!chunk) return "";
+    let visibleOut = "";
+
+    const emitVisible = (s: string) => {
+      if (!s) return;
+      if (this.postAsideWs) {
+        if (this.hasEmittedVisible) {
+          visibleOut += this.postAsideWs;
+        }
+        this.postAsideWs = "";
+      }
+      visibleOut += s;
+      if (s.trim().length > 0) {
+        this.hasEmittedVisible = true;
+      }
+    };
+
+    const resolvePendingFenceRun = () => {
+      if (!this.pendingFenceRun || !this.pendingFenceChar) return;
+      const runChar = this.pendingFenceChar;
+      const count = this.pendingFenceRun.length;
+      emitVisible(this.pendingFenceRun);
+      this.pendingFenceChar = "";
+      this.pendingFenceRun = "";
+      if (this.fenceLen > 0) {
+        if (runChar === this.fenceChar && this.atLineStart && count >= this.fenceLen) {
+          this.closingFenceCandidate = true;
+        } else {
+          this.closingFenceCandidate = false;
+        }
+      } else if (this.inlineTicks > 0) {
+        if (runChar === "`" && count === this.inlineTicks) {
+          this.inlineTicks = 0;
+        }
+      } else if (this.atLineStart && count >= 3) {
+        this.fenceChar = runChar;
+        this.fenceLen = count;
+      } else if (runChar === "`") {
+        this.inlineTicks = count;
+      }
+      this.atLineStart = false;
+    };
+
+    const processNormalChar = (ch: string) => {
+      if (this.escaped) {
+        this.escaped = false;
+        emitVisible(ch);
+        if (ch === "\n") {
+          this.atLineStart = true;
+          if (this.inlineTicks > 0) this.inlineTicks = 0;
+        } else if (ch !== " " && ch !== "\t") {
+          this.atLineStart = false;
+        }
+        return;
+      }
+
+      if (ch === "\n") {
+        if (this.closingFenceCandidate) {
+          this.fenceChar = "";
+          this.fenceLen = 0;
+          this.closingFenceCandidate = false;
+        }
+        if (this.openBuf) {
+          emitVisible(this.openBuf);
+          this.openBuf = "";
+        }
+        if (this.sawAsideTag && this.fenceLen === 0 && this.inlineTicks === 0 && this.postAsideWs !== "") {
+          this.postAsideWs += "\n";
+        } else {
+          emitVisible("\n");
+        }
+        this.atLineStart = true;
+        if (this.inlineTicks > 0) this.inlineTicks = 0;
+        return;
+      }
+
+      if (this.closingFenceCandidate) {
+        emitVisible(ch);
+        if (ch !== " " && ch !== "\t" && ch !== "\r") {
+          this.closingFenceCandidate = false;
+        }
+        return;
+      }
+
+      if (this.fenceLen > 0 || this.inlineTicks > 0) {
+        emitVisible(ch);
+        if (ch !== " " && ch !== "\t") {
+          this.atLineStart = false;
+        }
+        return;
+      }
+
+      if (this.openBuf.length > 0) {
+        const next = this.openBuf + ch;
+        const nextLower = next.toLowerCase();
+        if (nextLower === ASIDE_OPEN_TAG) {
+          this.openBuf = "";
+          this.sawAsideTag = true;
+          this.asideBuf = "";
+          this.closeBuf = "";
+          this.postAsideWs = "";
+          this.state = "in_aside";
+          this.atLineStart = false;
+          return;
+        }
+        if (ASIDE_OPEN_TAG.startsWith(nextLower)) {
+          this.openBuf = next;
+          this.atLineStart = false;
+          return;
+        }
+        emitVisible(this.openBuf);
+        this.openBuf = "";
+        if (ch === "\\") {
+          this.escaped = true;
+          emitVisible("\\");
+          this.atLineStart = false;
+          return;
+        }
+        if (ch === "<") {
+          this.openBuf = "<";
+          this.atLineStart = false;
+          return;
+        }
+        emitVisible(ch);
+        if (ch !== " " && ch !== "\t") this.atLineStart = false;
+        return;
+      }
+
+      if (this.sawAsideTag && (ch === " " || ch === "\t" || ch === "\r") && this.postAsideWs !== "") {
+        this.postAsideWs += ch;
+        return;
+      }
+
+      if (ch === "\\") {
+        this.escaped = true;
+        emitVisible("\\");
+        this.atLineStart = false;
+        return;
+      }
+
+      if (ch === "<") {
+        this.openBuf = "<";
+        this.atLineStart = false;
+        return;
+      }
+
+      emitVisible(ch);
+      if (ch !== " " && ch !== "\t") {
+        this.atLineStart = false;
+      }
+    };
+
+    const processInAsideChar = (ch: string) => {
+      if (this.closeBuf.length > 0) {
+        const next = this.closeBuf + ch;
+        const nextLower = next.toLowerCase();
+        if (nextLower === ASIDE_CLOSE_TAG) {
+          this.closeBuf = "";
+          this.asideParts.push(this.asideBuf);
+          this.asideBuf = "";
+          this.state = "normal";
+          // 紧随 </aside> 的纯空白先暂存；若流就此结束则丢弃，若后续还有可见正文/贴纸再按需补回
+          this.postAsideWs = " ";
+          return;
+        }
+        if (ASIDE_CLOSE_TAG.startsWith(nextLower)) {
+          this.closeBuf = next;
+          return;
+        }
+        this.asideBuf += this.closeBuf;
+        this.closeBuf = "";
+        if (ch === "<") {
+          this.closeBuf = "<";
+        } else {
+          this.asideBuf += ch;
+        }
+        return;
+      }
+
+      if (ch === "<") {
+        this.closeBuf = "<";
+      } else {
+        this.asideBuf += ch;
+      }
+    };
+
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i]!;
+      if (this.state === "in_aside") {
+        processInAsideChar(ch);
+        continue;
+      }
+      if (this.postAsideWs === " " && (ch === " " || ch === "\t" || ch === "\r" || ch === "\n")) {
+        // 用真实空白覆盖哨兵占位，避免无空格时多塞空格
+        this.postAsideWs = ch;
+        if (ch === "\n") this.atLineStart = true;
+        continue;
+      }
+      if (this.postAsideWs === " ") {
+        // 紧跟 </aside> 立即出现非空白字符（如 `</aside>不是的` 或 `</aside>[sticker:wave]`），清掉哨兵直接放行
+        this.postAsideWs = "";
+      }
+      if (!this.escaped && (ch === "`" || ch === "~")) {
+        if (this.openBuf) {
+          emitVisible(this.openBuf);
+          this.openBuf = "";
+        }
+        if (this.pendingFenceChar && this.pendingFenceChar !== ch) {
+          resolvePendingFenceRun();
+        }
+        this.pendingFenceChar = ch;
+        this.pendingFenceRun += ch;
+        continue;
+      }
+      if (this.pendingFenceRun.length > 0) {
+        resolvePendingFenceRun();
+      }
+      processNormalChar(ch);
+    }
+
+    return visibleOut;
+  }
+
+  flush(): AsideFlushResult {
+    if (this.state === "normal") {
+      let rest = "";
+      const appendRest = (s: string) => {
+        if (!s) return;
+        if (this.postAsideWs && this.postAsideWs !== " ") {
+          if (this.hasEmittedVisible) rest += this.postAsideWs;
+        }
+        this.postAsideWs = "";
+        rest += s;
+      };
+      if (this.pendingFenceRun) {
+        if (
+          this.fenceLen > 0 &&
+          this.pendingFenceChar === this.fenceChar &&
+          this.atLineStart &&
+          this.pendingFenceRun.length >= this.fenceLen
+        ) {
+          this.fenceChar = "";
+          this.fenceLen = 0;
+        }
+        appendRest(this.pendingFenceRun);
+        this.pendingFenceChar = "";
+        this.pendingFenceRun = "";
+      }
+      if (this.closingFenceCandidate) {
+        this.fenceChar = "";
+        this.fenceLen = 0;
+        this.closingFenceCandidate = false;
+      }
+      if (this.openBuf) {
+        appendRest(this.openBuf);
+        this.openBuf = "";
+      }
+      this.escaped = false;
+      this.postAsideWs = "";
+      return {
+        visible: rest,
+        aside: this.sawAsideTag ? this.mergeAsideParts() : null,
+        sawAsideTag: this.sawAsideTag,
+      };
+    }
+
+    if (this.closeBuf) {
+      this.asideBuf += this.closeBuf;
+      this.closeBuf = "";
+    }
+    const merged = this.mergeAsideParts(this.asideBuf);
+    this.asideBuf = "";
+    return { visible: "", aside: merged, sawAsideTag: true };
+  }
+}
+
+/** 一次性拆分正文末尾（或整段）`<aside>...</aside>`（复用流式过滤器，确保与流式行为严格一致） */
+export function splitTrailingAside(rawText: string): AsideFlushResult {
+  const filter = new AsideStreamFilter();
+  const v1 = filter.push(rawText);
+  const tail = filter.flush();
+  return {
+    visible: v1 + tail.visible,
+    aside: tail.aside,
+    sawAsideTag: tail.sawAsideTag,
+  };
+}
+
+/** 判断一段刚流出的文本是否仍可能是纯 `<aside>...</aside>` 前缀（供 wake 沉默前瞻缓冲使用；`</aside>` 后一旦出现非空白字符即立即返回 false 放行） */
+export function couldBeAsideStartPrefix(rawText: string): boolean {
+  let rest = rawText.trimStart().toLowerCase();
+  if (!rest) return true;
+  while (rest.length > 0) {
+    if (ASIDE_OPEN_TAG.startsWith(rest)) return true;
+    if (!rest.startsWith(ASIDE_OPEN_TAG)) return false;
+    const closeIdx = rest.indexOf(ASIDE_CLOSE_TAG, ASIDE_OPEN_TAG.length);
+    if (closeIdx < 0) return true;
+    rest = rest.slice(closeIdx + ASIDE_CLOSE_TAG.length).trimStart();
+  }
+  return true;
+}
+
+/** 判断整段文本是否只有 `<aside>...</aside>`（含空标签 `<aside></aside>`）且无任何可见正文 */
+export function isPureAsideOutput(rawText: string): boolean {
+  const res = splitTrailingAside(rawText);
+  return res.sawAsideTag && res.visible.trim().length === 0;
+}

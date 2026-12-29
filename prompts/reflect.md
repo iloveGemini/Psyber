@@ -1,5 +1,5 @@
 ---
-version: 15
+version: 16
 name: reflect.md
 slot: memory_task
 description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime 合并日反思；拆分为「深度自省」与「成果分流与档案维护」两阶段，以形成持续自我为核心，落笔前先预测对未来自己的影响；补齐 lessons/ Trigger + Delta + 删除测试写作标准与雷达泛化旧卡治理）
@@ -64,7 +64,7 @@ description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime �
      - 整理重复专卡，或将散落的跨天连续线索在 `threads/REGISTRY.yaml` 注册新 `space` 并归拢建卡；
      - 已完结/自然变冷但仍有效的旧线索标 `warmth: cold`；已失效或被推翻的标 `status: obsolete`；仍活跃或不认可的线索保持原样、直接忽略。
    - 若附带 `favorite/` 收藏软水位提示，可顺手按子文件夹整理或将低价值旧收藏标 `warmth: cold`。
-   - **周反思瘦身**：当 `core/self.md`、`core/user.md`、`core/boundaries.md` 或重点 `entities/` 接近软上限时，把已演进替代的旧阶段描述合并提炼成自然结论，防止常驻档案只增不减。
+   - **周反思全套过筛与瘦身**：无论字数是否接近软上限，每次周反思顺手把全套 `core/`（`self.md`、`user.md`、`boundaries.md`、`mirror.md`、`glossary.md`）及重点 `entities/` 过一遍筛子，主动做减法：① 删掉早已翻篇的旧阶段临时状况、过时环境补丁与不再使用的暗语；② 清理跨文件抄重的同类条款（只保留最贴切的一处）；③ 把已演进替代的旧前情合并提炼成自然结论，防止常驻档案只增不减。
 
 {{SHARED_SCHEMA_BLOCK}}
 

@@ -4701,7 +4701,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         ...buildCinemaBaseConstraintLines(overlayActive),
         ...(opts.mode === "wake" && isCinemaProactiveWakeReason(opts.wakeReason)
           ? [
-              "- 此为伴看节奏自动推送，无须硬接话；觉得有话想聊再开口，没必要说就仅输出 [SILENT] 接着看。",
+              "- 此为伴看节奏自动推送，无须硬接话；觉得有话想聊再开口，没必要说就仅输出 `<aside>...</aside>` 顺手记一句念头（真没念头也可留空 `<aside></aside>`）接着看。",
             ]
           : []),
         "- 本轮可用观影专属工具（经 tool_call 调用）：",

@@ -651,7 +651,7 @@ export async function evaluatePulseWakeGate(
 /** 构造纯客观、引导主模型安静自处的独处轮唤醒原因 */
 export function buildSolitudeWakeReason(input: PulseSnapshotInput): string {
   const summary = buildSnapshotSummary(input);
-  return `独处自处轮（${summary}），此刻适合安静忙自己的事，做完可直接 [SILENT]`;
+  return `独处自处轮（${summary}），此刻适合安静忙自己的事，做完可直接用 <aside>...</aside> 留一句心里话或 <aside></aside> 保持安静`;
 }
 
 /** 独处轨第 2 层门控（评估 `# worth_solo_action`），独立冷却与额度，与主动联系轨互补 */
