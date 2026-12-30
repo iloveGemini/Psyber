@@ -3109,4 +3109,108 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       await cleanup();
     }
   });
+
+  test("审查回归：cast/import 无 bindTmdb 时不劫持无关活跃剧名，仅在命中 sourceAliases 时同步别名与活剧名", async () => {
+    const switchCalls: Array<{ drama?: string; alias?: string }> = [];
+    const importDramas: string[] = [];
+    const cinemaFetch = Object.assign(
+      async (input: URL | RequestInfo, init?: RequestInit) => {
+        const u = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+        );
+        if (u.pathname === "/health") {
+          return new Response(
+            JSON.stringify({ ok: true, cowatch: true, active_drama: "正在看的剧A" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.pathname === "/switch_drama") {
+          switchCalls.push(JSON.parse(String(init?.body ?? "{}")) as { drama?: string; alias?: string });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.pathname === "/api/characters/import") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            drama?: string;
+            items?: Array<{ name?: string }>;
+          };
+          importDramas.push(body.drama ?? "");
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              drama: body.drama ?? "",
+              imported: body.items?.length ?? 0,
+              created: body.items?.length ?? 0,
+              updated: 0,
+              skipped: 0,
+              errors: [],
+              characters: (body.items ?? []).map((it) => ({
+                name: it.name ?? "",
+                drama: body.drama ?? "",
+                aliases: "",
+                visual_traits: "",
+                current_outfit: "",
+                speech_relations: "",
+                has_avatar: false,
+                avatar_source: "manual",
+                verified: true,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch;
+
+    const { rt, authHeaders, cleanup } = await setupRuntime({ cinemaFetchImpl: cinemaFetch });
+    try {
+      // 1. 正在看《正在看的剧A》时导入无关联的《无关的剧B》角色 -> 不得调用 /switch_drama，也不得劫持活跃会话标题
+      const started = await rt.cinema.start({ title: "正在看的剧A" });
+      expect(started.ok).toBe(true);
+      const unrelatedResp = await rt.app.request("/api/v1/activities/cinema/cast/import", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          drama: "无关的剧B",
+          items: [{ name: "配角乙" }],
+        }),
+      });
+      expect(unrelatedResp.status).toBe(200);
+      expect(switchCalls).toHaveLength(0);
+      expect(importDramas).toEqual(["无关的剧B"]);
+      expect(rt.cinema.getActiveSession()?.title).toBe("正在看的剧A");
+      expect(rt.cinema.getActiveSession()?.metadata.dramaName).toBe("正在看的剧A");
+
+      // 2. 若目标作品已在架子 sourceAliases 登记了当前活跃片名，则安全同步别名与活剧名
+      const created = rt.hub.createItem({
+        kind: "screen",
+        title: "规范片名C",
+        status: "doing",
+        createdBy: "user",
+        autoEnrich: false,
+      });
+      rt.db
+        .query("UPDATE hub_items SET meta_json = ? WHERE id = ?")
+        .run(JSON.stringify({ mediaType: "tv", sourceAliases: ["正在看的剧A"] }), created.item.id);
+      const aliasResp = await rt.app.request("/api/v1/activities/cinema/cast/import", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          drama: "规范片名C",
+          items: [{ name: "主角丙" }],
+        }),
+      });
+      expect(aliasResp.status).toBe(200);
+      expect(switchCalls).toEqual([{ drama: "规范片名C", alias: "正在看的剧A" }]);
+      expect(rt.cinema.getActiveSession()?.title).toBe("规范片名C");
+      expect(rt.cinema.getActiveSession()?.metadata.dramaName).toBe("规范片名C");
+      await rt.cinema.end({ reason: "user_ended" });
+    } finally {
+      await cleanup();
+    }
+  });
 });

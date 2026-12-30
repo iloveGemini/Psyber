@@ -466,19 +466,50 @@ export class CoWatchEngine implements WindowSwitchTarget {
   bindDramaAlias(alias: string, canonical: string): string {
     const cleanCanonical = (canonical || "").trim();
     if (!cleanCanonical) return this.currentDrama;
+    const canonKey = normalizeMatchKey(cleanCanonical);
+    const prevDrama = this.currentDrama;
+    const prevKey = prevDrama ? normalizeMatchKey(prevDrama) : "";
     const cleanAlias = (alias || "").trim();
-    if (cleanAlias) {
-      const aliasKey = normalizeMatchKey(cleanAlias);
-      const canonKey = normalizeMatchKey(cleanCanonical);
-      if (aliasKey && aliasKey !== canonKey) {
-        this.dramaAliases.set(aliasKey, cleanCanonical);
+    const aliasKey = cleanAlias ? normalizeMatchKey(cleanAlias) : "";
+
+    const bindKey = (raw: string): void => {
+      const k = normalizeMatchKey(raw);
+      if (k && k !== canonKey) {
+        this.dramaAliases.set(k, cleanCanonical);
       }
+    };
+
+    if (cleanAlias) {
+      bindKey(cleanAlias);
       const extracted = extractDramaName(cleanAlias);
-      const extKey = normalizeMatchKey(extracted);
-      if (extKey && extKey !== canonKey) {
-        this.dramaAliases.set(extKey, cleanCanonical);
+      if (extracted) bindKey(extracted);
+    }
+    if (prevDrama && prevKey !== canonKey) {
+      bindKey(prevDrama);
+    }
+    if (this.episodeTitle) {
+      const epDrama = extractDramaName(this.episodeTitle);
+      const epKey = epDrama ? normalizeMatchKey(epDrama) : "";
+      const epMatchesTarget =
+        !cleanAlias || (epKey.length > 0 && (epKey === prevKey || epKey === aliasKey));
+      if (epDrama && isPlausibleDramaName(epDrama) && epMatchesTarget) {
+        bindKey(epDrama);
       }
     }
+    // 传递性更新旧映射（例如此前 Tantara -> 错绑片名，现将错绑片名重绑为规范片名时，同步改写 Tantara -> 规范片名）
+    const replacedTargetKeys = new Set<string>();
+    if (aliasKey && aliasKey !== canonKey) replacedTargetKeys.add(aliasKey);
+    if (prevKey && prevKey !== canonKey) replacedTargetKeys.add(prevKey);
+    if (replacedTargetKeys.size > 0) {
+      for (const [k, v] of this.dramaAliases.entries()) {
+        if (k === canonKey) continue;
+        const valKey = normalizeMatchKey(v);
+        if (valKey && replacedTargetKeys.has(valKey)) {
+          this.dramaAliases.set(k, cleanCanonical);
+        }
+      }
+    }
+
     if (this.currentDrama !== cleanCanonical) {
       this.log(`🔗 [片名绑定] 《${this.currentDrama}》 -> 《${cleanCanonical}》`);
       this.currentDrama = cleanCanonical;
@@ -499,13 +530,33 @@ export class CoWatchEngine implements WindowSwitchTarget {
           : this.lastGridOut
             ? [this.lastGridOut]
             : [];
+      let effectiveGrids = existingGrids;
+      if (
+        gridKfs.length > 0 &&
+        (this.charBook.listCharacters(cleanCanonical).length > 0 ||
+          (prevDrama.length > 0 && this.charBook.listCharacters(prevDrama).length > 0))
+      ) {
+        const rebuiltGrids = buildDynamicGrids(gridKfs, {
+          dramaName: cleanCanonical,
+          charBook: this.charBook,
+          preselected: true,
+          config: this.config,
+          helperBin: this.helperBin,
+        });
+        if (rebuiltGrids.length > 0 && this.contextEpoch === epoch) {
+          this.lastGridOuts = rebuiltGrids;
+          this.lastGridOut = rebuiltGrids[0]!;
+          this.gridAlreadyDelivered = false;
+          effectiveGrids = rebuiltGrids;
+        }
+      }
       const pack = this.publishPack({
         episodeTitle: this.episodeTitle,
         progress: this.latestProgress,
         subtitles: this.subtitles,
         keyframes: gridKfs,
-        gridPath: gridKfs.length > 0 ? existingGrids[0] || "" : "",
-        gridPaths: gridKfs.length > 0 ? existingGrids : [],
+        gridPath: gridKfs.length > 0 ? effectiveGrids[0] || "" : "",
+        gridPaths: gridKfs.length > 0 ? effectiveGrids : [],
         isPaused: this.lastIsPaused,
         dramaName: cleanCanonical,
         preselected: true,
@@ -961,7 +1012,12 @@ export class CoWatchEngine implements WindowSwitchTarget {
       this.log(
         `🎭 批量导入《${targetDrama}》角色：新增 ${res.created ?? 0}，更新 ${res.updated ?? 0}，跳过 ${res.skipped ?? 0}`,
       );
-      this.refreshAfterCharacterChange();
+      if (
+        this.currentDrama &&
+        normalizeMatchKey(this.currentDrama) === normalizeMatchKey(targetDrama)
+      ) {
+        this.refreshAfterCharacterChange();
+      }
     }
     if (res.ok) {
       res.characters = this.listCharacters(targetDrama).characters;

@@ -7,7 +7,7 @@ import { loadOrCreateConfig } from "../src/core/config.ts";
 import { openDatabase, runMigrations } from "../src/core/db.ts";
 import { MediaStore } from "../src/core/media.ts";
 import { CinemaActivityPlugin } from "../src/extensions/cinema.ts";
-import { isPlaceholderCinemaTitle } from "../src/extensions/hub/types.ts";
+import { isPlaceholderCinemaTitle, normalizeMatchKey } from "../src/extensions/hub/types.ts";
 import { DeliveryTracker, GenericAdapter, createAdapter } from "../src/extensions/cinema/cowatch/adapters.ts";
 import {
   CharacterBook,
@@ -932,12 +932,46 @@ for await (const chunk of Bun.stdin.stream()) {
     const aliasMap = (engine as unknown as { dramaAliases: Map<string, string> }).dramaAliases;
     expect(aliasMap.get("theworldoflove")).toBe("世界的主人");
 
-    // 4. CinemaActivityPlugin 在 start 时通过 resolveCanonicalDrama 规范化桥接上报的原始剧名
+    // 3b. 二次重绑传递改写旧别名（A -> 错绑名 -> 规范名），显式 alias 不误绑无关 episodeTitle，且跨剧名导入不劫持当前活剧名
+    engine.episodeTitle = "OtherShow S01E02 2026";
+    priv.currentDrama = "Tantara";
+    engine.bindDramaAlias("Tantara", "Wrong Auto Match");
+    expect(engine.resolveCanonicalDrama("Tantara")).toBe("Wrong Auto Match");
+    expect(engine.resolveCanonicalDrama("OtherShow")).toBe("OtherShow");
+    const rebound = engine.bindDramaAlias("Wrong Auto Match", "规范中文片名");
+    expect(rebound).toBe("规范中文片名");
+    expect(priv.currentDrama).toBe("规范中文片名");
+    expect((JSON.parse(readFileSync(join(cfg.dataDir, "characters.json"), "utf-8")) as { active_drama?: string }).active_drama).toBe("规范中文片名");
+    expect(engine.resolveCanonicalDrama("Tantara")).toBe("规范中文片名");
+    expect(engine.resolveCanonicalDrama("Wrong Auto Match")).toBe("规范中文片名");
+    expect(engine.resolveCanonicalDrama("OtherShow")).toBe("OtherShow");
+    const impOther = engine.importCharacters(
+      [{ name: "他剧角色", visual_traits: "长发" }],
+      { drama: "无关他剧" },
+    );
+    expect(impOther.ok).toBe(true);
+    expect(priv.currentDrama).toBe("规范中文片名");
+    expect(engine.resolveCanonicalDrama("规范中文片名")).toBe("规范中文片名");
+    expect(engine.listCharacters("无关他剧").characters).toHaveLength(1);
+    const impSame = engine.importCharacters(
+      [{ name: "角色甲", visual_traits: "短发" }],
+      { drama: "规范中文片名" },
+    );
+    expect(impSame.ok).toBe(true);
+    const pulledAfterImport = engine.pull({ clear: false }) as {
+      drama_name?: string;
+      characters?: Array<{ name: string }>;
+    };
+    expect(pulledAfterImport.drama_name).toBe("规范中文片名");
+    expect(pulledAfterImport.characters?.map((c) => c.name)).toEqual(["角色甲"]);
+
+    // 4. CinemaActivityPlugin 在 start 时通过 resolveCanonicalDrama 规范化桥接上报的原始剧名，且 bindDramaAlias 支持传递改写并忽略占位标题
     const db = openDatabase(":memory:");
     const clock = new VirtualClock(Date.parse("2026-04-10T12:00:00Z"));
     runMigrations(db, clock.now());
     const events = new EventStore(db, clock);
     const config = await loadOrCreateConfig(tmp, clock.now());
+    const switchCalls: Array<{ drama?: string; alias?: string }> = [];
     const plugin = new CinemaActivityPlugin({
       db,
       events,
@@ -948,7 +982,7 @@ for await (const chunk of Bun.stdin.stream()) {
       allowAutoSpawn: false,
       resolveCanonicalDrama: (raw) => (raw.includes("The World of Love") ? "世界的主人" : null),
       inProcessBridge: createFakeInProcessBridge({
-        fetchImpl: (async (input: URL | RequestInfo) => {
+        fetchImpl: (async (input: URL | RequestInfo, init?: RequestInit) => {
           const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
           if (u.pathname === "/health") {
             return new Response(
@@ -960,6 +994,10 @@ for await (const chunk of Bun.stdin.stream()) {
               }),
               { status: 200, headers: { "content-type": "application/json" } },
             );
+          }
+          if (u.pathname === "/switch_drama") {
+            switchCalls.push(JSON.parse(String(init?.body ?? "{}")) as { drama?: string; alias?: string });
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
           }
           if (u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
             return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -974,7 +1012,52 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(started.session.title).toBe("世界的主人");
       expect(started.session.metadata.dramaName).toBe("世界的主人");
     }
+    await plugin.bindDramaAlias("Tantara", "Wrong Auto Match");
+    await plugin.bindDramaAlias("Wrong Auto Match", "规范中文片名");
+    const pluginPriv = plugin as unknown as {
+      resolveCanonicalDrama: (raw?: string) => string;
+      dramaAliasMap: Map<string, string>;
+    };
+    expect(pluginPriv.resolveCanonicalDrama("Tantara")).toBe("规范中文片名");
+    expect(pluginPriv.resolveCanonicalDrama("Wrong Auto Match")).toBe("规范中文片名");
     await plugin.end({ reason: "user_ended" });
+
+    // 占位标题会话下调用 bindDramaAlias 不得污染 dramaAliasMap 或向 /switch_drama 传占位别名
+    switchCalls.length = 0;
+    const placeholderPlugin = new CinemaActivityPlugin({
+      db,
+      events,
+      clock,
+      dataDir: tmp,
+      getConfig: () => config,
+      getActiveSessionId: () => "sess_placeholder",
+      allowAutoSpawn: false,
+      inProcessBridge: createFakeInProcessBridge({
+        fetchImpl: (async (input: URL | RequestInfo, init?: RequestInit) => {
+          const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+          if (u.pathname === "/switch_drama") {
+            switchCalls.push(JSON.parse(String(init?.body ?? "{}")) as { drama?: string; alias?: string });
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          if (u.pathname === "/health" || u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
+            return new Response(JSON.stringify({ ok: true, cowatch: true }), { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      }),
+    });
+    const placeholderStarted = await placeholderPlugin.start({ title: "视频伴看" });
+    expect(placeholderStarted.ok).toBe(true);
+    await placeholderPlugin.bindDramaAlias("一起看视频", "规范中文片名");
+    const placeholderPriv = placeholderPlugin as unknown as {
+      resolveCanonicalDrama: (raw?: string) => string;
+      dramaAliasMap: Map<string, string>;
+    };
+    expect(placeholderPriv.dramaAliasMap.has(normalizeMatchKey("视频伴看"))).toBe(false);
+    expect(placeholderPriv.dramaAliasMap.has(normalizeMatchKey("一起看视频"))).toBe(false);
+    expect(placeholderPriv.resolveCanonicalDrama("视频伴看")).toBe("视频伴看");
+    expect(switchCalls).toEqual([{ drama: "规范中文片名" }]);
+    await placeholderPlugin.end({ reason: "user_ended" });
     db.close();
   });
 

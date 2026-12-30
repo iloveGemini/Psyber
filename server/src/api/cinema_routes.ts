@@ -847,6 +847,33 @@ export function registerCinemaRoutes(app: Hono, deps: CinemaRoutesDeps): void {
         }
       }
     }
+    if (!boundItem && drama && !isPlaceholderCinemaTitle(drama) && deps.hub?.isEnabled()) {
+      const activeSession = cinema.getActiveSession();
+      const activeDrama =
+        (typeof activeSession?.metadata?.dramaName === "string" &&
+          activeSession.metadata.dramaName.trim()) ||
+        activeSession?.title ||
+        "";
+      // 仅当当前活跃片名确实已登记为目标作品的 sourceAliases 时才顺带同步别名与活剧名，避免导入其他剧角色时劫持正在观看的会话
+      if (activeSession && !isPlaceholderCinemaTitle(activeDrama)) {
+        const activeKey = normalizeMatchKey(activeDrama);
+        const dramaKey = normalizeMatchKey(drama);
+        if (activeKey && dramaKey && activeKey !== dramaKey) {
+          const hubItem = deps.hub.findItemByTitle("screen", drama);
+          const hubAliases = Array.isArray(hubItem?.meta?.sourceAliases)
+            ? (hubItem.meta.sourceAliases as unknown[])
+                .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+                .map((x) => x.trim())
+            : [];
+          const activeIsKnownAlias = hubAliases.some(
+            (a) => normalizeMatchKey(a) === activeKey,
+          );
+          if (activeIsKnownAlias) {
+            await cinema.bindDramaAlias(activeDrama, drama, c.req.raw.signal);
+          }
+        }
+      }
+    }
     const overwriteAvatar = body.overwriteAvatar === true;
     const tmdbCfg = mergeHubConfig(deps.getConfig().hub).tmdb;
 

@@ -372,8 +372,11 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; drama: string }> {
     const cleanCanonical = canonicalDrama.trim();
-    if (!cleanCanonical) return { ok: false, drama: "" };
-    const cleanAlias = (sourceAlias ?? "").trim();
+    if (!cleanCanonical || isPlaceholderCinemaTitle(cleanCanonical)) {
+      return { ok: false, drama: "" };
+    }
+    const rawAlias = (sourceAlias ?? "").trim();
+    const cleanAlias = rawAlias && !isPlaceholderCinemaTitle(rawAlias) ? rawAlias : "";
     const canonicalKey = normalizeMatchKey(cleanCanonical);
     const aliasKey = cleanAlias ? normalizeMatchKey(cleanAlias) : "";
     if (aliasKey && aliasKey !== canonicalKey) {
@@ -381,15 +384,30 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
 
     const active = this.getActiveSession();
-    const prevDrama =
+    const rawPrevDrama =
       (typeof active?.metadata?.dramaName === "string" && active.metadata.dramaName.trim()) ||
       active?.title ||
       this.relay.getRelayDramaName();
+    const prevDrama = rawPrevDrama && !isPlaceholderCinemaTitle(rawPrevDrama) ? rawPrevDrama : "";
     const prevKey = prevDrama ? normalizeMatchKey(prevDrama) : "";
     if (prevKey && prevKey !== canonicalKey) {
       this.dramaAliasMap.set(prevKey, cleanCanonical);
     }
+    // 传递性更新旧映射（例如此前 A -> 错绑名，现重绑 错绑名 -> 规范名 时，同步改写 A -> 规范名），避免上下层别名表分叉
+    const replacedTargetKeys = new Set<string>();
+    if (aliasKey && aliasKey !== canonicalKey) replacedTargetKeys.add(aliasKey);
+    if (prevKey && prevKey !== canonicalKey) replacedTargetKeys.add(prevKey);
+    if (replacedTargetKeys.size > 0) {
+      for (const [k, v] of this.dramaAliasMap.entries()) {
+        if (k === canonicalKey) continue;
+        const valKey = normalizeMatchKey(v);
+        if (valKey && replacedTargetKeys.has(valKey)) {
+          this.dramaAliasMap.set(k, cleanCanonical);
+        }
+      }
+    }
 
+    const effectiveAlias = cleanAlias || prevDrama;
     if (this.bridgeProxy.hasBridgeConfigured()) {
       await this.bridgeProxy.bridgeJson(
         "POST",
@@ -399,7 +417,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         undefined,
         {
           drama: cleanCanonical,
-          ...(cleanAlias || prevDrama ? { alias: cleanAlias || prevDrama } : {}),
+          ...(effectiveAlias ? { alias: effectiveAlias } : {}),
         },
       ).catch(() => {});
     }
