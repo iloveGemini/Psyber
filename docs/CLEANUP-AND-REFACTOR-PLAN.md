@@ -160,7 +160,7 @@ cd app && flutter analyze --no-pub && flutter test --no-pub
     - `direct.ts`：保留薄编排层 `DirectEngine`（主对话回合、审批挂起、Wake 调度入口）
 - [x] **T4.2 拆分 `server/src/extensions/hub/service.ts`（7,608 行）**
   - **目标边界**：按资源域拆分 `hub_screen_service.ts`（影视/TMDB/OpenList 导入与合并）、`hub_book_service.ts`（书房/双游标/批注重锚）、`hub_music_service.ts`（音乐条目归档），由 `service.ts` 统一组合导出。
-- [ ] **T4.3 拆分 `server/src/extensions/cinema.ts`（5,538 行，完成 T2.4a/b 后再做）**
+- [x] **T4.3 拆分 `server/src/extensions/cinema.ts`（5,538 行，完成 T2.4a/b 后再做）**
   - **目标边界**：`cinema.ts` 本身不含 HTTP 路由；建议按职责拆出桥接代理、角色提案与定妆照、接力收割状态机、会话持久化与工具注册（`registerTools`）。
 - [ ] **T4.4 瘦身 `server/src/index.ts`（4,206 行）**
   - **目标边界**：抽离 `bootstrap.ts`（依赖组装与启动）与 `schedulers.ts`（心跳/脉冲/备份/感知定时任务注册），让 `index.ts` 退回清晰可读的入口文件。
