@@ -6,7 +6,7 @@
 ## 1. 当前阶段
 - **功能主线**：硬功能基本封板（Spec 01–14 主体已落地，最近完成 `<aside>` 心里话隐身念头、伴看动态多格分镜与接力升级、书房双游标防重锁 `v21`）。
 - **当前重心**：历史包袱清理与架构整理（[`docs/CLEANUP-AND-REFACTOR-PLAN.md`](docs/CLEANUP-AND-REFACTOR-PLAN.md) Phase 1–5 核心项）已全部收口，正式转入 **UI 美化与交互打磨**（参照 [`DESIGN.md`](DESIGN.md)）。
-- **清理进度**：Phase 1（T1.1–T1.5）、Phase 2（T2.1–T2.6）、Phase 3（T3.1–T3.3）、Phase 4（T4.1–T4.4）与 Phase 5（T5.1–T5.2 顶层契约对齐与文档分工）已完成；T3.4 / T4.5 按需留置。
+- **清理进度**：Phase 1（T1.1–T1.5）、Phase 2（T2.1–T2.6）、Phase 3（T3.1–T3.3）、Phase 4（T4.1–T4.5）与 Phase 5（T5.1–T5.2）已完成；仅余 T3.4。
 
 ## 2. 活跃待办与阻塞
 - **下一重心**：参照 [`DESIGN.md`](DESIGN.md) 推进 UI 美化与交互体验打磨。
@@ -20,4 +20,4 @@
 
 ## 4. 最新验证状态
 - **2026-12-30（Phase 5 顶层契约文档对齐）**：纯文档校准（`CAPABILITIES` / `ARCHITECTURE` / `MEMORY` / `API` / `ROADMAP` / `AGENTS`），无代码改动，`STATE.md` 保持 ≤ 30 行。
-- **2026-12-30（Phase 4 T4.1–T4.4 拆分）**：`server` `typecheck` 0 错误，全量 `bun test` 591/594 pass（与基线一致，零回归）。
+- **2026-12-30（T4.5 `cinema_routes.ts` 拆分）**：`server` `typecheck` 0 错误，全量 `bun test` 591/594 pass（与基线一致，零回归）。
