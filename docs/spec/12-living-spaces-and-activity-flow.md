@@ -132,7 +132,7 @@
 ```
 
 - **自动采集机制（macOS `cowatch`）**：
-  - `cowatch/youku_helper.swift` 在 `--list-windows` 输出中为每个窗口增补 `bundle_id`（通过 `NSRunningApplication(processIdentifier: pid)?.bundleIdentifier` 获取，无额外权限要求）。
+  - `cowatch/cowatch_helper.swift` 在 `--list-windows` 输出中为每个窗口增补 `bundle_id`（通过 `NSRunningApplication(processIdentifier: pid)?.bundleIdentifier` 获取，无额外权限要求）。
   - 独看记录或伴看锁定原生视频 App 窗口并归档剧目时，自动将 `{ kind: "app", appName, bundleId }` 写入 `watchSource`（若用户已手动编辑/锁定链接或已绑定 `openlist` 片源，则保留用户字段不覆盖）。
 - **OpenList 片库接入与 IINA 一键拉起（macOS 桌面端）**：
   - 支持用户对接本机或局域网自建的 **OpenList** 实例（如 macOS OpenList Desktop 挂载夸克 TV/网盘），服务端仅通过标准只读 REST API（`/api/fs/list`、`/api/fs/get`、`/api/auth/login`）交互，**不内置任何网盘逆向驱动、不请求第三方公共中转 API、不执行写/删操作**。
@@ -188,7 +188,7 @@
 
 ### 6.1 服务端与 macOS Helper（零新表）
 
-- `cowatch/youku_helper.swift` & `server/src/extensions/cinema/cowatch/windows.ts`：`WindowInfo` 增补 `bundle_id` 字段。
+- `cowatch/cowatch_helper.swift` & `server/src/extensions/cinema/cowatch/windows.ts`：`WindowInfo` 增补 `bundle_id` 字段。
 - `server/src/extensions/cinema/`（活动插件与 `in_process_bridge.ts`）：
   - `POST /api/v1/activities/cinema/start` 支持可选参数 `{ mode?: "together" | "solo" }`（默认 `"together"` 向下兼容）；
   - 新增 `POST /api/v1/activities/cinema/mode`（或复用配置更新接口）支持运行中热切换 `solo ↔ together`；
@@ -225,7 +225,7 @@
 | :--- | :--- | :--- |
 | **Phase 1 · 五空间导航 + 直达消费 + 最近活动** | · 一级导航切换为 `对话 / 书桌 / 书架 / 唱片机 / 影院`（书桌合并抽屉与星图）<br>· 书架有正文书点一下直进阅读器 + 阅读器内补手账入口<br>· 右抽屉 & Popover 升级为「最近活动」（含最近在读直进阅读器） | 打开 App 到进书正文从 5 步压到 **1–2 步**；空间命名与心理模型完全生活化 |
 | **Phase 2 · 根级双浮层（对话气泡 + 唱片胶囊）+ 唱片机完整整合** | · 将 `MusicMiniCapsule` 与新增 `ChatFloatBubble` 统一托管至 `MaterialApp.builder` 根级浮层（阅读器/详情页不被盖住，宽屏阅读器分栏展开时自动互斥隐藏，复用 `presence.activity` 不污染消息）<br>· 唱片机一级页整合播放台/歌词/白噪音 + 曲库，单曲点击即播，胶囊仍弹轻量抽屉 | 看书、写书桌、选歌时随时右下角拉开气泡跟 TA 聊两句再收起，不跳页不丢进度 |
-| **Phase 3 · 影院独看记录 + 客户端原生拉起视频 App** | · 服务端 + `youku_helper.swift` 采集 `bundle_id` 写入 `watchSource`<br>· 解耦 `watchMode: "solo" \| "together"` 并落全 6 条隔离与 Pulse 不唤醒护栏，支持热切换<br>· macOS 原生 `NSWorkspace` 通道 + 影院控制台 + 卡片/最近活动一键拉起视频 App | 自己静静追剧自动记进度与剧情供 Psyber 事后翻阅且绝不打扰；点一下直接拉起视频 App 续看 |
+| **Phase 3 · 影院独看记录 + 客户端原生拉起视频 App** | · 服务端 + `cowatch_helper.swift` 采集 `bundle_id` 写入 `watchSource`<br>· 解耦 `watchMode: "solo" \| "together"` 并落全 6 条隔离与 Pulse 不唤醒护栏，支持热切换<br>· macOS 原生 `NSWorkspace` 通道 + 影院控制台 + 卡片/最近活动一键拉起视频 App | 自己静静追剧自动记进度与剧情供 Psyber 事后翻阅且绝不打扰；点一下直接拉起视频 App 续看 |
 
 ### 验证基线
 - 后端改动需补充离线单测（`solo` 模式不注入 `<active_activity type="cinema">`、不写主时间线系统事件、不进 Pulse `pendingRelationSignals` 但正常归档进度与剧情；`watchSource` 写入与锁字段保护；分类未看计数），通过 `cd server && bun run typecheck && bun test`；

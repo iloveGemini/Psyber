@@ -1,8 +1,8 @@
 # Psyber 历史包袱清理与架构整理接力方案
 
-> **状态**：Phase 1 已完成（`1b9fd4f`），Phase 2 范围与决策已定稿（T2.1 同步退役 `410` 桩路由、T2.4 分 `a → b` 两阶段收口、T2.5 仅清 `resolved`/`archived` 保留索引层 `faded`），待逐项接力执行
+> **状态**：Phase 1（`1b9fd4f`）与 Phase 2（T2.1–T2.6）已全部完成，待进入 Phase 3（前端热点拆分）或 Phase 4（后端拆分）
 >
-> **基准提交**：初始 `7c7b091`（2026-12-29，209 commits，约 23.5 万行生产代码）；当前已完成 Phase 1（`1b9fd4f`，2026-12-30）
+> **基准提交**：初始 `7c7b091`（2026-12-29，209 commits，约 23.5 万行生产代码）；已完成 Phase 1（`1b9fd4f`）、Phase 2 T2.1–T2.5（`cf32b1d`）及 T2.6
 >
 > **目标**：硬功能基本封板、即将转入 **UI 美化与交互体验打磨** 阶段前，按「**先动少返工**」原则分批清理历史遗留、收拢过渡兼容层、拆分超大文件，让后续改 UI 和维护代码更顺手。
 
@@ -115,7 +115,7 @@ cd server && bun run typecheck && bun test
     - `server/src/memory/radar.ts`（约第 746、866、1706–1708 行）
     - `server/src/memory/recall.ts`（约第 953 行注释与相关判断）
     - 同步更新 `docs/MEMORY.md` 中关于 `resolved` / `archived` 历史兼容值的说明
-- [ ] **T2.6 （可选）`cowatch/youku_helper.swift` 重命名去原型味**
+- [x] **T2.6 （可选）`cowatch/youku_helper.swift` 重命名去原型味**
   - **现状**：早已演化为通用 macOS `SCStream`/OCR/mpv 采集守护进程，文件名仍沿用早期原型名。
   - **改动**：低优先级，仅在下次动到采集端代码时顺手重命名为 `cowatch_helper.swift` 并同步 `server/src/extensions/cinema/cowatch/helper_client.ts`、`server/src/extensions/cinema/cowatch/config.ts`、`server/src/extensions/cinema.ts:2918-2919`、`server/tests/cowatch_core.test.ts`、文档与 `.gitignore` 编译产物规则。
 

@@ -53,7 +53,7 @@ export interface VisualDiffThresholds {
   varietySameShot: number;
 }
 
-/** 按 youku_helper 实际使用的 Vision FeaturePrint revision 返回对应校准阈值（兼容 macOS 13 Rev1 与 macOS 14+ Rev2） */
+/** 按 cowatch_helper 实际使用的 Vision FeaturePrint revision 返回对应校准阈值（兼容 macOS 13 Rev1 与 macOS 14+ Rev2） */
 export function resolveVisualDiffThresholds(fpRevision?: unknown): VisualDiffThresholds {
   if (Number(fpRevision) === 1) {
     return {
@@ -90,7 +90,7 @@ function expandHome(p: string): string {
   return p;
 }
 
-/** Detect the Psyber repository root or cowatch directory containing youku_helper.swift. */
+/** Detect the Psyber repository root or cowatch directory containing cowatch_helper.swift. */
 export function findCowatchDir(cowatchDirOverride?: string): string | null {
   const here = import.meta.dir;
   // server/src/extensions/cinema/cowatch -> repo root is 5 levels up
@@ -102,7 +102,7 @@ export function findCowatchDir(cowatchDirOverride?: string): string | null {
     resolve(process.cwd()),
   ].filter(Boolean);
   for (const cand of candidates) {
-    if (existsSync(join(cand, "youku_helper.swift")) || existsSync(join(cand, "youku_helper"))) {
+    if (existsSync(join(cand, "cowatch_helper.swift")) || existsSync(join(cand, "cowatch_helper"))) {
       return cand;
     }
   }

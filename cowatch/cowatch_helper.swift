@@ -14,13 +14,13 @@ import ScreenCaptureKit
 
 // 优酷 / 视频窗口 原生抓取 + Apple Vision OCR + 人脸智能抠图 + 顶栏角色小抄动态多格分镜拼图助手
 // 用法:
-//   1. ./youku_helper [输出单帧路径.jpg]
-//      -> 自动查找优酷窗口、截取画面并执行 OCR，输出 JSON
-//   2. ./youku_helper --ocr-only <已有图片路径>
+//   1. ./cowatch_helper [输出单帧路径.jpg]
+//      -> 自动查找视频窗口、截取画面并执行 OCR，输出 JSON
+//   2. ./cowatch_helper --ocr-only <已有图片路径>
 //      -> 仅对已有图片执行 OCR，输出 JSON
-//   3. ./youku_helper --crop-face <输入图片路径> <输出头像路径.jpg> [largest|left|right|center]
+//   3. ./cowatch_helper --crop-face <输入图片路径> <输出头像路径.jpg> [largest|left|right|center]
 //      -> 使用 Vision VNDetectFaceRectanglesRequest 自动检测人脸并外扩包含发髻/衣领，裁成 220x220 头像
-//   4. ./youku_helper --make-grid <输出分镜图路径.jpg> <图1> <标签1> ... [--cast <头像1> <角色名1> <头像2> <角色名2> ...]
+//   4. ./cowatch_helper --make-grid <输出分镜图路径.jpg> <图1> <标签1> ... [--cast <头像1> <角色名1> <头像2> <角色名2> ...]
 //      -> 将最多 9 张关键帧按 1×1 / 2×1 / 2×2 / 3×2 / 3×3 自适应拼成分镜图（单格保持 480×270）；若附带 --cast，则在顶部自动拼接角色定妆参考栏（110px / 126px）
 
 func jsonExit(_ dict: [String: Any]) -> Never {

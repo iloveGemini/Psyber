@@ -239,7 +239,7 @@ CREATE TABLE IF NOT EXISTS music_handovers (
 
 1. **一级（零开销）**：先查 `music_podcast_transcripts` 本地缓存；若无缓存且网易云该单集自带 `voice_lyric`，直接解析落库返回。
 2. **二级（macOS 26+ 默认方案 · Apple 原生 `SpeechAnalyzer` + `SpeechTranscriber`）**：
-   - 采用与 `cowatch/youku_helper.swift` 同构的极轻 Swift Helper CLI（`server/src/extensions/music/apple_speech_helper.swift`），调用 macOS 26（Tahoe）原生 `SpeechAnalyzer` + `SpeechTranscriber(locale: zh-CN, preset: .offlineTranscription)`；
+   - 采用与 `cowatch/cowatch_helper.swift` 同构的极轻 Swift Helper CLI（`server/src/extensions/music/apple_speech_helper.swift`），调用 macOS 26（Tahoe）原生 `SpeechAnalyzer` + `SpeechTranscriber(locale: zh-CN, preset: .offlineTranscription)`；
    - **优势**：完全离线、免费、系统自带模型（通过 `AssetInventory` 按需系统级下载，零 App/服务端包体积增量）、专为长音频与播客对话设计、原生支持中文与粤语、输出带时间戳分段 JSON，直接缓存进 `music_podcast_transcripts`；
    - **权限与触发**：按需触发（用户点击「生成文字稿」或 Psyber 调 `music_listen(mode='transcript')` 时后台异步跑），不自动对所有播客全量转写；内置**单飞去重锁**（同 `program_id` 不重复转写）、**异步状态机**（`pending / running / ready / failed`）与**时长/体积护栏（≤ 3 小时 / 200 MB）**，避免 HTTP 超时。
 3. **三级（旧版 macOS < 26 或非 Mac Linux 服务端降级）**：

@@ -565,7 +565,7 @@ for await (const chunk of Bun.stdin.stream()) {
       await client.close();
     }
 
-    // If running on macOS with compiled Swift binary, verify real youku_helper --daemon ping
+    // If running on macOS with compiled Swift binary, verify real cowatch_helper --daemon ping
     if (process.platform === "darwin") {
       const cfg = new CoWatchConfig({ dataDir: tmp });
       const helperBin = resolveHelperBin(cfg);
@@ -1486,7 +1486,7 @@ for await (const chunk of Bun.stdin.stream()) {
       const exact2 = getGridKeyframes(mixedKfs, unpulled2, { maxPanels: 18 });
       expect(exact2.length).toBe(2);
 
-      // 3. 12 帧调用原生 youku_helper 生成 2 张动态拼图（图一 3x3=1440x810，图二 2x2=960x540）
+      // 3. 12 帧调用原生 cowatch_helper 生成 2 张动态拼图（图一 3x3=1440x810，图二 2x2=960x540）
       // 1x1 合法最小灰度 JPEG
       const tinyJpg = Buffer.from(
         "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=",

@@ -55,9 +55,9 @@ const inflightCompiles = new Map<string, Promise<string>>();
 export function findSwiftSource(cowatchDirOverride?: string): string | null {
   const cwDir = findCowatchDir(cowatchDirOverride);
   const candidates = [
-    cwDir ? join(cwDir, "youku_helper.swift") : "",
-    join(process.cwd(), "youku_helper.swift"),
-    join(process.cwd(), "../cowatch/youku_helper.swift"),
+    cwDir ? join(cwDir, "cowatch_helper.swift") : "",
+    join(process.cwd(), "cowatch_helper.swift"),
+    join(process.cwd(), "../cowatch/cowatch_helper.swift"),
   ].filter(Boolean);
   for (const cand of candidates) {
     if (existsSync(cand)) return cand;
@@ -75,15 +75,15 @@ export function resolveHelperBin(config?: CoWatchConfig | null): string {
   const binDir = join(cfg.dataDir, "bin");
   const fallbackBin = join(binDir, "cowatch_helper");
   if (cwDir) {
-    const repoBin = join(cwDir, "youku_helper");
+    const repoBin = join(cwDir, "cowatch_helper");
     if (isUpToDateExecutable(repoBin, swiftSrc)) {
       return repoBin;
     }
     if (isUpToDateExecutable(fallbackBin, swiftSrc)) {
       return fallbackBin;
     }
-    if (existsSync(join(cwDir, "youku_helper.swift"))) {
-      // 优先编译到主仓 cowatch/youku_helper；若部署目录只读则回退到 dataDir/bin/cowatch_helper
+    if (existsSync(join(cwDir, "cowatch_helper.swift"))) {
+      // 优先编译到主仓 cowatch/cowatch_helper；若部署目录只读则回退到 dataDir/bin/cowatch_helper
       if (isDirWritable(cwDir)) {
         return repoBin;
       }
@@ -124,7 +124,7 @@ function prepareCompileContext(config?: CoWatchConfig | null): {
 function requireCompileInputs(swiftSrc: string | null): { swiftSrc: string; swiftc: string } {
   if (!swiftSrc) {
     throw new Error(
-      "未找到原生 Swift 助手源码（youku_helper.swift）或预编译二进制。",
+      "未找到原生 Swift 助手源码（cowatch_helper.swift）或预编译二进制。",
     );
   }
   const swiftc = Bun.which("swiftc");
@@ -235,7 +235,7 @@ export async function ensureCompiledAsync(
 }
 
 /**
- * Persistent stdin/stdout NDJSON client for `youku_helper --daemon`
+ * Persistent stdin/stdout NDJSON client for `cowatch_helper --daemon`
  * (ScreenCaptureKit video + AudioRingBuffer + warm Apple Vision).
  */
 export class HelperDaemonClient {

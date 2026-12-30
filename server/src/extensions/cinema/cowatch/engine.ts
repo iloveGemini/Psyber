@@ -1,4 +1,4 @@
-/** Unified CoWatchEngine running in-process inside Bun, driving macOS Swift youku_helper directly. */
+/** Unified CoWatchEngine running in-process inside Bun, driving macOS Swift cowatch_helper directly. */
 
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync } from "node:fs";

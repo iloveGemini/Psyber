@@ -35,7 +35,7 @@ app/ios/Flutter/ephemeral/
 # Python & CoWatch native build artifacts
 __pycache__/
 *.py[cod]
-cowatch/youku_helper
+cowatch/cowatch_helper
 cowatch/output/
 
 # Raw uncropped sticker sprite sheets
