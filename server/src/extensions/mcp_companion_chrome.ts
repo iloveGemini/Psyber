@@ -367,7 +367,11 @@ export class IsolatedChromeCompanion implements CompanionChromeController {
       `--user-data-dir=${this.userDataDir}`,
       "--no-first-run",
       "--no-default-browser-check",
+      // 降低 macOS 窗口被遮挡、后台运行或锁屏熄屏时的定时器与渲染进程降频，避免扩展通信卡顿
       "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      ...(this.cfg.headless === true ? ["--headless=new"] : []),
     ];
     const spawnFn = this.deps.spawnProcess ?? defaultSpawnChrome;
     const child = spawnFn(executablePath, args);

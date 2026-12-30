@@ -827,6 +827,10 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
       expect(spawned.length).toBe(1);
       expect(spawned[0]?.exe).toBe("/mock/Google Chrome");
       expect(spawned[0]?.args).toContain(`--user-data-dir=${path.join(dataDir, "chrome-profile")}`);
+      expect(spawned[0]?.args).toContain("--disable-background-timer-throttling");
+      expect(spawned[0]?.args).toContain("--disable-backgrounding-occluded-windows");
+      expect(spawned[0]?.args).toContain("--disable-renderer-backgrounding");
+      expect(spawned[0]?.args).not.toContain("--headless=new");
 
       // 并发/二次调用复用同一托管进程，不重复拉起
       const second = await companion.beginUse();
@@ -1218,6 +1222,68 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
     ]);
     expect(badExe.ok).toBe(false);
     if (!badExe.ok) expect(badExe.error).toContain("executablePath");
+
+    const withHeadlessTrue = validateMcpServers([
+      {
+        id: "huashu-chrome",
+        enabled: true,
+        transport: "stdio",
+        command: "huashu-chrome",
+        companionChrome: { enabled: true, headless: true },
+      },
+    ]);
+    expect(withHeadlessTrue.ok).toBe(true);
+    if (withHeadlessTrue.ok) {
+      expect(withHeadlessTrue.servers[0]?.companionChrome?.headless).toBe(true);
+    }
+
+    const withHeadlessFalse = validateMcpServers([
+      {
+        id: "huashu-chrome",
+        enabled: true,
+        transport: "stdio",
+        command: "huashu-chrome",
+        companionChrome: { enabled: true, headless: false },
+      },
+    ]);
+    expect(withHeadlessFalse.ok).toBe(true);
+    if (withHeadlessFalse.ok) {
+      expect(withHeadlessFalse.servers[0]?.companionChrome?.headless).toBe(false);
+    }
+  });
+
+  test("IsolatedChromeCompanion 开启 headless 时传入 --headless=new", async () => {
+    const dataDir = await makeTempDir("psyber-companion-headless-");
+    try {
+      const spawnedArgs: string[][] = [];
+      const companion = new IsolatedChromeCompanion(
+        "huashu-chrome",
+        { enabled: true, headless: true, idleCloseMs: 180_000, startupWaitMs: 0 },
+        {
+          dataDir,
+          hasExternalRunningInstance: async () => false,
+          resolveExecutable: async () => "/mock/Google Chrome",
+          sleep: async () => {},
+          spawnProcess: (_exe, args): CompanionChromeProcessHandle => {
+            spawnedArgs.push(args);
+            let resolveExit!: (code: number | null) => void;
+            const exited = new Promise<number | null>((resolve) => {
+              resolveExit = resolve;
+            });
+            return { pid: 42425, exited, kill: () => resolveExit(0) };
+          },
+        },
+      );
+      const res = await companion.beginUse();
+      expect(res).toEqual({ coldStarted: true, managed: true });
+      expect(spawnedArgs[0]).toContain("--headless=new");
+      expect(spawnedArgs[0]).toContain("--disable-backgrounding-occluded-windows");
+      expect(spawnedArgs[0]).toContain("--disable-renderer-backgrounding");
+      companion.endUse();
+      await companion.close();
+    } finally {
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
   });
 
   test("McpManager 在 companion.beginUse 抛错时安全返回失败且不调用 endUse，重试等待响应 AbortSignal", async () => {

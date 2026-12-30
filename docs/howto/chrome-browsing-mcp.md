@@ -90,15 +90,19 @@ Psyber 预置的 `huashu-chrome` 配置采用了「只读放行 + 轻交互审�
 ```json
 "companionChrome": {
   "enabled": true,
+  "headless": false,
   "idleCloseMs": 180000,
   "startupWaitMs": 2500
 }
 ```
 
-  - `idleCloseMs`：空闲多少毫秒后自动关闭（默认 `180000` 即 3 分钟，范围 10 秒 ~ 1 小时，填 `0` 表示拉起后不自动关闭）；
+  - `headless`：可选，默认 `false`（普通窗口模式）。设为 `true` 时使用 `--headless=new` 无头模式拉起隔离 Chrome——适合专门给 Psyber 用、常在 macOS 锁屏/熄屏下自主逛网页的场景（无弹窗打扰，且锁屏下 `screenshot` 仍可正常出图；注意 UA 会带 `HeadlessChrome`，若极少数站点因此弹验证可随时改回 `false`）；
+  - `idleCloseMs`：空闲多少毫秒后自动关闭（默认 `180000` 即 3 分钟，范围 10 秒 ~ 1 小时，填 `0` 表示拉起后不自动关闭）；若开启 `headless: true`，建议保留 `180000`，方便平时手动开窗口登录新网站时不会撞上后台进程锁目录；
+  - `startupWaitMs`：冷拉起后等待扩展连上桥接的缓冲毫秒数（默认 `2500`，锁屏或冷启动较慢可调至 `5000`）；
   - `userDataDir`：可选，自定义隔离 Profile 目录（默认 `<dataDir>/chrome-profile`）；
   - `executablePath`：可选，自定义 Chrome 可执行文件路径（默认自动探测本机 Chrome / Chromium）；
   - `enabled: false`：关闭自动拉起，改为完全由你手动开关 Chrome。
+- 若遇到桥排队超时，建议将该条目的 `timeoutMs` 设为 `45000`（高于 `huashu-chrome` 桥的 32–40 秒排队等待上限）。
 
 ---
 

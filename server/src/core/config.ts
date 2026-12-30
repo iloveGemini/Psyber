@@ -1153,6 +1153,8 @@ export interface McpCompanionChromeConfig {
   idleCloseMs?: number;
   /** 首次冷拉起 Chrome 后等待扩展连上桥接的启动缓冲（毫秒，默认 2500） */
   startupWaitMs?: number;
+  /** 是否使用 `--headless=new` 无头模式拉起隔离 Chrome（默认 false；开启后无弹窗且 macOS 锁屏/熄屏下仍可正常截图，调大风险是少数站点会识别 HeadlessChrome UA） */
+  headless?: boolean;
 }
 
 /**

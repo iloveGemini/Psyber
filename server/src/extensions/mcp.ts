@@ -291,6 +291,7 @@ export function validateMcpServers(
         ...(typeof cc.startupWaitMs === "number"
           ? { startupWaitMs: clampCompanionStartupWaitMs(cc.startupWaitMs) }
           : {}),
+        ...(typeof cc.headless === "boolean" ? { headless: cc.headless } : {}),
       };
     }
 

@@ -19,5 +19,6 @@
 - 视觉与交互：[`DESIGN.md`](DESIGN.md) · 执行规程：[`docs/spec/`](docs/spec/) · 整理方案：[`docs/CLEANUP-AND-REFACTOR-PLAN.md`](docs/CLEANUP-AND-REFACTOR-PLAN.md)
 
 ## 4. 最新验证状态
+- **2026-12-30（伴生隔离 Chrome 锁屏/无头支持）**：`McpCompanionChromeConfig` 新增可选 `headless?: boolean`（默认 `false`，`true` 时传 `--headless=new`），启动参数补齐 `--disable-backgrounding-occluded-windows` 与 `--disable-renderer-backgrounding`，同步更新 `docs/howto/chrome-browsing-mcp.md`；`server` `typecheck` 0 错误，`tests/mcp_bridge.test.ts` **16/16 pass**，macOS 锁屏/熄屏端到端实测 `read_text`、`screenshot`（**37ms**）与自动回收均通过（`lockLeft: false`）。
 - **2026-12-30（伴看节奏调优与别名重绑修复）**：`[SILENT]` 改为 `90s → 完整冷却` 阶梯退避，`relayGridFrames` 默认升至 `12`（含设置弹窗提示）并补 `< 90s && < 15 句` 防碎片化门禁；修复 `cast/import` 与 `engine.importCharacters` 误劫持无关活跃剧名，补齐 `cinema.ts` 传递改写、占位标题过滤与 `bindDramaAlias` 边界；`server` `typecheck` 0 错误，三组测试 **63/63 pass**，`cinema_section.dart` `flutter analyze` 0 问题。
 - **2026-12-30（T3.4 拆分复核 + 沉浸播放页窄屏溢出修复）**：修复 `music_now_playing_page.dart` 窄屏 `AppBar` 溢出；`flutter analyze --no-pub` 0 error / 0 warning（仅 Flutter 3.50 `material.dart` 弃用 info），全量 `flutter test --no-pub` **256/256 pass**。
