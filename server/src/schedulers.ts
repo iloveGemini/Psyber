@@ -2436,6 +2436,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
   let cinemaWakeInFlight = false;
   let lastCinemaProactiveWakeMs = 0;
   let cinemaSilentDebounceUntilMs = 0;
+  let consecutiveSilentCinemaWakes = 0;
   let cinemaProactiveErrorBackoffUntilMs = 0;
   let lastEvaluatedCinemaRelayWatermark = 0;
   let consecutiveUnansweredCinemaWakes = 0;
@@ -2447,6 +2448,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     if (nextId !== lastCinemaSessionIdForWake) {
       lastCinemaSessionIdForWake = nextId;
       consecutiveUnansweredCinemaWakes = 0;
+      consecutiveSilentCinemaWakes = 0;
       lastCinemaProactiveWakeMs = 0;
       cinemaSilentDebounceUntilMs = 0;
       cinemaProactiveErrorBackoffUntilMs = 0;
@@ -2552,6 +2554,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
         if (wakeOutcome.replied) {
           if (sameSession) {
             lastCinemaProactiveWakeMs = clock.now();
+            consecutiveSilentCinemaWakes = 0;
             cinemaSilentDebounceUntilMs = 0;
             cinemaProactiveErrorBackoffUntilMs = 0;
             lastEvaluatedCinemaRelayWatermark = Math.max(
@@ -2569,8 +2572,11 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
         }
         if (wakeOutcome.ok && wakeOutcome.silent) {
           if (sameSession) {
-            // 主动选择沉默不打扰时，不吃满完整 proactiveCooldownMin，仅设 30s 极短防抖并等待下一批新节奏水位
-            cinemaSilentDebounceUntilMs = clock.now() + Math.min(30_000, cooldownMs);
+            // 连续主动选择沉默时采用阶梯退避：首轮 90s 轻量防抖，连续第 2 次起退回完整 proactiveCooldownMin，避免短时间反复空唤醒
+            consecutiveSilentCinemaWakes += 1;
+            const silentDebounceMs =
+              consecutiveSilentCinemaWakes === 1 ? Math.min(90_000, cooldownMs) : cooldownMs;
+            cinemaSilentDebounceUntilMs = clock.now() + silentDebounceMs;
             cinemaProactiveErrorBackoffUntilMs = 0;
             lastEvaluatedCinemaRelayWatermark = Math.max(
               lastEvaluatedCinemaRelayWatermark,
@@ -2725,6 +2731,8 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     userMessageSeq += 1;
     consecutiveUnansweredWakes = 0;
     consecutiveUnansweredCinemaWakes = 0;
+    consecutiveSilentCinemaWakes = 0;
+    cinemaSilentDebounceUntilMs = 0;
     lastProactiveUnanswered = false;
     const msgNow = clock.now();
     scheduleStore.clearPendingNotifications();

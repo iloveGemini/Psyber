@@ -293,7 +293,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         audioRewindEnabled: true,
         relayEnabled: true,
         relayPollIntervalSec: 10,
-        relayGridFrames: 9,
+        relayGridFrames: 12,
         relayThreshold: 75,
         relayMaxChars: 3600,
         proactiveCommentEnabled: false,
@@ -1196,17 +1196,33 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(wakeImageCounts[0]).toBe(1); // 临时带当前四宫格图
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(3);
 
-      // 5. [SILENT] 仅触发 30s 短防抖（不吃满完整 proactiveCooldownMin），10s 内拦截为 silent_debounce
+      // 5. 首轮 [SILENT] 触发 90s 轻量防抖（不吃满完整 5m 冷却）：60s 时拦截为 silent_debounce
       subtitlesBuffered = 80;
-      clock.advance(10_000);
+      clock.advance(60_000);
       const debounceTick = await rt.tickCinemaRelay();
       expect(debounceTick.relay.action).toBe("harvested");
       expect(debounceTick.proactiveWake).toBe("blocked");
       expect(debounceTick.blockReason).toBe("silent_debounce");
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(4);
 
-      // 6. 过 30s 短防抖后模型真正开口 -> 按水位线清空未消费计数，但已落库的 cinema_relay 仍留在历史中防失忆
-      clock.advance(60_000);
+      // 5b. 跨过 90s 防抖后连续第 2 次 [SILENT] -> 升级为完整 proactiveCooldownMin（5m）退避：120s 时仍拦截为 silent_debounce
+      clock.advance(31_000);
+      nextWakeReply = "[SILENT]";
+      subtitlesBuffered = 80;
+      progress = "21:00 / 45:00";
+      const secondSilentTick = await rt.tickCinemaRelay();
+      expect(secondSilentTick.relay.action).toBe("harvested");
+      expect(secondSilentTick.proactiveWake).toBe("silent");
+
+      clock.advance(120_000);
+      subtitlesBuffered = 80;
+      const fullBackoffTick = await rt.tickCinemaRelay();
+      expect(fullBackoffTick.relay.action).toBe("harvested");
+      expect(fullBackoffTick.proactiveWake).toBe("blocked");
+      expect(fullBackoffTick.blockReason).toBe("silent_debounce");
+
+      // 6. 跨过完整 5m 退避后模型真正开口 -> 按水位线清空未消费计数并重置连续沉默计数，但已落库的 cinema_relay 仍留在历史中防失忆
+      clock.advance(200_000);
       nextWakeReply = "这段反转也太突然了吧，主角居然早有准备。";
       subtitlesBuffered = 80;
       progress = "24:00 / 45:00";
@@ -1242,7 +1258,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         }>;
       };
       const wakeTriggers = histAfterWakeJson.items.filter((i) => i.kind === "wake_trigger");
-      expect(wakeTriggers.length).toBe(2);
+      expect(wakeTriggers.length).toBe(3);
       for (const wt of wakeTriggers) {
         expect(wt.cinemaSnapshot).toBeDefined();
         expect(wt.cinemaSnapshot?.title).toBe("搭话测试剧");
@@ -4939,13 +4955,51 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(waitRes.action).toBe("below_threshold");
       expect(pullCalls).toBe(0);
 
-      // 3. 台词停顿 >= 2.5 秒 -> 踩中视觉九宫格满格气口立即收割，且后台 digest 收到全部 2 张分镜图（P2-4）
+      // 3. 台词停顿 >= 2.5 秒 -> 踩中视觉满格气口立即收割，且后台 digest 收到全部 2 张分镜图（P2-4）
       healthPayload = { ...healthPayload, seconds_since_last_sub: 3.0 };
       const gridRes = await rt.cinema.harvestRelayIfNeeded();
       expect(gridRes.action).toBe("harvested");
       expect(gridRes.triggerReason).toBe("grid_full");
       expect(pullCalls).toBe(1);
       expect(digestImageCounts[0]).toBe(2);
+
+      // 3b. 防碎片化门禁：距上次收割不足 90s 且台词 < 15 句时，普通满格（9 帧）先暂缓
+      clock.advance(30_000);
+      healthPayload = {
+        ...healthPayload,
+        unpulled_keyframes: 9,
+        unpulled_scene_frames: 9,
+        subtitles_buffered: 8,
+        seconds_since_last_sub: 3.0,
+      };
+      const antiFragWaitRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(antiFragWaitRes.action).toBe("below_threshold");
+      expect(pullCalls).toBe(1);
+
+      // 3c. 即使不足 90s 且少台词，新场景帧达到硬溢出余量（relayGridFrames + 3 = 12）仍放行 grid_full
+      healthPayload = {
+        ...healthPayload,
+        unpulled_keyframes: 12,
+        unpulled_scene_frames: 12,
+      };
+      const overflowGridRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(overflowGridRes.action).toBe("harvested");
+      expect(overflowGridRes.triggerReason).toBe("grid_full");
+      expect(pullCalls).toBe(2);
+
+      // 3d. 跨过 90s 后，即使台词仍 < 15 句，普通满格（9 帧）正常收割
+      clock.advance(95_000);
+      healthPayload = {
+        ...healthPayload,
+        unpulled_keyframes: 9,
+        unpulled_scene_frames: 9,
+        subtitles_buffered: 8,
+        seconds_since_last_sub: 3.0,
+      };
+      const after90sGridRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(after90sGridRes.action).toBe("harvested");
+      expect(after90sGridRes.triggerReason).toBe("grid_full");
+      expect(pullCalls).toBe(3);
 
       // 4. 室内戏画面未满 9 帧（仅 3 帧），但台词已达软门槛（>=41）且安静 >= 5s -> 走 dialogue_pause 自然收口
       healthPayload = {
@@ -4960,7 +5014,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       const pauseRes = await rt.cinema.harvestRelayIfNeeded();
       expect(pauseRes.action).toBe("harvested");
       expect(pauseRes.triggerReason).toBe("dialogue_pause");
-      expect(pullCalls).toBe(2);
+      expect(pullCalls).toBe(4);
 
       // 5. 聊天拉取拆成 2 张图（12 格）：两张图均进入 images[]、snapshot.gridMediaUrls、动态主链路提示词（P1-1）与当轮 turnDigest（P2-4）
       const turnCtx = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: true });

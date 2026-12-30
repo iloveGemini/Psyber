@@ -24,6 +24,7 @@ export class CinemaRelayController {
   private relaySessionId: string | null = null;
   private relayDramaName = "";
   private relaySeq = 0;
+  private lastRelayHarvestMs = 0;
   /** 自上次对话/主动搭话确认以来已落库的新接力段计数与近期摘要（用于 Layer 2 主动搭话水位与伴看卡展示；旧段正文自动裁剪防挂机内存增长） */
   pendingRelaySegments: CinemaPendingRelaySegment[] = [];
 
@@ -44,6 +45,7 @@ export class CinemaRelayController {
   resetRelayState(sessionId: string | null = null, dramaName = ""): void {
     this.relaySessionId = sessionId;
     this.relayDramaName = dramaName.trim();
+    this.lastRelayHarvestMs = 0;
     this.pendingRelaySegments = [];
   }
 
@@ -336,15 +338,23 @@ export class CinemaRelayController {
           : null;
       const lastEventWasSceneCut = health.last_event_was_scene_cut === true;
 
+      const checkNowMs = this.host.deps.clock.now();
+      const sinceLastHarvestMs =
+        this.lastRelayHarvestMs > 0 ? checkNowMs - this.lastRelayHarvestMs : Infinity;
+      // 防快剪/综艺把接力切得过碎：距上次收割不足 90 秒且累计台词不足 15 句时，
+      // 仅允许视觉帧达到硬溢出余量（relayGridFrames + 3）才触发 grid_full，其余稍候凑足一段更完整的画面与台词
+      const tooSoonAndSparse = sinceLastHarvestMs < 90_000 && buffered < 15;
+
       // 三轨自然节奏收割条件：
-      // 1. 视觉满格主轨（贴合电影剪辑节奏）：未拉取的新场景锚点帧（真切镜/画面字卡）达到 relayGridFrames（默认 9 帧）；
-      //    若正值连续对白（< 2.5s）且尚未达 relayGridFrames + 3，则稍候句间停顿避免半句话拦腰截断
+      // 1. 视觉满格主轨（贴合电影剪辑节奏）：未拉取的新场景锚点帧（真切镜/画面字卡）达到 relayGridFrames（默认 12 帧）；
+      //    若正值连续对白（< 2.5s）或距上次收割不足 90s 且台词稀少（< 15 句），且尚未达 relayGridFrames + 3，则稍候避免切碎
       const gridFullReady =
         unpulledSceneFrames >= cfg.relayGridFrames &&
         (unpulledSceneFrames >= cfg.relayGridFrames + 3 ||
-          lastEventWasSceneCut ||
-          secondsSinceLastSub === null ||
-          secondsSinceLastSub >= 2.5);
+          (!tooSoonAndSparse &&
+            (lastEventWasSceneCut ||
+              secondsSinceLastSub === null ||
+              secondsSinceLastSub >= 2.5)));
       // 2. 对白密集 + 自然气口（防室内话痨戏半天不切大场景）：达到软门槛且遇切场或对白留白 >= 5s
       const dialogueSoftMin = Math.max(25, Math.floor(cfg.relayThreshold * 0.55));
       const dialoguePauseReady =
@@ -560,6 +570,7 @@ export class CinemaRelayController {
       }
 
       const nowMs = this.host.deps.clock.now();
+      this.lastRelayHarvestMs = nowMs;
       let relayEventId: string | undefined;
       let seq: number | undefined;
       if (isSolo) {

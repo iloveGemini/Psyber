@@ -121,7 +121,7 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
                 style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
                 decoration: const InputDecoration(
                   labelText: '分镜节奏（攒满多少帧发一次，4..18）',
-                  hintText: '9',
+                  hintText: '12',
                 ),
               ),
               const SizedBox(height: 10),
