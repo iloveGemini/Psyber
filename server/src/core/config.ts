@@ -69,7 +69,7 @@ export interface RecallColdConfig {
 }
 
 /** 经验卡（`lessons/`）两段式召回与生命周期配置（Spec 14 §4 & §7.1） */
-export type RecallLessonsDeliveryMode = "hint_only" | "hybrid" | "legacy_dynamic";
+export type RecallLessonsDeliveryMode = "hint_only" | "hybrid";
 
 /** 与 `server/src/memory/lesson_slots.ts` 单一真相源保持一致（core 层不反向依赖 memory 层，测试校验相等） */
 const VALID_LESSON_MOOD_VALUES = new Set(["low", "irritated", "anxious", "tired", "unwell"]);
@@ -85,8 +85,7 @@ export interface RecallLessonsConfig {
   /**
    * 经验卡递送策略（默认 `"hint_only"`；实跑 `bun run eval:lesson-slots` 完成 §3.3 精确率 ≥ 0.9 验收后再切换 `"hybrid"`）：
    * - `"hint_only"`：全部命中均以极简 `<lesson_hints>` 索引行注入 Dynamic Tail，由 Psyber 按需主动 `read` 固化进当前会话历史；
-   * - `"hybrid"`：高置信结构化槽位或显式活动命中静默固化进 Segment 2 `<pinned_lesson>`（每轮最多 2 张，零额外往返、UI 严格隐藏），边界命中走 `<lesson_hints>`；
-   * - `"legacy_dynamic"`：退回旧版行为，随普通 `<recalled_memories>` 整篇注入 Dynamic Tail。
+   * - `"hybrid"`：高置信结构化槽位或显式活动命中静默固化进 Segment 2 `<pinned_lesson>`（每轮最多 2 张，零额外往返、UI 严格隐藏），边界命中走 `<lesson_hints>`。
    */
   deliveryMode: RecallLessonsDeliveryMode;
   /** 混合模式下高置信静默固化进 Segment 2 的相关性门槛（0..1，默认 0.65；调高更保守、调低更容易自动固化） */
@@ -149,7 +148,7 @@ export interface RecallConfig {
   multiHop?: RecallMultiHopConfig;
   /** 高敏私密记忆区（memory/sensitive/）的外部向量隔离与高门槛召回策略 */
   sensitive?: RecallSensitiveConfig;
-  /** 有效冷记忆（warmth: cold、历史 faded/resolved/archived 及超 90 天自然降温的 episodes/）的点名直击门槛与配额 */
+  /** 有效冷记忆（warmth: cold、索引层到期 faded 及超 90 天自然降温的 episodes/）的点名直击门槛与配额 */
   cold?: RecallColdConfig;
   /** 历史原话证据补充轨配置（弥补记忆卡片有损压缩遗漏的原话与归属细节，需 Decision 裁判把关） */
   verbatim?: RecallVerbatimConfig;
@@ -255,7 +254,7 @@ export function mergeRecallConfig(
   const bLessons = isPlainRecord(b?.lessons) ? b!.lessons : undefined;
   const pLessons = isPlainRecord(p?.lessons) ? p!.lessons : undefined;
   const isDeliveryMode = (v: unknown): v is RecallLessonsDeliveryMode =>
-    v === "hint_only" || v === "hybrid" || v === "legacy_dynamic";
+    v === "hint_only" || v === "hybrid";
   const pickEnumAllowlist = (
     baseVal: unknown,
     patchVal: unknown,
@@ -1419,26 +1418,10 @@ export function mergeMemoryMcpConfig(
  * 内置观影伴看插件（cinema）桥接配置（集中维护于 <dataDir>/config.json 的 cinema 节点）。
  */
 export interface CinemaConfig {
-  /** 本地伴看采集服务基础地址（如 cowatch serve 的 http://127.0.0.1:18765）；留空表示不主动拉取外部采集源 */
-  bridgeUrl: string;
-  /** 单次向采集服务拉取 /pull 或转发工具的超时阈值（单位：毫秒，默认 2500；调小更快降级为纯文字聊天，调大容忍首次四宫格拼图） */
+  /** 单次向进程内采集引擎拉取 /pull 或转发工具的超时阈值（单位：毫秒，默认 2500；调小更快降级为纯文字聊天，调大容忍首次动态拼图） */
   timeoutMs: number;
-  /** 在 Psyber 开启/结束观影时是否自动联动采集服务的 /resume 与 /pause 休眠采集（默认 true） */
+  /** 在 Psyber 开启/结束观影时是否自动联动采集引擎的 /resume 与 /pause 休眠采集（默认 true） */
   syncPauseResume: boolean;
-  /** 当 bridgeUrl 指向本机且采集服务未运行时，是否在开启伴看时自动拉起本地采集子进程（默认 true） */
-  autoStart: boolean;
-  /** 自动拉起本地采集服务的命令名或路径（默认 "cowatch"；留空 cwd 时会自动探测主仓内置 cowatch/ 目录及虚拟环境，支持 ~/...） */
-  command: string;
-  /** 自动拉起本地采集服务的命令行参数（默认 ["serve"]；如走 python 模块入口可设 ["-u", "-m", "cowatch.cli", "serve"]） */
-  args: string[];
-  /** 可选：启动命令的工作目录（支持 ~/...；留空且 command 为 "cowatch" 时优先自动使用主仓内置 cowatch/ 目录） */
-  cwd?: string;
-  /** 可选：附加给采集子进程的环境变量（默认按 bridgeUrl 注入 COWATCH_HOST/COWATCH_PORT，且未显式指定时自动注入 COWATCH_DATA_DIR=<dataDir>/cowatch，此处显式字段优先） */
-  env?: Record<string, string>;
-  /** 自动拉起后轮询等待 /health 就绪的超时上限（单位：毫秒，默认 8000，范围 1000..30000；调小更快降级，调大容忍冷启动较慢） */
-  startTimeoutMs: number;
-  /** 结束伴看或超时自动结束时，是否关闭由 Psyber 自动拉起的采集子进程（默认 true；false 时仅发 /pause 休眠保留热进程，绝不误杀外部手动启动进程） */
-  stopOnEnd: boolean;
   /** 伴看期间是否默认开启 60 秒内存音频环形缓存与音频回溯（默认 true；关闭后 cowatch 停止缓存、隐藏伴看回溯按钮且 cinema.get_frame_at 不再附加音频） */
   audioRewindEnabled: boolean;
   /** 观影活跃期间是否启用防溢出静默接力缓冲（默认 true；在 cowatch 队列满 100 句前自动收割纯文字时间轴，长时间不说话也不丢剧情） */
@@ -1688,14 +1671,8 @@ export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubCon
 }
 
 export const DEFAULT_CINEMA_CONFIG: CinemaConfig = {
-  bridgeUrl: "http://127.0.0.1:18765",
   timeoutMs: 2500,
   syncPauseResume: true,
-  autoStart: true,
-  command: "cowatch",
-  args: ["serve"],
-  startTimeoutMs: 8000,
-  stopOnEnd: true,
   audioRewindEnabled: true,
   relayEnabled: true,
   relayPollIntervalSec: 10,
@@ -1706,46 +1683,14 @@ export const DEFAULT_CINEMA_CONFIG: CinemaConfig = {
   proactiveCooldownMin: 2,
 };
 
-function sanitizeCinemaArgs(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  return raw
-    .filter((item): item is string => typeof item === "string")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-}
-
-function sanitizeCinemaEnv(raw: unknown): Record<string, string> | undefined {
-  if (!isPlainRecord(raw)) return undefined;
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    const key = k.trim();
-    if (!key || typeof v !== "string") continue;
-    out[key] = v;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
 export function mergeCinemaConfig(
   base?: Partial<CinemaConfig>,
   patch?: Partial<CinemaConfig>,
 ): CinemaConfig {
   const b = isPlainRecord(base) ? (base as Partial<CinemaConfig>) : undefined;
   const p = isPlainRecord(patch) ? (patch as Partial<CinemaConfig>) : undefined;
-  const rawUrl =
-    typeof p?.bridgeUrl === "string"
-      ? p.bridgeUrl.trim()
-      : typeof b?.bridgeUrl === "string"
-        ? b.bridgeUrl.trim()
-        : DEFAULT_CINEMA_CONFIG.bridgeUrl;
-  const bridgeUrl = rawUrl.replace(/\/+$/, "");
   const rawTimeout = pickFinite(b?.timeoutMs, p?.timeoutMs, DEFAULT_CINEMA_CONFIG.timeoutMs);
   const timeoutMs = Math.max(500, Math.min(15_000, Math.floor(rawTimeout)));
-  const rawStartTimeout = pickFinite(
-    b?.startTimeoutMs,
-    p?.startTimeoutMs,
-    DEFAULT_CINEMA_CONFIG.startTimeoutMs,
-  );
-  const startTimeoutMs = Math.max(1000, Math.min(30_000, Math.floor(rawStartTimeout)));
   const relayPollIntervalSec = Math.max(
     5,
     Math.min(
@@ -1781,40 +1726,13 @@ export function mergeCinemaConfig(
       Math.floor(pickFinite(b?.proactiveCooldownMin, p?.proactiveCooldownMin, DEFAULT_CINEMA_CONFIG.proactiveCooldownMin)),
     ),
   );
-  const command =
-    typeof p?.command === "string"
-      ? p.command.trim()
-      : typeof b?.command === "string"
-        ? b.command.trim()
-        : DEFAULT_CINEMA_CONFIG.command;
-  const args =
-    sanitizeCinemaArgs(p?.args) ??
-    sanitizeCinemaArgs(b?.args) ??
-    [...DEFAULT_CINEMA_CONFIG.args];
-  const cwd =
-    p && Object.prototype.hasOwnProperty.call(p, "cwd")
-      ? (typeof p.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : undefined)
-      : (typeof b?.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined);
-  const env =
-    p && Object.prototype.hasOwnProperty.call(p, "env")
-      ? sanitizeCinemaEnv(p.env)
-      : sanitizeCinemaEnv(b?.env);
-
   return {
-    bridgeUrl,
     timeoutMs,
     syncPauseResume: pickBool(
       b?.syncPauseResume,
       p?.syncPauseResume,
       DEFAULT_CINEMA_CONFIG.syncPauseResume,
     ),
-    autoStart: pickBool(b?.autoStart, p?.autoStart, DEFAULT_CINEMA_CONFIG.autoStart),
-    command,
-    args,
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(env !== undefined ? { env } : {}),
-    startTimeoutMs,
-    stopOnEnd: pickBool(b?.stopOnEnd, p?.stopOnEnd, DEFAULT_CINEMA_CONFIG.stopOnEnd),
     audioRewindEnabled: pickBool(
       b?.audioRewindEnabled,
       p?.audioRewindEnabled,

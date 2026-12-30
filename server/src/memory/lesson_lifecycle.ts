@@ -131,7 +131,7 @@ export function extractLessonReadFromToolResultEvent(
   const rawToolName = typeof meta.toolName === "string" ? meta.toolName.trim() : "";
   let isReadTool = rawToolName === "read";
   let readArgs: unknown = meta.arguments;
-  if (!isReadTool && (rawToolName === "tool_call" || rawToolName === "call_tool")) {
+  if (!isReadTool && rawToolName === "tool_call") {
     const wrapper = asRecord(meta.arguments);
     if (wrapper && wrapper.name === "read") {
       isReadTool = true;

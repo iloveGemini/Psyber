@@ -130,7 +130,7 @@
      - **多厂商 API 角色交替安全**：回放组装 Segment 2 时，严禁产生连续两条同 role 消息或非法的中间 `system` 消息——统一合并渲染为**紧邻该轮 `user` 消息的受保护内部前缀块**（`<pinned_lesson path="lessons/...">...</pinned_lesson>`），在 Anthropic / OpenAI / Gemini 所有协议下 100% 合法且保 Append-Only 前缀缓存稳定；
      - **严格隐藏（守住 NG-4）**：Flutter 聊天列表接口、历史导出、搬家 `replay` 与 `verbatim` 原话检索一律过滤 `lesson_pin` 内部事件，界面零气泡、零“正在读取 lessons/xxx”提示。
 3. **离线回放对比验证**：
-   - 配置项 `recall.lessons.deliveryMode` 支持 `"hint_only"`（Slice 2 默认）/ `"hybrid"`（Slice 3 接通情境后切换并对比）/ `"legacy_dynamic"` 三档；Slice 3 落地时通过离线回放评测对比 `"hybrid"` 与 `"hint_only"` 在强/弱模型上的命中率、额外延迟与工具调用噪音，再敲定长期默认值。
+   - 配置项 `recall.lessons.deliveryMode` 支持 `"hint_only"`（Slice 2 默认）/ `"hybrid"`（Slice 3 接通情境后切换并对比）两档；Slice 3 落地时通过离线回放评测对比 `"hybrid"` 与 `"hint_only"` 在强/弱模型上的命中率、额外延迟与工具调用噪音，再敲定长期默认值。
 
 ### 4.2 会话级已读/已固化排除、失效重提与未读退避
 
@@ -257,7 +257,7 @@ export interface RecallSituationContext {
 
 | 参数路径 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `recall.lessons.deliveryMode` | `"hint_only"`（Slice 3 后切 `"hybrid"`） | `"hint_only"`（仅 `<lesson_hints>` + 主动 `read`）/ `"hybrid"`（高置信 `lesson_pin` + 边界 `<lesson_hints>`）/ `"legacy_dynamic"` |
+| `recall.lessons.deliveryMode` | `"hint_only"`（Slice 3 后切 `"hybrid"`） | `"hint_only"`（仅 `<lesson_hints>` + 主动 `read`）/ `"hybrid"`（高置信 `lesson_pin` + 边界 `<lesson_hints>`） |
 | `recall.lessons.directPinThreshold` | `0.65` | 混合模式下高置信静默固化进 Segment 2 的分数门槛 |
 | `recall.lessons.unreadBackoffMin` | `30` | 同情境连续 2 次 `<lesson_hints>` 未被 `read` 后的退避分钟数 |
 | `perception.habit.enabled` | `false` | 0-token 本地作息/互动习惯基线开关（强绑定 `perception.enabled`） |

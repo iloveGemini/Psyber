@@ -61,7 +61,9 @@ describe("Tier 3 memory_schema 规范查阅工具与写卡轻提醒", () => {
       );
       expect(res.ok).toBe(true);
       expect(res.output).toContain("[[短标题]]");
-      expect(res.output).toContain("archived");
+      expect(res.output).toContain("faded");
+      expect(res.output).not.toContain("archived");
+      expect(res.output).not.toContain("resolved");
       expect(res.output).toContain("REGISTRY.yaml");
       expect(res.output).toContain("favorite/[quotes]");
     } finally {

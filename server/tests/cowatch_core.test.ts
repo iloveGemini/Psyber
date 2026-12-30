@@ -31,6 +31,7 @@ import {
   resolveHelperBin,
 } from "../src/extensions/cinema/cowatch/helper_client.ts";
 import { InProcessCoWatchBridge } from "../src/extensions/cinema/cowatch/in_process_bridge.ts";
+import { createFakeInProcessBridge } from "./helpers/fake_cowatch_bridge.ts";
 import {
   DramaSwitchGuard,
   ProgressTracker,
@@ -648,7 +649,7 @@ for await (const chunk of Bun.stdin.stream()) {
     });
 
     const status = await plugin.probeBridgeStatus();
-    expect(status.bridgeUrl).toBe("in-process");
+    expect(status.configured).toBe(true);
     expect(status.reachable).toBe(true);
     expect(status.managedByServer).toBe(true);
     expect(status.health?.active_drama).toBe("护心");
@@ -656,7 +657,7 @@ for await (const chunk of Bun.stdin.stream()) {
     const started = await plugin.start({ title: "护心" });
     expect(started.ok).toBe(true);
     if (!started.ok) throw new Error("expected start ok");
-    expect(started.bridge.bridgeUrl).toBe("in-process");
+    expect(started.bridge.configured).toBe(true);
     expect(started.bridge.reachable).toBe(true);
 
     // Pull context directly in-process (zero HTTP)
@@ -937,10 +938,6 @@ for await (const chunk of Bun.stdin.stream()) {
     runMigrations(db, clock.now());
     const events = new EventStore(db, clock);
     const config = await loadOrCreateConfig(tmp, clock.now());
-    if (config.cinema) {
-      config.cinema.bridgeUrl = "http://127.0.0.1:18765";
-      config.cinema.autoStart = false;
-    }
     const plugin = new CinemaActivityPlugin({
       db,
       events,
@@ -950,24 +947,26 @@ for await (const chunk of Bun.stdin.stream()) {
       getActiveSessionId: () => "sess_canonical",
       allowAutoSpawn: false,
       resolveCanonicalDrama: (raw) => (raw.includes("The World of Love") ? "世界的主人" : null),
-      fetchImpl: (async (input: URL | RequestInfo) => {
-        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-        if (u.pathname === "/health") {
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              cowatch: true,
-              active_drama: "The World of Love",
-              progress: "05:10",
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        if (u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        }
-        return new Response("not found", { status: 404 });
-      }) as typeof fetch,
+      inProcessBridge: createFakeInProcessBridge({
+        fetchImpl: (async (input: URL | RequestInfo) => {
+          const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+          if (u.pathname === "/health") {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                cowatch: true,
+                active_drama: "The World of Love",
+                progress: "05:10",
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      }),
     });
     const started = await plugin.start();
     expect(started.ok).toBe(true);
@@ -1059,10 +1058,6 @@ for await (const chunk of Bun.stdin.stream()) {
     runMigrations(db, clock.now());
     const events = new EventStore(db, clock);
     const config = await loadOrCreateConfig(tmp, clock.now());
-    if (config.cinema) {
-      config.cinema.bridgeUrl = "http://127.0.0.1:18765";
-      config.cinema.autoStart = false;
-    }
     let hasWindow = false;
     let bridgeDrama = "旧剧";
     let bridgeEp = "旧剧 第9集";
@@ -1077,38 +1072,40 @@ for await (const chunk of Bun.stdin.stream()) {
       getConfig: () => config,
       getActiveSessionId: () => "sess_nowin",
       allowAutoSpawn: false,
-      fetchImpl: (async (input: URL | RequestInfo) => {
-        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-        if (u.pathname === "/health") {
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              cowatch: true,
-              has_window: hasWindow,
-              active_drama: bridgeDrama,
-              episode_title: bridgeEp,
-              progress: hasWindow ? "00:10" : "",
-              subtitles_buffered: 0,
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        if (u.pathname === "/api/characters") {
-          charQueryCount += 1;
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              drama: u.searchParams.get("drama") || bridgeDrama,
-              characters: bridgeChars,
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        if (u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        }
-        return new Response("not found", { status: 404 });
-      }) as typeof fetch,
+      inProcessBridge: createFakeInProcessBridge({
+        fetchImpl: (async (input: URL | RequestInfo) => {
+          const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+          if (u.pathname === "/health") {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                cowatch: true,
+                has_window: hasWindow,
+                active_drama: bridgeDrama,
+                episode_title: bridgeEp,
+                progress: hasWindow ? "00:10" : "",
+                subtitles_buffered: 0,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.pathname === "/api/characters") {
+            charQueryCount += 1;
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                drama: u.searchParams.get("drama") || bridgeDrama,
+                characters: bridgeChars,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      }),
     });
 
     // 会话未开启且无窗口时，listCharacters 返回空且不打 /api/characters
@@ -1260,10 +1257,10 @@ for await (const chunk of Bun.stdin.stream()) {
     const cleared = (plugin as unknown as {
       syncBridgeHealthIntoSession: (
         s: typeof active,
-        b: { bridgeUrl: string; reachable: boolean; managedByServer: boolean; health: Record<string, unknown> },
+        b: { configured: boolean; reachable: boolean; managedByServer: boolean; health: Record<string, unknown> },
       ) => typeof active | null;
     }).syncBridgeHealthIntoSession(active, {
-      bridgeUrl: "in-process",
+      configured: true,
       reachable: true,
       managedByServer: true,
       health: {

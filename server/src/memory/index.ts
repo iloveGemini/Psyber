@@ -724,7 +724,7 @@ export class MemoryIndex {
          FROM card_links l
          JOIN card_index s ON s.path = l.src_path
          WHERE s.space IN ('core', 'self', 'user', 'favorite', 'lessons')
-           AND s.status NOT IN ('obsolete', 'resolved', 'archived', 'faded')
+           AND s.status NOT IN ('obsolete', 'faded')
            AND COALESCE(s.warmth, 'warm') != 'cold'`,
       )
       .all() as Array<{ link_kind: string; target_ref: string }>;

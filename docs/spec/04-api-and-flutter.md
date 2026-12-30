@@ -191,7 +191,7 @@ export interface SanitizedSettings {
 | `POST /api/v1/recall/feedback` | `{ "turnId": string, "cardPath"?: string, "verdict": "useful"\|"noisy"\|"missed", "note"?: string }` | `{ "id": number, "ok": true }`（`useful`/`noisy` 必填 `cardPath`） |
 | `GET /api/v1/recall/stats` | 无 | `{ "total": number, "useful": number, "noisy": number, "missed": number, "precision": number \| null, "byTrack": Record<string, { "hits": number, "useful": number, "noisy": number }> }` |
 | `GET /api/v1/drawer` | 无 | `{ "items": Array<{ "id": string, "title": string, "createdAt": number, "updatedAt": number, "peeked": boolean, "lastPeekedAt"?: number }> }`（**绝不返回正文**；随 [Spec 09](09-desk-and-drawer.md) 演进为 `GET /api/v1/drawer/resident` + `/api/v1/drawer/mine/*` + `/api/v1/drawer/requests/*`） |
-| `POST /api/v1/drawer/:id/open` | — | **已随 [Spec 09](09-desk-and-drawer.md) Phase 2 退役**，统一返回 `410 DRAWER_DIRECT_OPEN_RETIRED`，改由 `/api/v1/drawer/requests` 双向查阅请求替代 |
+| `POST /api/v1/drawer/:id/open` | — | **已移除**（原 [Spec 09](09-desk-and-drawer.md) Phase 2 退役过渡桩已清理），改由 `/api/v1/drawer/requests` 双向查阅请求替代 |
 | `GET /api/v1/activities` | `?probe=0` 可选 | `{ "activeSession": ActivitySessionView \| null, "spaces": [], "cinema"?: CinemaBridgeStatus }` |
 | `POST /api/v1/media` | `multipart/form-data`（字段 `file`，上限 `20 MB`） | `{ "hash": string, "url": string, "mimeType": string, "size": number }`；超 `20 MB` 返 `413 PAYLOAD_TOO_LARGE` |
 | `GET /api/v1/media/:hash` | 无（支持 `If-None-Match`） | 二进制流 + `ETag` + `Cache-Control: public, max-age=31536000, immutable` + `X-Content-Type-Options: nosniff`；已淘汰临时观影帧返 `410 GONE` |

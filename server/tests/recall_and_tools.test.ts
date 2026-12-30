@@ -820,7 +820,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     });
     expect(badPatchRes.status).toBe(400);
 
-    // 历史废弃字段（rerankTimeoutMs / hybridFtsWithEmbedding / llm.slots.reranker）静默忽略不报 400
+    // 历史废弃字段（rerankTimeoutMs / hybridFtsWithEmbedding）静默忽略不报 400
     const legacyPatchRes = await app.request("/api/v1/settings", {
       method: "PATCH",
       headers: {
@@ -829,11 +829,9 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
       },
       body: JSON.stringify({
         recall: { rerankTimeoutMs: -1, hybridFtsWithEmbedding: true },
-        llm: { slots: { reranker: { provider: "sf", model: "Qwen/Qwen3-Reranker-8B" } } },
       }),
     });
     expect(legacyPatchRes.status).toBe(200);
-    expect((ctx.config.llm?.slots as Record<string, unknown> | undefined)?.reranker).toBeUndefined();
 
     const okPatchRes = await app.request("/api/v1/settings", {
       method: "PATCH",

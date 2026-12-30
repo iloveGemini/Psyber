@@ -3,7 +3,6 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Clock } from "../../core/clock.ts";
-import { readLegacySealedDrawerEntry } from "../../core/legacy_sealed.ts";
 import { ulid } from "../../core/ulid.ts";
 import type { EventStore } from "../../store/events.ts";
 import { resolveRealPathSafe } from "../bash.ts";
@@ -414,7 +413,6 @@ export interface SpaceServiceDeps {
   db: Database;
   events: EventStore;
   clock: Clock;
-  getInstanceId: () => string;
   /** 当用户在共享书桌新建/粘便利贴/编辑文件时触发（供可选「同屋在场感」记录极轻屋内动态） */
   onUserDeskActivity?: (info: { pinned?: boolean; title?: string }) => void;
 }
@@ -430,7 +428,6 @@ export class SpaceService {
   readonly userNotesDir: string;
   private readonly tmpDir: string;
   private readonly trashDeskDir: string;
-  private readonly legacyBackupDir: string;
 
   constructor(private readonly deps: SpaceServiceDeps) {
     this.deskDir = path.join(deps.dataDir, "desk");
@@ -439,7 +436,6 @@ export class SpaceService {
     this.userNotesDir = path.join(this.userDrawerDir, "notes");
     this.tmpDir = path.join(deps.dataDir, ".tmp");
     this.trashDeskDir = path.join(deps.dataDir, ".trash", "desk");
-    this.legacyBackupDir = path.join(deps.dataDir, "backups", "legacy-sealed");
   }
 
   async ensureDirs(): Promise<void> {
@@ -449,68 +445,6 @@ export class SpaceService {
       fs.mkdir(this.userNotesDir, { recursive: true }),
       fs.mkdir(this.tmpDir, { recursive: true }),
     ]);
-  }
-
-  /**
-   * 一次性平滑迁移历史 private/*.sealed 为明文 Markdown，原文件移入 backups/legacy-sealed/ 留底。
-   */
-  async migrateLegacySealedDrawer(): Promise<{ migrated: number; skipped: number; failed: number }> {
-    let entries: string[];
-    try {
-      entries = await fs.readdir(this.privateDir);
-    } catch {
-      return { migrated: 0, skipped: 0, failed: 0 };
-    }
-    const sealedFiles = entries.filter((f) => f.endsWith(".sealed"));
-    if (sealedFiles.length === 0) {
-      return { migrated: 0, skipped: 0, failed: 0 };
-    }
-    const instanceId = this.deps.getInstanceId();
-    await fs.mkdir(this.legacyBackupDir, { recursive: true });
-    let migrated = 0;
-    let skipped = 0;
-    let failed = 0;
-    for (const file of sealedFiles) {
-      const id = file.slice(0, -".sealed".length);
-      const srcPath = path.join(this.privateDir, file);
-      const targetMd = path.join(this.privateDir, `${id}.md`);
-      try {
-        let alreadyExists = false;
-        try {
-          await fs.access(targetMd);
-          alreadyExists = true;
-        } catch {
-          alreadyExists = false;
-        }
-        if (alreadyExists) {
-          await fs.rename(srcPath, path.join(this.legacyBackupDir, file));
-          skipped += 1;
-          continue;
-        }
-        const entry = await readLegacySealedDrawerEntry(this.privateDir, id, instanceId);
-        if (!entry) {
-          failed += 1;
-          continue;
-        }
-        const md = serializeSpaceMarkdown(
-          {
-            title: entry.title,
-            kind: "note",
-            author: "resident",
-            created: new Date(entry.createdAt).toISOString(),
-            updated: new Date(entry.updatedAt).toISOString(),
-          },
-          entry.content,
-        );
-        await this.atomicWriteFile(targetMd, md);
-        await fs.rename(srcPath, path.join(this.legacyBackupDir, file));
-        migrated += 1;
-      } catch (err) {
-        console.warn(`[space] 迁移历史封蜡文件失败 (${file}):`, err);
-        failed += 1;
-      }
-    }
-    return { migrated, skipped, failed };
   }
 
   private async atomicWriteFile(absTarget: string, content: string): Promise<void> {

@@ -7,7 +7,7 @@ import { AsyncMutex } from "../core/mutex.ts";
 import { detectSecrets, formatMemorySecretBlockError } from "../core/redact.ts";
 import { sliceTextByLines } from "../core/text.ts";
 import {
-  VALID_CARD_STATUSES,
+  VALID_FRONTMATTER_STATUSES,
   VALID_CARD_WARMTHS,
   effectiveStatus,
   effectiveWarmth,
@@ -368,9 +368,12 @@ export class MemoryTools {
     const nowMs = activeClock.now();
     const parsed = parseCardMarkdown(rel, content, nowMs, activeClock.timeZone, true);
     const rawStatus = parsed.rawFrontmatter.status;
-    if (typeof rawStatus === "string" && !VALID_CARD_STATUSES.has(rawStatus.trim() as CardStatus)) {
+    if (
+      typeof rawStatus === "string" &&
+      !VALID_FRONTMATTER_STATUSES.has(rawStatus.trim() as CardStatus)
+    ) {
       return {
-        error: `非法 status 取值 "${rawStatus}"，合法值为: active | disputed | obsolete（兼容历史值: faded | resolved | archived）`,
+        error: `非法 status 取值 "${rawStatus}"，合法值为: active | disputed | obsolete`,
         note: "",
       };
     }
@@ -585,7 +588,7 @@ export class MemoryTools {
       if (excludeSpaces && excludeSpaces.has(row.space)) continue;
       if (prefix && row.path !== prefix && !row.path.startsWith(prefix + "/")) continue;
       const st = effectiveStatus(row, nowMs);
-      // 默认跳过已废止（obsolete）卡片；有效冷卡（warmth: cold 与历史 faded/resolved/archived）仍保留在字面精查范围内
+      // 默认跳过已废止（obsolete）卡片；有效冷卡（warmth: cold 与索引层 faded）仍保留在字面精查范围内
       if (!includeArchived && isObsoleteStatus(st)) continue;
       candidatePaths.push(row.path);
     }

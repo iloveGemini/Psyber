@@ -254,19 +254,7 @@ export async function resolveSymlinkEntryPathSafe(absPath: string): Promise<stri
 export async function buildBashPolicy(dataDir: string, cfg?: BashToolConfig): Promise<BashPolicy> {
   const realDataDir = await resolveRealPathSafe(dataDir);
   const deskDir = path.join(realDataDir, "desk");
-  const legacyWorkspaceDir = path.join(realDataDir, "workspace");
-  let hasLegacyWorkspace = false;
-  try {
-    const st = await fs.lstat(legacyWorkspaceDir);
-    hasLegacyWorkspace = st.isDirectory();
-  } catch {
-    // 无历史 workspace/ 目录时忽略
-  }
-  const rawAllowed = [
-    deskDir,
-    ...(hasLegacyWorkspace ? [legacyWorkspaceDir] : []),
-    ...(cfg?.allowedDirs ?? []),
-  ];
+  const rawAllowed = [deskDir, ...(cfg?.allowedDirs ?? [])];
   const allowedDirs: string[] = [];
   for (const dir of rawAllowed) {
     if (typeof dir !== "string" || !dir.trim()) continue;

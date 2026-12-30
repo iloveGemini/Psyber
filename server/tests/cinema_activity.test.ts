@@ -11,14 +11,11 @@ import {
   shouldDigestCinemaSnapshot,
 } from "../src/engine/digest.ts";
 import { resolveByokSlot } from "../src/llm/router.ts";
-import {
-  CinemaActivityPlugin,
-  type CinemaManagedProcess,
-  type CinemaProcessSpawner,
-} from "../src/extensions/cinema.ts";
+import { CinemaActivityPlugin } from "../src/extensions/cinema.ts";
 import type { InProcessCoWatchBridge } from "../src/extensions/cinema/cowatch/in_process_bridge.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
+import { createFakeInProcessBridge } from "./helpers/fake_cowatch_bridge.ts";
 
 async function makeTempDir(prefix: string): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -140,11 +137,18 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       },
     };
 
+    let bridgeStops = 0;
     const rt = await bootPsyberRuntime({
       dataDir,
       clock,
       chatModel: mockModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({
+        fetchImpl: mockFetch,
+        stop: () => {
+          bridgeStops += 1;
+        },
+      }),
       startHeartbeatTimer: false,
     });
 
@@ -246,14 +250,14 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(seenHistoryHasLeakedBase64[1]).toBe(false);
       expect(JSON.stringify(rt.events.listHistory({ limit: 20 }).items)).not.toContain(gridB64);
 
-      // 6. 结束观影：联动 /pause 并广播 activity.updated(session=null)
+      // 6. 结束观影：停止进程内采集引擎并广播 activity.updated(session=null)
       const endRes = await rt.app.request("/api/v1/activities/cinema/end", {
         method: "POST",
         headers: { ...makeAuthHeader(token), "content-type": "application/json" },
         body: JSON.stringify({ reason: "user_ended" }),
       });
       expect(endRes.status).toBe(200);
-      expect(bridgeCalls).toContain("/pause");
+      expect(bridgeStops).toBeGreaterThanOrEqual(1);
       expect(rt.cinema.getActiveSession()).toBeNull();
       expect(sseEvents.some((e) => e.event === "activity.updated" && e.data.session === null)).toBe(true);
       unsub();
@@ -263,21 +267,15 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         method: "PATCH",
         headers: { ...makeAuthHeader(token), "content-type": "application/json" },
         body: JSON.stringify({
-          cinema: { bridgeUrl: "http://127.0.0.1:19999", timeoutMs: 3000, syncPauseResume: false },
+          cinema: { timeoutMs: 3000, syncPauseResume: false },
         }),
       });
       expect(settingsPatch.status).toBe(200);
       const settingsJson = (await settingsPatch.json()) as {
         settings: {
           cinema: {
-            bridgeUrl: string;
             timeoutMs: number;
             syncPauseResume: boolean;
-            autoStart: boolean;
-            command: string;
-            args: string[];
-            startTimeoutMs: number;
-            stopOnEnd: boolean;
             audioRewindEnabled: boolean;
             relayEnabled: boolean;
             relayPollIntervalSec: number;
@@ -290,14 +288,8 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         };
       };
       expect(settingsJson.settings.cinema).toEqual({
-        bridgeUrl: "http://127.0.0.1:19999",
         timeoutMs: 3000,
         syncPauseResume: false,
-        autoStart: true,
-        command: "cowatch",
-        args: ["serve"],
-        startTimeoutMs: 8000,
-        stopOnEnd: true,
         audioRewindEnabled: true,
         relayEnabled: true,
         relayPollIntervalSec: 10,
@@ -448,6 +440,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       chatModel: mockModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
 
@@ -513,454 +506,6 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
-    }
-  });
-
-  test("开伴看自动拉起本地采集服务、stopOnEnd 清理、复用外部进程与早退降级", async () => {
-    const dataDir = await makeTempDir("psyber-cinema-autostart-");
-    const cwdDir = await makeTempDir("psyber-cowatch-cwd-");
-    const clock = new VirtualClock(Date.parse("2026-11-29T12:00:00Z"), "Asia/Shanghai");
-
-    let bridgeAlive = false;
-    let bridgeActive = false;
-    let earlyExitMode = false;
-    const bridgeCalls: string[] = [];
-    const spawnCalls: Array<{
-      command: string;
-      args: string[];
-      cwd?: string;
-      env: Record<string, string>;
-      signals: string[];
-    }> = [];
-
-    const mockFetch: typeof fetch = (async (input) => {
-      if (!bridgeAlive) {
-        throw new Error("ECONNREFUSED");
-      }
-      const url = new URL(String(input));
-      bridgeCalls.push(url.pathname);
-      if (url.pathname === "/health") {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            cowatch: bridgeActive,
-            active_drama: "自动拉起测试剧",
-            progress: "01:20 / 40:00",
-            content_mode: "drama",
-          }),
-          { status: 200 },
-        );
-      }
-      if (url.pathname === "/resume") {
-        bridgeActive = true;
-        return new Response(JSON.stringify({ ok: true, cowatch: true }), { status: 200 });
-      }
-      if (url.pathname === "/pause") {
-        bridgeActive = false;
-        return new Response(JSON.stringify({ ok: true, cowatch: false }), { status: 200 });
-      }
-      return new Response("not found", { status: 404 });
-    }) as typeof fetch;
-
-    const spawner: CinemaProcessSpawner = (opts) => {
-      const record = {
-        command: opts.command,
-        args: [...opts.args],
-        cwd: opts.cwd,
-        env: { ...opts.env },
-        signals: [] as string[],
-      };
-      spawnCalls.push(record);
-
-      let resolveExited!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExited = resolve;
-      });
-
-      if (earlyExitMode) {
-        const stderr = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode("Traceback...\nModuleNotFoundError: No module named 'cowatch'\n"));
-            controller.close();
-          },
-        });
-        setTimeout(() => resolveExited(1), 10);
-        const proc: CinemaManagedProcess = {
-          pid: 9001,
-          exited,
-          stderr,
-          kill: (sig) => {
-            record.signals.push(String(sig ?? "SIGTERM"));
-            resolveExited(0);
-          },
-        };
-        return proc;
-      }
-
-      // 模拟短暂启动延迟后绑定端口就绪
-      setTimeout(() => {
-        bridgeAlive = true;
-      }, 25);
-
-      const proc: CinemaManagedProcess = {
-        pid: 9000 + spawnCalls.length,
-        exited,
-        kill: (sig) => {
-          record.signals.push(String(sig ?? "SIGTERM"));
-          bridgeAlive = false;
-          bridgeActive = false;
-          resolveExited(0);
-        },
-      };
-      return proc;
-    };
-
-    const mockModel: ChatModelClient = {
-      modelId: "mock-chat",
-      contextWindow: 100_000,
-      async *stream(): AsyncIterable<ChatStreamChunk> {
-        yield { type: "text_delta", delta: "ok" };
-      },
-    };
-
-    const rt = await bootPsyberRuntime({
-      dataDir,
-      clock,
-      chatModel: mockModel,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawner,
-      cinemaStartPollIntervalMs: 15,
-      cinemaKillGraceMs: 50,
-      startHeartbeatTimer: false,
-    });
-
-    try {
-      const token = "psb_cinema_auto_1";
-      rt.config.auth.devices.push({
-        deviceId: "dev-auto-1",
-        tokenHash: hashBearerToken(token),
-        deviceName: "Mac",
-        platform: "macos",
-        createdAt: clock.now(),
-        lastSeenAt: clock.now(),
-      });
-      await saveConfig(dataDir, rt.config);
-
-      // 配置相对命令与 cwd，验证自动按 cwd 解析且注入端口环境变量
-      const cfgPatch = await rt.app.request("/api/v1/settings", {
-        method: "PATCH",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({
-          cinema: {
-            bridgeUrl: "http://127.0.0.1:18899",
-            autoStart: true,
-            command: ".venv/bin/python",
-            args: ["-u", "-m", "cowatch.cli", "serve"],
-            cwd: cwdDir,
-            startTimeoutMs: 2000,
-            stopOnEnd: true,
-          },
-        }),
-      });
-      expect(cfgPatch.status).toBe(200);
-
-      // 非法配置拦截验证
-      const badPatch = await rt.app.request("/api/v1/settings", {
-        method: "PATCH",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({
-          cinema: { startTimeoutMs: 500 },
-        }),
-      });
-      expect(badPatch.status).toBe(400);
-
-      // 1. 探测尚未启动时应展示 canAutoStart=true
-      const actBefore = await rt.app.request("/api/v1/activities", {
-        headers: makeAuthHeader(token),
-      });
-      expect(actBefore.status).toBe(200);
-      const actBeforeJson = (await actBefore.json()) as {
-        cinema: { reachable: boolean; autoStart: boolean; canAutoStart: boolean; managedByServer: boolean };
-      };
-      expect(actBeforeJson.cinema.reachable).toBe(false);
-      expect(actBeforeJson.cinema.autoStart).toBe(true);
-      expect(actBeforeJson.cinema.canAutoStart).toBe(true);
-      expect(actBeforeJson.cinema.managedByServer).toBe(false);
-
-      // 2. 开启伴看：自动拉起、等 /health 就绪、再 /resume、识别剧名
-      const startRes = await rt.app.request("/api/v1/activities/cinema/start", {
-        method: "POST",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      expect(startRes.status).toBe(200);
-      const startJson = (await startRes.json()) as {
-        session: { title: string; metadata: Record<string, unknown> };
-        bridge: { reachable: boolean; managedByServer: boolean; health?: { cowatch?: boolean } };
-      };
-      expect(spawnCalls).toHaveLength(1);
-      expect(spawnCalls[0]?.command).toBe(path.join(cwdDir, ".venv/bin/python"));
-      expect(spawnCalls[0]?.args).toEqual(["-u", "-m", "cowatch.cli", "serve"]);
-      expect(spawnCalls[0]?.cwd).toBe(path.resolve(cwdDir));
-      expect(spawnCalls[0]?.env.COWATCH_HOST).toBe("127.0.0.1");
-      expect(spawnCalls[0]?.env.COWATCH_PORT).toBe("18899");
-      expect(startJson.bridge.reachable).toBe(true);
-      expect(startJson.bridge.managedByServer).toBe(true);
-      expect(startJson.bridge.health?.cowatch).toBe(true);
-      expect(startJson.session.title).toBe("自动拉起测试剧");
-      expect(rt.cinema.hasManagedProcess()).toBe(true);
-
-      // 3. stopOnEnd=true：结束伴看直接 SIGTERM 关闭自起进程
-      const endRes = await rt.app.request("/api/v1/activities/cinema/end", {
-        method: "POST",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({ reason: "user_ended" }),
-      });
-      expect(endRes.status).toBe(200);
-      expect(spawnCalls[0]?.signals).toEqual(["SIGTERM"]);
-      expect(rt.cinema.hasManagedProcess()).toBe(false);
-      expect(bridgeAlive).toBe(false);
-
-      // 4. stopOnEnd=false：结束只 /pause 保留热进程，由 runtime.stop() 最终清理
-      await rt.app.request("/api/v1/settings", {
-        method: "PATCH",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({ cinema: { stopOnEnd: false } }),
-      });
-      const start2 = await rt.app.request("/api/v1/activities/cinema/start", {
-        method: "POST",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      expect(start2.status).toBe(200);
-      expect(spawnCalls).toHaveLength(2);
-
-      bridgeCalls.length = 0;
-      await rt.app.request("/api/v1/activities/cinema/end", {
-        method: "POST",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({ reason: "user_ended" }),
-      });
-      expect(spawnCalls[1]?.signals).toEqual([]);
-      expect(bridgeCalls).toContain("/pause");
-      expect(rt.cinema.hasManagedProcess()).toBe(true);
-
-      // 模拟外部已运行的采集服务：先人工清理，再置 bridgeAlive=true，不应再触发 spawn 也不得误杀
-      await rt.cinema.stopManagedBridge();
-      expect(spawnCalls[1]?.signals).toEqual(["SIGTERM"]);
-      bridgeAlive = true;
-      bridgeActive = false;
-      const startExternal = await rt.app.request("/api/v1/activities/cinema/start", {
-        method: "POST",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      expect(startExternal.status).toBe(200);
-      expect(spawnCalls).toHaveLength(2);
-      expect(rt.cinema.hasManagedProcess()).toBe(false);
-      await rt.app.request("/api/v1/activities/cinema/end", {
-        method: "POST",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({ reason: "user_ended" }),
-      });
-      expect(bridgeAlive).toBe(true);
-
-      // 5. 早退降级：命令退出码非 0 时快速降级为纯对话伴看并附可读错误
-      bridgeAlive = false;
-      earlyExitMode = true;
-      const startFail = await rt.app.request("/api/v1/activities/cinema/start", {
-        method: "POST",
-        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
-        body: JSON.stringify({ title: "纯聊兜底" }),
-      });
-      expect(startFail.status).toBe(200);
-      const failJson = (await startFail.json()) as {
-        session: { title: string; metadata: Record<string, unknown> };
-        bridge: { reachable: boolean; error?: string };
-      };
-      expect(failJson.session.title).toBe("纯聊兜底");
-      expect(failJson.session.metadata.bridgeConnected).toBe(false);
-      expect(failJson.bridge.reachable).toBe(false);
-      expect(failJson.bridge.error).toContain("退出码 1");
-      expect(failJson.bridge.error).toContain("ModuleNotFoundError");
-    } finally {
-      await rt.stop();
-      await fs.rm(dataDir, { recursive: true, force: true });
-      await fs.rm(cwdDir, { recursive: true, force: true });
-    }
-  });
-
-  test("回归：取消/停机不落僵尸会话与孤儿进程、stopOnEnd=false 换端口重拉、秒退延迟 stderr 排空", async () => {
-    const dataDir = await makeTempDir("psyber-cinema-races-");
-    const cwdDir = await makeTempDir("psyber-cowatch-race-cwd-");
-    const clock = new VirtualClock(Date.parse("2026-11-29T13:00:00Z"), "Asia/Shanghai");
-
-    let activeBridgePort: string | null = null;
-    let mode: "slow_ready" | "instant_exit_delayed_stderr" | "never_ready" = "slow_ready";
-    const spawned: Array<{ port: string; signals: string[] }> = [];
-
-    const mockFetch: typeof fetch = (async (input) => {
-      const url = new URL(String(input));
-      const reqPort = url.port || "80";
-      if (!activeBridgePort || activeBridgePort !== reqPort) {
-        throw new Error("ECONNREFUSED");
-      }
-      if (url.pathname === "/health") {
-        return new Response(
-          JSON.stringify({ ok: true, cowatch: true, active_drama: `端口${reqPort}剧` }),
-          { status: 200 },
-        );
-      }
-      if (url.pathname === "/resume" || url.pathname === "/pause") {
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      return new Response("not found", { status: 404 });
-    }) as typeof fetch;
-
-    const spawner: CinemaProcessSpawner = (opts) => {
-      const port = opts.env.COWATCH_PORT ?? "";
-      const rec = { port, signals: [] as string[] };
-      spawned.push(rec);
-
-      let resolveExited!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExited = resolve;
-      });
-
-      if (mode === "instant_exit_delayed_stderr") {
-        // 进程 0ms 立刻退出，stderr 延迟 20ms 才到达，验证 drainManagedStderr 能兜住
-        const stderr = new ReadableStream<Uint8Array>({
-          start(controller) {
-            setTimeout(() => {
-              controller.enqueue(new TextEncoder().encode("ImportError: delayed stderr detail\n"));
-              controller.close();
-            }, 20);
-          },
-        });
-        resolveExited(2);
-        return {
-          pid: 9500 + spawned.length,
-          exited,
-          stderr,
-          kill: (sig) => rec.signals.push(String(sig ?? "SIGTERM")),
-        };
-      }
-
-      if (mode === "slow_ready") {
-        setTimeout(() => {
-          activeBridgePort = port;
-        }, 20);
-      }
-
-      return {
-        pid: 9500 + spawned.length,
-        exited,
-        kill: (sig) => {
-          rec.signals.push(String(sig ?? "SIGTERM"));
-          if (activeBridgePort === port) activeBridgePort = null;
-          resolveExited(0);
-        },
-      };
-    };
-
-    const mockModel: ChatModelClient = {
-      modelId: "mock-chat",
-      contextWindow: 100_000,
-      async *stream(): AsyncIterable<ChatStreamChunk> {
-        yield { type: "text_delta", delta: "ok" };
-      },
-    };
-
-    const rt = await bootPsyberRuntime({
-      dataDir,
-      clock,
-      chatModel: mockModel,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawner,
-      cinemaStartPollIntervalMs: 15,
-      cinemaKillGraceMs: 50,
-      startHeartbeatTimer: false,
-    });
-
-    try {
-      rt.config.cinema = {
-        ...DEFAULT_CINEMA_CONFIG,
-        bridgeUrl: "http://127.0.0.1:18891",
-        timeoutMs: 1500,
-        syncPauseResume: true,
-        autoStart: true,
-        command: "cowatch",
-        args: ["serve"],
-        cwd: cwdDir,
-        startTimeoutMs: 2000,
-        stopOnEnd: false,
-      };
-      await saveConfig(dataDir, rt.config);
-
-      // 1. stopOnEnd=false 保留旧端口热进程后，修改 bridgeUrl 到新端口应清掉旧进程并立即重拉新端口
-      const s1 = await rt.cinema.start();
-      expect(s1.ok).toBe(true);
-      expect(spawned).toHaveLength(1);
-      expect(spawned[0]?.port).toBe("18891");
-      await rt.cinema.end();
-      expect(rt.cinema.hasManagedProcess()).toBe(true);
-      expect(spawned[0]?.signals).toEqual([]);
-
-      rt.config.cinema = {
-        ...rt.config.cinema,
-        bridgeUrl: "http://127.0.0.1:18892",
-      };
-      const s2 = await rt.cinema.start();
-      expect(s2.ok).toBe(true);
-      if (s2.ok) {
-        expect(s2.bridge.reachable).toBe(true);
-        expect(s2.session.title).toBe("端口18892剧");
-      }
-      expect(spawned[0]?.signals).toEqual(["SIGTERM"]);
-      expect(spawned).toHaveLength(2);
-      expect(spawned[1]?.port).toBe("18892");
-      await rt.cinema.end();
-      await rt.cinema.stopManagedBridge();
-
-      // 2. 秒退延迟 stderr：即使 exited 立刻 resolve，仍应等管道排空拿到完整错误摘要
-      mode = "instant_exit_delayed_stderr";
-      activeBridgePort = null;
-      const s3 = await rt.cinema.start({ title: "秒退兜底" });
-      expect(s3.ok).toBe(true);
-      if (s3.ok) {
-        expect(s3.bridge.reachable).toBe(false);
-        expect(s3.bridge.error).toContain("退出码 2");
-        expect(s3.bridge.error).toContain("ImportError: delayed stderr detail");
-      }
-      await rt.cinema.end();
-
-      // 3. 客户端中途取消：返回 START_ABORTED，不写僵尸会话、不留孤儿进程
-      mode = "never_ready";
-      activeBridgePort = null;
-      const ac = new AbortController();
-      setTimeout(() => ac.abort(), 30);
-      const s4 = await rt.cinema.start({ signal: ac.signal });
-      expect(s4.ok).toBe(false);
-      if (!s4.ok) {
-        expect(s4.code).toBe("START_ABORTED");
-      }
-      expect(rt.cinema.getActiveSession()).toBeNull();
-      expect(rt.cinema.hasManagedProcess()).toBe(false);
-
-      // 4. 停机中止：stopManagedBridge({ shutdown: true }) 后启动直接返回 START_ABORTED 且不再拉起新进程
-      const beforeShutdownSpawns = spawned.length;
-      await rt.cinema.stopManagedBridge({ shutdown: true });
-      const s5 = await rt.cinema.start();
-      expect(s5.ok).toBe(false);
-      if (!s5.ok) {
-        expect(s5.code).toBe("START_ABORTED");
-      }
-      expect(spawned.length).toBe(beforeShutdownSpawns);
-      expect(rt.cinema.getActiveSession()).toBeNull();
-    } finally {
-      await rt.stop();
-      await fs.rm(dataDir, { recursive: true, force: true });
-      await fs.rm(cwdDir, { recursive: true, force: true });
     }
   });
 
@@ -1041,6 +586,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       chatModel: mockModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
 
@@ -1293,6 +839,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       chatModel,
       digestModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
 
@@ -1559,6 +1106,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       chatModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
 
@@ -1836,6 +1384,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       chatModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
 
@@ -1998,6 +1547,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       chatModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
 
@@ -2196,6 +1746,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       chatModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
 
@@ -2347,19 +1898,18 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       const noRepeatTick = await rt.tickCinemaRelay();
       expect(noRepeatTick.proactiveWake).toBe("none");
 
-      // 7. 安全回归：本地回环拒绝非图片魔数文件；远程非回环彻底禁止本地文件回退
+      // 7. 安全回归：本地回退读取严格拒绝非图片魔数文件（合法图片仍可回退读取）
       httpGridOk = false;
       pullGridPath = secretTextPath;
       const localNonImgCtx = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: false });
       expect(localNonImgCtx?.images).toBeUndefined();
 
-      rt.config.cinema = { ...rt.config.cinema, bridgeUrl: "https://remote-cowatch.example.com:18765" };
       pullGridPath = validLocalImgPath;
-      const remoteLocalFallbackCtx = await rt.cinema.getActiveTurnContext({
+      const validLocalFallbackCtx = await rt.cinema.getActiveTurnContext({
         mode: "chat",
         consume: false,
       });
-      expect(remoteLocalFallbackCtx?.images).toBeUndefined();
+      expect(validLocalFallbackCtx?.images?.length).toBe(1);
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -2473,6 +2023,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       chatModel: mockChatModel,
       digestModel: mockDigestModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
     const token = "cinema-digest-test-token";
@@ -2715,6 +2266,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       chatModel: mockChatModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
     const token = "cinema-proposal-test-token";
@@ -3064,6 +2616,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       chatModel: mockChatModel,
       digestModel: mockDigestModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
     const token = "cinema-reg-token";
@@ -3255,24 +2808,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     let contentMode: "drama" | "variety" = "drama";
     let contentModeOverride: "auto" | "drama" | "variety" = "auto";
 
-    const spawner: CinemaProcessSpawner = () => {
-      spawnCount += 1;
-      let resolveExit!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExit = resolve;
-      });
-      setTimeout(() => {
-        bridgeAlive = true;
-      }, 15);
-      return {
-        pid: 41000 + spawnCount,
-        exited,
-        kill() {
-          bridgeAlive = false;
-          resolveExit(0);
-        },
-      };
-    };
+
 
     const mockFetch = (async (input: string | URL | Request) => {
       const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -3386,14 +2922,25 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     };
 
     const token = "psb_cinema_recover_1";
+    const makeRecoverBridge = () =>
+      createFakeInProcessBridge({
+        initiallyRunning: bridgeAlive,
+        isRunning: () => bridgeAlive,
+        startAsync: () => {
+          spawnCount += 1;
+          bridgeAlive = true;
+        },
+        stop: () => {
+          bridgeAlive = false;
+        },
+        fetchImpl: mockFetch,
+      });
+
     const rt1 = await bootPsyberRuntime({
       dataDir,
       clock,
       chatModel: mockModel,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawner,
-      cinemaStartPollIntervalMs: 10,
-      cinemaKillGraceMs: 40,
+      cinemaInProcessBridge: makeRecoverBridge(),
       startHeartbeatTimer: false,
     });
 
@@ -3434,10 +2981,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       dataDir,
       clock,
       chatModel: mockModel,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawner,
-      cinemaStartPollIntervalMs: 10,
-      cinemaKillGraceMs: 40,
+      cinemaInProcessBridge: makeRecoverBridge(),
       startHeartbeatTimer: false,
     });
     try {
@@ -3594,7 +3138,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       startHeartbeatTimer: false,
       fetchImpl: fetchMock,
-      cinemaAllowAutoSpawn: false,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: fetchMock }),
       chatModel,
     });
     try {
@@ -3609,7 +3153,6 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       });
       rt.config.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
-        bridgeUrl: "http://127.0.0.1:9777",
         relayEnabled: true,
         relayThreshold: 30,
         proactiveCommentEnabled: false,
@@ -3779,7 +3322,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       startHeartbeatTimer: false,
       fetchImpl: fetchMock,
-      cinemaAllowAutoSpawn: false,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: fetchMock }),
       chatModel,
     });
     try {
@@ -3794,7 +3337,6 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       });
       rt.config.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
-        bridgeUrl: "http://127.0.0.1:9788",
         relayEnabled: true,
         relayThreshold: 30,
         proactiveCommentEnabled: false,
@@ -3994,6 +3536,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       dataDir,
       clock,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
       chatModel: {
         modelId: "mock-chat",
@@ -4077,13 +3620,10 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     const rt = await bootPsyberRuntime({
       dataDir,
       clock,
+      cinemaAllowAutoSpawn: false,
       startHeartbeatTimer: false,
     });
     try {
-      if (rt.config.cinema) {
-        rt.config.cinema.bridgeUrl = "";
-        rt.config.cinema.autoStart = false;
-      }
       const token = "psb_cinema_overlay_test";
       rt.config.auth.devices.push({
         deviceId: "dev-overlay",
@@ -4179,41 +3719,11 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     }
   });
 
-  test("主仓内置 cowatch 自动发现、COWATCH_DATA_DIR 默认隔离与已核实角色表自动同步至会话和架子", async () => {
+  test("已核实角色表自动同步至会话和架子", async () => {
     const dataDir = await makeTempDir("psyber-cinema-inrepo-");
     const clock = new VirtualClock(Date.parse("2026-12-16T10:00:00Z"), "Asia/Shanghai");
 
-    let bridgeAlive = false;
-    const spawnCalls: Array<{
-      command: string;
-      args: string[];
-      cwd?: string;
-      env: Record<string, string>;
-    }> = [];
-
-    const spawner: CinemaProcessSpawner = (opts) => {
-      spawnCalls.push({
-        command: opts.command,
-        args: [...opts.args],
-        cwd: opts.cwd,
-        env: { ...opts.env },
-      });
-      let resolveExited!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExited = resolve;
-      });
-      setTimeout(() => {
-        bridgeAlive = true;
-      }, 15);
-      return {
-        pid: 42001,
-        exited,
-        kill() {
-          bridgeAlive = false;
-          resolveExited(0);
-        },
-      };
-    };
+    const bridgeAlive = true;
 
     const mockFetch: typeof fetch = (async (input) => {
       if (!bridgeAlive) throw new Error("ECONNREFUSED");
@@ -4277,9 +3787,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       dataDir,
       clock,
       fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawner,
-      cinemaStartPollIntervalMs: 10,
-      cinemaKillGraceMs: 40,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
       chatModel: {
         modelId: "mock-chat",
@@ -4291,20 +3799,13 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     });
 
     try {
-      // 未配置 cwd 时应自动发现主仓内置 cowatch/ 并默认注入 COWATCH_DATA_DIR=<dataDir>/cowatch
       rt.config.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
-        autoStart: true,
-        cwd: undefined,
-        startTimeoutMs: 2000,
       };
       await saveConfig(dataDir, rt.config);
 
       const started = await rt.cinema.start({});
       expect(started.ok).toBe(true);
-      expect(spawnCalls).toHaveLength(1);
-      expect(spawnCalls[0]?.cwd).toMatch(/cowatch$/);
-      expect(spawnCalls[0]?.env.COWATCH_DATA_DIR).toBe(path.join(dataDir, "cowatch"));
 
       // /pull 拉取到角色表后，应同步写入会话 metadata 并级联同步至架子 hub_items.meta.verifiedCharacters
       await rt.cinema.getActiveTurnContext({ mode: "chat", consume: true });
@@ -4630,40 +4131,11 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     let bridgeActive = true;
     const spawnCalls: Array<{ signals: string[] }> = [];
     let releaseFirstExit!: () => void;
+    let firstStopDeferred = false;
     let onFirstKilled!: () => void;
     const firstKilled = new Promise<void>((resolve) => {
       onFirstKilled = resolve;
     });
-
-    const spawnProcess: CinemaProcessSpawner = () => {
-      const idx = spawnCalls.length;
-      const entry = { signals: [] as string[] };
-      spawnCalls.push(entry);
-      bridgeAlive = true;
-      bridgeActive = true;
-      let resolveExited!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExited = resolve;
-      });
-      return {
-        pid: 9000 + idx,
-        exited,
-        stderr: null,
-        kill(signal) {
-          entry.signals.push(String(signal ?? "SIGTERM"));
-          bridgeAlive = false;
-          if (idx === 0) {
-            onFirstKilled();
-            // 暂缓退出，模拟 stopManagedBridge() 尚未结束期间定时巡检跑进来看到桥接离线
-            void new Promise<void>((resolve) => {
-              releaseFirstExit = resolve;
-            }).then(() => resolveExited(0));
-            return;
-          }
-          resolveExited(0);
-        },
-      };
-    };
 
     const mockFetch: typeof fetch = (async (input) => {
       const url = new URL(String(input));
@@ -4696,25 +4168,40 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 
+    const fakeBridge = createFakeInProcessBridge({
+      initiallyRunning: false,
+      isRunning: () => bridgeAlive,
+      startAsync: () => {
+        spawnCalls.push({ signals: [] });
+        bridgeAlive = true;
+        bridgeActive = true;
+      },
+      stop: async () => {
+        const idx = spawnCalls.length - 1;
+        spawnCalls[idx]?.signals.push("STOP");
+        bridgeAlive = false;
+        if (idx === 0 && !firstStopDeferred) {
+          firstStopDeferred = true;
+          onFirstKilled();
+          await new Promise<void>((resolve) => {
+            releaseFirstExit = resolve;
+          });
+        }
+      },
+      fetchImpl: mockFetch,
+    });
+
     const rt = await bootPsyberRuntime({
       dataDir,
       clock,
       startHeartbeatTimer: false,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawnProcess,
-      cinemaStartPollIntervalMs: 15,
-      cinemaKillGraceMs: 500,
+      cinemaInProcessBridge: fakeBridge,
     });
     try {
       const cfg = await loadOrCreateConfig(dataDir, clock.now());
       cfg.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
         ...cfg.cinema,
-        bridgeUrl: "http://127.0.0.1:18911",
-        command: "mock-cowatch",
-        args: ["serve"],
-        autoStart: true,
-        stopOnEnd: true,
       };
       await saveConfig(dataDir, cfg);
       rt.config.cinema = cfg.cinema;
@@ -4841,23 +4328,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       digestStartedResolve = resolve;
     });
 
-    const spawnProcess: CinemaProcessSpawner = () => {
-      bridgeAlive = true;
-      let resolveExited!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExited = resolve;
-      });
-      return {
-        pid: 9123,
-        exited,
-        stderr: null,
-        kill(signal) {
-          signals.push(String(signal ?? "SIGTERM"));
-          bridgeAlive = false;
-          resolveExited(0);
-        },
-      };
-    };
+
 
     const mockFetch: typeof fetch = (async (input) => {
       const url = new URL(String(input));
@@ -4891,13 +4362,24 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 
+    const fakeBridge = createFakeInProcessBridge({
+      initiallyRunning: false,
+      isRunning: () => bridgeAlive,
+      startAsync: () => {
+        bridgeAlive = true;
+      },
+      stop: () => {
+        signals.push("STOP");
+        bridgeAlive = false;
+      },
+      fetchImpl: mockFetch,
+    });
+
     const rt = await bootPsyberRuntime({
       dataDir,
       clock,
       startHeartbeatTimer: false,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawnProcess,
-      cinemaStartPollIntervalMs: 15,
+      cinemaInProcessBridge: fakeBridge,
       cinemaDigestModel: {
         modelId: "mock-slow-digest",
         contextWindow: 100_000,
@@ -4915,11 +4397,6 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       cfg.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
         ...cfg.cinema,
-        bridgeUrl: "http://127.0.0.1:18912",
-        command: "mock-cowatch",
-        args: ["serve"],
-        autoStart: true,
-        stopOnEnd: true,
       };
       await saveConfig(dataDir, cfg);
       rt.config.cinema = cfg.cinema;
@@ -4930,8 +4407,8 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
 
       const endPromise = rt.cinema.end({ sessionId: started.session.id, reason: "user_ended" });
       await digestStarted;
-      // 关键断言：慢摘要模型还未返回时，采集进程必须已经收到 SIGTERM 并释放屏幕共享
-      expect(signals).toEqual(["SIGTERM"]);
+      // 关键断言：慢摘要模型还未返回时，采集引擎必须已经收到 stop() 并释放屏幕共享
+      expect(signals).toEqual(["STOP"]);
       expect(bridgeAlive).toBe(false);
       expect(rt.cinema.hasManagedProcess()).toBe(false);
 
@@ -4967,26 +4444,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       firstRecoverResumeStartedResolve = resolve;
     });
 
-    const spawnProcess: CinemaProcessSpawner = () => {
-      const pid = 9200 + spawnEntries.length;
-      const entry = { pid, signals: [] as string[] };
-      spawnEntries.push(entry);
-      state.activePid = pid;
-      let resolveExited!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExited = resolve;
-      });
-      return {
-        pid,
-        exited,
-        stderr: null,
-        kill(signal) {
-          entry.signals.push(String(signal ?? "SIGTERM"));
-          if (state.activePid === pid) state.activePid = null;
-          resolveExited(0);
-        },
-      };
-    };
+
 
     const mockFetch: typeof fetch = (async (input) => {
       const url = new URL(String(input));
@@ -5016,24 +4474,33 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 
+    const fakeBridge = createFakeInProcessBridge({
+      initiallyRunning: false,
+      isRunning: () => state.activePid !== null,
+      startAsync: () => {
+        const pid = 9200 + spawnEntries.length;
+        spawnEntries.push({ pid, signals: [] });
+        state.activePid = pid;
+      },
+      stop: () => {
+        const cur = spawnEntries.find((e) => e.pid === state.activePid);
+        cur?.signals.push("STOP");
+        state.activePid = null;
+      },
+      fetchImpl: mockFetch,
+    });
+
     const rt = await bootPsyberRuntime({
       dataDir,
       clock,
       startHeartbeatTimer: false,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawnProcess,
-      cinemaStartPollIntervalMs: 15,
+      cinemaInProcessBridge: fakeBridge,
     });
     try {
       const cfg = await loadOrCreateConfig(dataDir, clock.now());
       cfg.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
         ...cfg.cinema,
-        bridgeUrl: "http://127.0.0.1:18913",
-        command: "mock-cowatch",
-        args: ["serve"],
-        autoStart: true,
-        stopOnEnd: true,
       };
       await saveConfig(dataDir, cfg);
       rt.config.cinema = cfg.cinema;
@@ -5086,22 +4553,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       digestStartedResolve = resolve;
     });
 
-    const spawnProcess: CinemaProcessSpawner = () => {
-      bridgeAlive = true;
-      let resolveExited!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExited = resolve;
-      });
-      return {
-        pid: 9301,
-        exited,
-        stderr: null,
-        kill() {
-          bridgeAlive = false;
-          resolveExited(0);
-        },
-      };
-    };
+
 
     const mockFetch: typeof fetch = (async (input) => {
       const url = new URL(String(input));
@@ -5136,13 +4588,23 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 
+    const fakeBridge = createFakeInProcessBridge({
+      initiallyRunning: false,
+      isRunning: () => bridgeAlive,
+      startAsync: () => {
+        bridgeAlive = true;
+      },
+      stop: () => {
+        bridgeAlive = false;
+      },
+      fetchImpl: mockFetch,
+    });
+
     const rt = await bootPsyberRuntime({
       dataDir,
       clock,
       startHeartbeatTimer: false,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawnProcess,
-      cinemaStartPollIntervalMs: 15,
+      cinemaInProcessBridge: fakeBridge,
       cinemaDigestModel: {
         modelId: "mock-slow-dedupe-digest",
         contextWindow: 100_000,
@@ -5160,11 +4622,6 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       cfg.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
         ...cfg.cinema,
-        bridgeUrl: "http://127.0.0.1:18914",
-        command: "mock-cowatch",
-        args: ["serve"],
-        autoStart: true,
-        stopOnEnd: true,
       };
       await saveConfig(dataDir, cfg);
       rt.config.cinema = cfg.cinema;
@@ -5219,23 +4676,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       pullStartedResolve = resolve;
     });
 
-    const spawnProcess: CinemaProcessSpawner = () => {
-      bridgeAlive = true;
-      let resolveExited!: (code: number | null) => void;
-      const exited = new Promise<number | null>((resolve) => {
-        resolveExited = resolve;
-      });
-      return {
-        pid: 9401,
-        exited,
-        stderr: null,
-        kill(signal) {
-          signals.push(String(signal ?? "SIGTERM"));
-          bridgeAlive = false;
-          resolveExited(0);
-        },
-      };
-    };
+
 
     const mockFetch: typeof fetch = (async (input) => {
       const url = new URL(String(input));
@@ -5276,24 +4717,30 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 
+    const fakeBridge = createFakeInProcessBridge({
+      initiallyRunning: false,
+      isRunning: () => bridgeAlive,
+      startAsync: () => {
+        bridgeAlive = true;
+      },
+      stop: () => {
+        signals.push("STOP");
+        bridgeAlive = false;
+      },
+      fetchImpl: mockFetch,
+    });
+
     const rt = await bootPsyberRuntime({
       dataDir,
       clock,
       startHeartbeatTimer: false,
-      fetchImpl: mockFetch,
-      cinemaProcessSpawner: spawnProcess,
-      cinemaStartPollIntervalMs: 15,
+      cinemaInProcessBridge: fakeBridge,
     });
     try {
       const cfg = await loadOrCreateConfig(dataDir, clock.now());
       cfg.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
         ...cfg.cinema,
-        bridgeUrl: "http://127.0.0.1:18915",
-        command: "mock-cowatch",
-        args: ["serve"],
-        autoStart: true,
-        stopOnEnd: true,
       };
       await saveConfig(dataDir, cfg);
       rt.config.cinema = cfg.cinema;
@@ -5314,7 +4761,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       releasePull();
       const endRes = await endPromise;
       expect(endRes.ok).toBe(true);
-      expect(signals).toEqual(["SIGTERM"]);
+      expect(signals).toEqual(["STOP"]);
 
       const row = rt.db
         .query("SELECT metadata FROM activity_sessions WHERE id = ?")
@@ -5431,6 +4878,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock,
       digestModel: mockDigestModel,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
     try {

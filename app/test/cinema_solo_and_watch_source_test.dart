@@ -474,7 +474,6 @@ void main() {
         tester.view.resetDevicePixelRatio();
       });
       api.cinemaStartBridgeOverride = const CinemaBridgeInfo(
-        bridgeUrl: 'http://127.0.0.1:18765',
         configured: true,
         reachable: false,
         error: '模拟采集进程启动超时',

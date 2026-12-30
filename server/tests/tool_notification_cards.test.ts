@@ -9,6 +9,7 @@ import { MediaStore } from "../src/core/media.ts";
 import { DirectEngine } from "../src/engine/direct.ts";
 import { foldHistoricalToolResult } from "../src/engine/tool_result_folding.ts";
 import { CinemaActivityPlugin } from "../src/extensions/cinema.ts";
+import { createFakeInProcessBridge } from "./helpers/fake_cowatch_bridge.ts";
 import type { HubService } from "../src/extensions/hub/service.ts";
 import { registerHubTools } from "../src/extensions/hub/tools.ts";
 import type { HubItemRecord } from "../src/extensions/hub/types.ts";
@@ -272,8 +273,6 @@ describe("前端工具通知卡片（抽屉查阅请求 / schedule / 伴看角�
       cfg.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
         ...cfg.cinema,
-        bridgeUrl: "http://127.0.0.1:18765",
-        autoStart: false,
       };
       const db = openDatabase(path.join(tmpDir, "psyber.db"));
       runMigrations(db, clock.now());
@@ -337,9 +336,8 @@ describe("前端工具通知卡片（抽屉查阅请求 / schedule / 伴看角�
         clock,
         getConfig: () => cfg,
         getActiveSessionId: () => "sess_1",
-        fetchImpl: mockFetch,
+        inProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
         allowAutoSpawn: false,
-        useInProcessBridge: false,
       });
 
       const registry = new ToolRegistry();

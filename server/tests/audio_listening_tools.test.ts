@@ -4,10 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { hashBearerToken } from "../src/api/pairing.ts";
 import { VirtualClock } from "../src/core/clock.ts";
-import { loadOrCreateConfig, saveConfig } from "../src/core/config.ts";
+import { DEFAULT_CINEMA_CONFIG, loadOrCreateConfig, saveConfig } from "../src/core/config.ts";
 import { openDatabase, runMigrations } from "../src/core/db.ts";
 import { MediaStore } from "../src/core/media.ts";
 import { CinemaActivityPlugin } from "../src/extensions/cinema.ts";
+import { createFakeInProcessBridge } from "./helpers/fake_cowatch_bridge.ts";
 import { HubService } from "../src/extensions/hub/service.ts";
 import { registerMusicListenTool } from "../src/extensions/music/listen.ts";
 import type { NcmApiClient } from "../src/extensions/music/netease_provider.ts";
@@ -419,7 +420,7 @@ describe("cinema.get_frame_at 音画回溯与 /api/v1/activities/cinema/audio-cl
       const events = new EventStore(db, clock);
       const media = new MediaStore(db, tmpDir);
       const config = await loadOrCreateConfig(tmpDir, clock.now());
-      config.cinema = { ...config.cinema!, bridgeUrl: "http://127.0.0.1:18765", audioRewindEnabled: true };
+      config.cinema = { ...DEFAULT_CINEMA_CONFIG, ...config.cinema, audioRewindEnabled: true };
 
       let matchedSecondsAgo = 18;
       let audioClipCalls: string[] = [];
@@ -479,7 +480,7 @@ describe("cinema.get_frame_at 音画回溯与 /api/v1/activities/cinema/audio-cl
         getConfig: () => config,
         getActiveSessionId: () => "sess-1",
         media,
-        fetchImpl: fakeFetch,
+        inProcessBridge: createFakeInProcessBridge({ fetchImpl: fakeFetch }),
         allowAutoSpawn: false,
         supportsAudioInput: () => supportsAudio,
         audioDigestClient: {
@@ -540,7 +541,7 @@ describe("cinema.get_frame_at 音画回溯与 /api/v1/activities/cinema/audio-cl
 
       // 4) 关闭 audioRewindEnabled：仅返回画面不拉音频
       matchedSecondsAgo = 10;
-      config.cinema.audioRewindEnabled = false;
+      config.cinema!.audioRewindEnabled = false;
       const prevCalls = audioClipCalls.length;
       const r4 = await registry.invoke(
         "cinema.get_frame_at",
@@ -609,8 +610,7 @@ describe("cinema.get_frame_at 音画回溯与 /api/v1/activities/cinema/audio-cl
         dataDir: tmpDir,
         clock,
         chatModel: new MockChatModel(),
-        fetchImpl: fakeFetch,
-        cinemaAllowAutoSpawn: false,
+        cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: fakeFetch }),
       });
 
       try {

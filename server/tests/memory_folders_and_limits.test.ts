@@ -207,7 +207,7 @@ describe("lessons/REGISTRY.yaml 宽松校验与周反思阶段性复核", () => 
 });
 
 describe("favorite/ 软水位提醒与配置默认值", () => {
-  test("默认软水位为总数 100 / 单夹 30，超线仅返回客观提醒且绝不拦截写入，archived 不计入", async () => {
+  test("默认软水位为总数 100 / 单夹 30，超线仅返回客观提醒且绝不拦截写入，cold 不计入", async () => {
     const defaults = mergeRadarConfig();
     expect(defaults.favoriteMaxTotal).toBe(100);
     expect(defaults.favoriteMaxPerFolder).toBe(30);
@@ -221,10 +221,10 @@ describe("favorite/ 软水位提醒与配置默认值", () => {
       );
       expect(res.ok).toBe(true);
     }
-    // 1 张已归档的不计入活跃水位
+    // 1 张冷态的不计入活跃水位
     await ctx.tools.write(
-      "favorite/quotes/q-archived.md",
-      `---\ntitle: 11-30 原话·旧\nkind: note\nstatus: archived\ncreated: 2026-11-30\nupdated: 2026-11-30\n---\n\n已归档。\n`,
+      "favorite/quotes/q-cold.md",
+      `---\ntitle: 11-30 原话·旧\nkind: note\nstatus: active\nwarmth: cold\ncreated: 2026-11-30\nupdated: 2026-11-30\n---\n\n已转冷。\n`,
     );
 
     // 未超线 -> null

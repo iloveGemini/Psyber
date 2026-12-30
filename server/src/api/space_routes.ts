@@ -739,19 +739,6 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
   app.get("/api/v1/drawer/resident", async (c) => c.json(await handleListResidentDrawer()));
   app.get("/api/v1/drawer", async (c) => c.json(await handleListResidentDrawer()));
 
-  // Spec 09：正式退役 App 内单向强拆抽屉接口，改由对称查阅请求替代
-  app.post("/api/v1/drawer/:id/open", (c) => {
-    return c.json(
-      {
-        error: {
-          code: "DRAWER_DIRECT_OPEN_RETIRED",
-          message: "App 内已取消直接拆封对方抽屉，请改用查阅请求（POST /api/v1/drawer/requests）礼貌征求同意。",
-        },
-      },
-      410,
-    );
-  });
-
   app.get("/api/v1/drawer/requests", (c) => {
     const rawLimit = Number(c.req.query("limit"));
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 30;

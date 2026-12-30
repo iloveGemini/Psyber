@@ -692,7 +692,7 @@ function selectPairFindings(opts: {
  */
 /**
  * 纯本地 SQLite + threads/REGISTRY.yaml 扫描久未更新的 threads/ 活跃卡片（0 LLM 调用，绝不改盘）：
- * - 豁免：decay: none、space === 'thread:lists'、warmth === 'cold'（含历史 faded/resolved/archived）及 status === 'obsolete'；
+ * - 豁免：decay: none、space === 'thread:lists'、warmth === 'cold'（含索引层 faded）及 status === 'obsolete'；
  * - 阈值：decay: short >= 30 天，decay: slow（或未登记）>= 90 天；
  * - 活跃度时间取 max(updated_at, last_accessed ?? 0, latestInboundLinkUpdatedAt)，兼顾历史导入卡与实时对话卡；
  * - 每次周反思最多返回 5 条最久未活跃线索，避免刷屏。
@@ -743,7 +743,7 @@ export async function scanStaleThreadFindings(opts: {
         `SELECT l.src_path, l.link_kind, l.target_ref, s.updated_at
          FROM card_links l
          JOIN card_index s ON s.path = l.src_path
-         WHERE s.status NOT IN ('obsolete', 'resolved', 'archived', 'faded')
+         WHERE s.status NOT IN ('obsolete', 'faded')
            AND COALESCE(s.warmth, 'warm') != 'cold'`,
       )
       .all() as Array<{ src_path: string; link_kind: string; target_ref: string; updated_at: number }>;
@@ -863,7 +863,7 @@ export async function scanStaleLessonFindings(opts: {
         `SELECT l.src_path, l.link_kind, l.target_ref, s.updated_at
          FROM card_links l
          JOIN card_index s ON s.path = l.src_path
-         WHERE s.status NOT IN ('obsolete', 'resolved', 'archived', 'faded')
+         WHERE s.status NOT IN ('obsolete', 'faded')
            AND COALESCE(s.warmth, 'warm') != 'cold'`,
       )
       .all() as Array<{ src_path: string; link_kind: string; target_ref: string; updated_at: number }>;
@@ -1033,7 +1033,7 @@ export function classifyVagueLessonTrigger(
 
 /**
  * 纯本地 0-token 扫描活跃 `lessons/` 中 `when_to_recall` 缺失、过短（<6 字）或纯抽象泛化的存量旧卡（Spec 14 Slice 1）：
- * - 仅扫描有效且处于 warm 态的 `lessons/`（跳过 obsolete / cold / 历史 faded·resolved·archived）；
+ * - 仅扫描有效且处于 warm 态的 `lessons/`（跳过 obsolete / cold / 索引层 faded）；
  * - 仅产出只读线索供反思轮自主决定细化或归档，绝不改盘、不拦截写入。
  */
 export function scanVagueLessonTriggerFindings(opts: {
@@ -1701,13 +1701,7 @@ function isInactiveFrontmatterStatus(rawMarkdown: string): boolean {
       const warmth = String((parsed as Record<string, unknown>).warmth ?? "")
         .trim()
         .toLowerCase();
-      return (
-        status === "obsolete" ||
-        status === "archived" ||
-        status === "faded" ||
-        status === "resolved" ||
-        warmth === "cold"
-      );
+      return status === "obsolete" || status === "faded" || warmth === "cold";
     }
   } catch {
     // frontmatter 损坏时按活跃处理，不静默漏检

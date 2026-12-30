@@ -3,10 +3,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { VirtualClock } from "../src/core/clock.ts";
-import { saveConfig } from "../src/core/config.ts";
 import { bootPsyberRuntime, type PsyberRuntime } from "../src/index.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
-import { encodeSealedFile, sha256Hex } from "../src/core/legacy_sealed.ts";
 
 const PROMPTS_DIR = path.resolve(import.meta.dir, "../../prompts");
 
@@ -475,33 +473,15 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
     }
   });
 
-  test("历史 .sealed 启动平滑迁移 + 双向对称查阅请求（Psyber 申请看用户抽屉 / 用户申请搬上书桌与撤回）", async () => {
-    const dataDir = await makeTempDir("psyber-space-mig-");
+  test("双向对称查阅请求（抽屉露标题过滤 / Psyber 申请看用户抽屉 / 用户申请搬上书桌与撤回）", async () => {
+    const dataDir = await makeTempDir("psyber-space-req-");
     const clock = new VirtualClock(Date.UTC(2026, 11, 9, 20, 0, 0), "Asia/Shanghai");
 
-    // 预置实例配置与一篇旧版 .sealed 日记 + 一篇隐藏目录文件
-    await saveConfig(dataDir, {
-      instanceId: "inst-sealed-mig",
-      timezone: "Asia/Shanghai",
-      door: { state: "open", note: null, updatedAt: clock.now() },
-      auth: { devices: [] },
-    });
-    const sealedContent = "这是一篇历史封蜡抽屉里的正文。";
-    const sealedNow = clock.now();
+    // 预置一篇抽屉随笔 + 一篇隐藏目录文件
     await fs.mkdir(path.join(dataDir, "private"), { recursive: true });
     await fs.writeFile(
-      path.join(dataDir, "private", "old-sealed-diary.sealed"),
-      encodeSealedFile(
-        {
-          id: "old-sealed-diary",
-          title: "旧日火漆随笔",
-          createdAt: sealedNow,
-          updatedAt: sealedNow,
-          sha256: sha256Hex(sealedContent),
-        },
-        sealedContent,
-        "inst-sealed-mig",
-      ),
+      path.join(dataDir, "private", "old-diary.md"),
+      "---\ntitle: 旧日随笔\nkind: note\nauthor: resident\n---\n这是一篇抽屉里的正文。",
       "utf8",
     );
     await fs.mkdir(path.join(dataDir, "private", "_hidden"), { recursive: true });
@@ -531,24 +511,14 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
       const token = await pairClient(rt);
       const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-      // 1. 验证旧 .sealed 已无损迁移为 .md，且原 .sealed 备份于 backups/legacy-sealed/
-      const migratedMd = await fs.readFile(
-        path.join(dataDir, "private", "old-sealed-diary.md"),
-        "utf8",
-      );
-      expect(migratedMd).toContain("旧日火漆随笔");
-      expect(migratedMd).toContain("这是一篇历史封蜡抽屉里的正文。");
-      const archived = await fs.readdir(path.join(dataDir, "backups", "legacy-sealed"));
-      expect(archived).toContain("old-sealed-diary.sealed");
-
-      // 2. GET /api/v1/drawer/resident 只露非隐藏标题，不露 _hidden/
+      // 1. GET /api/v1/drawer/resident 只露非隐藏标题，不露 _hidden/
       const resList = (await (
         await rt.app.request("/api/v1/drawer/resident", {
           headers: { authorization: `Bearer ${token}` },
         })
       ).json()) as { items: Array<{ path: string; title: string }> };
-      expect(resList.items.map((i) => i.path)).toEqual(["old-sealed-diary.md"]);
-      expect(resList.items[0]!.title).toBe("旧日火漆随笔");
+      expect(resList.items.map((i) => i.path)).toEqual(["old-diary.md"]);
+      expect(resList.items[0]!.title).toBe("旧日随笔");
 
       // 请求隐藏文件被拒绝
       const reqHidden = await rt.app.request("/api/v1/drawer/requests", {
@@ -558,13 +528,13 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
       });
       expect(reqHidden.status).toBe(400);
 
-      // 3. 用户发起请求后主动撤回
+      // 2. 用户发起请求后主动撤回
       const req1 = (
         (await (
           await rt.app.request("/api/v1/drawer/requests", {
             method: "POST",
             headers: auth,
-            body: JSON.stringify({ targetPath: "old-sealed-diary.md", reason: "想看" }),
+            body: JSON.stringify({ targetPath: "old-diary.md", reason: "想看" }),
           })
         ).json()) as { request: { id: string; status: string } }
       ).request;

@@ -480,7 +480,7 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
       ) {
         continue;
       }
-      // 仅 status: obsolete 彻底屏蔽；有效冷卡（warmth: cold / 历史 faded,resolved,archived / >90d episodes）保留点名高分直击能力
+      // 仅 status: obsolete 彻底屏蔽；有效冷卡（warmth: cold / 索引层到期 faded / >90d episodes）保留点名高分直击能力
       if (!isCardContentValid(r.status)) {
         continue;
       }

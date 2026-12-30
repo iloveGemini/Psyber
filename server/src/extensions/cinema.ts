@@ -5,7 +5,7 @@ import type { Database } from "bun:sqlite";
 import type { Clock } from "../core/clock.ts";
 import { mergeCinemaConfig, type CinemaConfig, type PsyberConfig } from "../core/config.ts";
 import { DEFAULT_LLM_IMAGE_HARD_BYTES } from "../core/image_compress.ts";
-import { MAX_MEDIA_UPLOAD_BYTES, type MediaStore } from "../core/media.ts";
+import { type MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
 import { ulid } from "../core/ulid.ts";
 import type { AudioDigestClient } from "../llm/audio_digest.ts";
@@ -225,13 +225,10 @@ export interface CinemaBridgeWindow {
 }
 
 export interface CinemaBridgeStatus {
-  bridgeUrl: string;
   configured: boolean;
   reachable: boolean;
-  autoStart: boolean;
   canAutoStart: boolean;
   managedByServer: boolean;
-  stopOnEnd: boolean;
   relayEnabled: boolean;
   relaySegmentsCount: number;
   relayChars: number;
@@ -277,20 +274,6 @@ export type CinemaRelaySynopsisRefresher = (opts: {
   signal?: AbortSignal;
 }) => void;
 
-export interface CinemaManagedProcess {
-  pid?: number;
-  exited: Promise<number | null>;
-  stderr?: ReadableStream<Uint8Array> | number | null;
-  kill(signal?: number | NodeJS.Signals): void;
-  unref?: () => void;
-}
-
-export type CinemaProcessSpawner = (opts: {
-  command: string;
-  args: string[];
-  cwd?: string;
-  env: Record<string, string>;
-}) => CinemaManagedProcess;
 
 interface CinemaPullPack {
   updated_at?: string;
@@ -351,21 +334,12 @@ export interface CinemaActivityPluginDeps {
   /** 可选：覆盖内置 cowatch/ 模块根目录（默认自动定位主仓根下的 cowatch/） */
   cowatchDir?: string;
   media?: MediaStore;
-  fetchImpl?: typeof fetch;
-  /** 是否允许在 HTTP /api/grid.jpg 不可达时回退读取本机文件路径（默认 true） */
+  /** 是否允许在进程内图片读取不可用时回退读取本机文件路径（默认 true，严格魔数校验） */
   allowLocalFileFallback?: boolean;
-  /** 是否允许在开启观影时按需自动拉起本地采集子进程（默认 true；注入 mock fetch 时测试可关闭） */
+  /** 是否允许在开启观影时按需自动启动进程内伴看引擎（默认 true；未注入替身的单测可关闭防误拉真实 Swift 守护进程） */
   allowAutoSpawn?: boolean;
-  /** 可注入子进程启动器，供离线单测模拟 cowatch serve 生命周期 */
-  spawnProcess?: CinemaProcessSpawner;
-  /** 可注入进程内伴看桥接实例（供测试或自定义引擎注入） */
+  /** 可注入进程内伴看桥接实例（供离线测试或自定义引擎注入） */
   inProcessBridge?: InProcessCoWatchBridge;
-  /** 可选：显式覆盖是否启用进程内纯 TS 伴看引擎（未设置时在 macOS 默认自动启用） */
-  useInProcessBridge?: boolean;
-  /** 自动拉起后轮询 /health 的间隔（毫秒，默认 200） */
-  startPollIntervalMs?: number;
-  /** 停止自管子进程时等待 SIGTERM 的宽限期（毫秒，默认 2500） */
-  killGraceMs?: number;
   /** 可选：后台防溢出收拢单段接力剧情时的客观摘要器（由 index.ts 绑定 digest 槽位，复用伴看单轮剧情摘要提示词与滚动前情） */
   digestRelaySegment?: CinemaRelayDigester;
   /** 可选：接力摘要落盘后按阈值异步刷新本场滚动主线备忘（由 index.ts 绑定，不阻塞接力收拢） */
@@ -393,8 +367,6 @@ export interface CinemaActivityPluginDeps {
 const STALE_AFTER_MS = 30 * 60_000; // 30 分钟无互动进入 stale 提醒
 const AUTO_END_AFTER_MS = 4 * 60 * 60_000; // 4 小时无互动自动软结束
 const SLEEP_AUTO_END_AFTER_MS = 60 * 60_000; // 睡眠静默窗内 1 小时无互动软结束
-const DEFAULT_START_POLL_INTERVAL_MS = 200;
-const DEFAULT_KILL_GRACE_MS = 2500;
 const LAZY_AUTO_RECOVER_COOLDOWN_MS = 30_000;
 
 export function normalizeTopicHint(title: string, season?: number): string {
@@ -408,26 +380,6 @@ export function normalizeTopicHint(title: string, season?: number): string {
   return slug || "cinema";
 }
 
-function isValidHttpUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return u.protocol === "http:" || u.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-export function isLoopbackBridgeUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-    const host = u.hostname.toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-  } catch {
-    return false;
-  }
-}
-
 function expandHomePath(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed === "~") return os.homedir();
@@ -435,74 +387,6 @@ function expandHomePath(raw: string): string {
     return path.join(os.homedir(), trimmed.slice(2));
   }
   return trimmed;
-}
-
-function summarizeStderr(raw: string): string {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return "";
-  return lines.slice(-2).join(" | ").slice(0, 240);
-}
-
-function attachStderrTail(
-  stream: CinemaManagedProcess["stderr"],
-  onAppend: (chunk: string) => void,
-): Promise<void> {
-  if (!stream || typeof stream === "number") return Promise.resolve();
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  return (async () => {
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          onAppend(decoder.decode(value, { stream: true }));
-        }
-      }
-      const rest = decoder.decode();
-      if (rest) onAppend(rest);
-    } catch {
-      // 忽略子进程关闭引起的流读取中断
-    } finally {
-      try {
-        reader.releaseLock();
-      } catch {
-        // ignore
-      }
-    }
-  })();
-}
-
-const defaultSpawnProcess: CinemaProcessSpawner = ({ command, args, cwd, env }) => {
-  const proc = Bun.spawn([command, ...args], {
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "pipe",
-    ...(cwd ? { cwd } : {}),
-    env,
-  });
-  proc.unref?.();
-  return proc;
-};
-
-function combineAbortSignals(timeoutMs: number, external?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  if (!external) return timeoutSignal;
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([timeoutSignal, external]);
-  }
-  const ac = new AbortController();
-  const onAbort = () => ac.abort();
-  if (external.aborted || timeoutSignal.aborted) {
-    ac.abort();
-    return ac.signal;
-  }
-  external.addEventListener("abort", onAbort, { once: true });
-  timeoutSignal.addEventListener("abort", onAbort, { once: true });
-  return ac.signal;
 }
 
 /** 严格图片文件头魔数检测：用于本机文件回退防误读非图片任意文件 */
@@ -531,20 +415,6 @@ function detectImageMimeStrict(bytes: Uint8Array): string | null {
     return "image/gif";
   }
   return null;
-}
-
-function detectImageMime(bytes: Uint8Array, contentTypeHeader?: string | null): string {
-  const cleanHeader = (contentTypeHeader ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-  if (
-    cleanHeader === "image/jpeg" ||
-    cleanHeader === "image/png" ||
-    cleanHeader === "image/webp" ||
-    cleanHeader === "image/gif"
-  ) {
-    return cleanHeader;
-  }
-  if (cleanHeader === "image/jpg") return "image/jpeg";
-  return detectImageMimeStrict(bytes) ?? "image/jpeg";
 }
 
 function parseMetaJson(raw: string | null): Record<string, unknown> {
@@ -817,28 +687,21 @@ function buildRecentRelayTimeline(
 /**
  * 内置观影伴看插件（Spec 03 §4.3）：
  * - 持久化观影会话到 SQLite `activity_sessions`（支持单活跃活动互斥、重启恢复与防误结束巡检）；
- * - 桥接本地伴看采集服务（如 cowatch serve 的 HTTP `/pull?clear=1`），在用户每轮发消息时零延迟前置注入四宫格与时间轴；
+ * - 进程内直连 `InProcessCoWatchBridge`（纯 TS 引擎 + macOS Swift 守护进程），在用户每轮发消息时零延迟前置注入动态分镜图与时间轴；
  * - 注册 Tier 2 观影专属工具（不改 Tier 1 Static Prefix `tools[]`，零破坏 Prompt Cache）。
  */
 export class CinemaActivityPlugin implements ActiveActivityProvider {
   readonly slug = "cinema";
   readonly name = "观影伴看";
 
-  private readonly fetchImpl: typeof fetch;
   private readonly allowLocalFileFallback: boolean;
   private readonly allowAutoSpawn: boolean;
-  private readonly spawnProcess: CinemaProcessSpawner;
-  private readonly startPollIntervalMs: number;
-  private readonly killGraceMs: number;
   private readonly launchMutex = new AsyncMutex();
   private readonly startMutex = new AsyncMutex();
   private readonly relayMutex = new AsyncMutex();
   private readonly proposalMutex = new AsyncMutex();
-  private managedProc: CinemaManagedProcess | null = null;
   private inProcessBridge: InProcessCoWatchBridge | null = null;
   private readonly injectedInProcessBridge: boolean;
-  private readonly useInProcessBridgeOverride?: boolean;
-  private managedStderrDone: Promise<void> = Promise.resolve();
   private launchAbort: AbortController | null = null;
   private shuttingDown = false;
   /** 每次结束伴看或停桥接时递增，用来让并发在途的自愈/启动逻辑立刻作废，避免把刚结束的伴看重新拉起 */
@@ -847,15 +710,13 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   private activeEndingCount = 0;
   /** 正在执行 start()（含拉起桥接至落库前）的并发计数：避免过期自愈误杀尚未落库的新会话进程 */
   private activeStartingCount = 0;
-  /** 当前正在执行的停流任务 Promise：新 start() 先等待它落定，避免新旧 inProcessBridge/managedProc 交错覆盖 */
+  /** 当前正在执行的停流任务 Promise：新 start() 先等待它落定，避免新旧 inProcessBridge 交错覆盖 */
   private activeBridgeStopPromise: Promise<void> | null = null;
   /** 按 sessionId 追踪在途 end()：并发连点/跨端/巡检重复结束直接复用同一收尾结果，不报假错、不重复 /pull */
   private readonly endingSessions = new Map<
     string,
     Promise<{ ok: true; sessionId: string; endedAt: number } | { ok: false; error: string }>
   >();
-  private lastManagedStderr = "";
-  private lastManagedExitCode: number | null = null;
   private lastSentGridHash: string | null = null;
   private relaySessionId: string | null = null;
   private relayDramaName = "";
@@ -867,119 +728,38 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   private lastLazyAutoRecoverAttemptMs = 0;
 
   constructor(private readonly deps: CinemaActivityPluginDeps) {
-    this.fetchImpl = deps.fetchImpl ?? fetch;
     this.allowLocalFileFallback = deps.allowLocalFileFallback !== false;
     this.allowAutoSpawn = deps.allowAutoSpawn !== false;
-    this.spawnProcess = deps.spawnProcess ?? defaultSpawnProcess;
-    this.startPollIntervalMs = Math.max(10, Math.floor(deps.startPollIntervalMs ?? DEFAULT_START_POLL_INTERVAL_MS));
-    this.killGraceMs = Math.max(10, Math.floor(deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS));
     this.inProcessBridge = deps.inProcessBridge ?? null;
     this.injectedInProcessBridge = Boolean(deps.inProcessBridge);
-    this.useInProcessBridgeOverride = deps.useInProcessBridge;
   }
 
   private getCinemaConfig(): CinemaConfig {
     return mergeCinemaConfig(this.deps.getConfig().cinema);
   }
 
-  private shouldUseInProcessBridge(): boolean {
-    if (this.injectedInProcessBridge) return true;
-    if (this.useInProcessBridgeOverride !== undefined) return this.useInProcessBridgeOverride;
-    if (this.deps.fetchImpl || this.deps.spawnProcess) return false;
-    if (process.platform !== "darwin") return false;
-    const cfg = this.getCinemaConfig();
-    const cmd = cfg.command.trim().toLowerCase();
-    const isBuiltinCmd = cmd === "" || cmd === "cowatch" || cmd === "in-process";
-    const rawUrl = (cfg.bridgeUrl || "").trim();
-    const isLocalUrl = rawUrl === "" || isLoopbackBridgeUrl(rawUrl);
-    return isBuiltinCmd && isLocalUrl;
-  }
-
-  private getBridgeBaseUrl(): string | null {
-    const raw = this.getCinemaConfig().bridgeUrl;
-    if (!raw || !isValidHttpUrl(raw)) return null;
-    return raw.replace(/\/+$/, "");
-  }
-
   private hasBridgeConfigured(): boolean {
-    return this.shouldUseInProcessBridge() || Boolean(this.getBridgeBaseUrl());
+    return this.injectedInProcessBridge || process.platform === "darwin";
   }
 
-  private canAutoStart(cfg: CinemaConfig, baseUrl: string | null): boolean {
-    if (this.shouldUseInProcessBridge()) {
-      return this.allowAutoSpawn && cfg.autoStart;
-    }
-    return (
-      this.allowAutoSpawn &&
-      cfg.autoStart &&
-      Boolean(baseUrl && isLoopbackBridgeUrl(baseUrl)) &&
-      cfg.command.trim().length > 0
-    );
+  private canAutoStart(): boolean {
+    return this.hasBridgeConfigured() && this.allowAutoSpawn;
   }
 
   hasManagedProcess(): boolean {
-    return this.managedProc !== null || Boolean(this.inProcessBridge?.isRunning());
-  }
-
-  private async drainManagedStderr(timeoutMs = 100): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    await Promise.race([
-      this.managedStderrDone.catch(() => {}),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-    if (timer !== null) clearTimeout(timer);
-  }
-
-  /** 仅终止当前持有的自管子进程（不触发 launchAbort；传入 expectedProc 时仅在引用匹配时终止） */
-  private async terminateManagedProcOnly(expectedProc?: CinemaManagedProcess): Promise<void> {
-    const proc = this.managedProc;
-    if (!proc) return;
-    if (expectedProc && proc !== expectedProc) return;
-    this.managedProc = null;
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const exitedEarly = await Promise.race([
-      proc.exited.then(
-        () => true,
-        () => true,
-      ),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), this.killGraceMs);
-        timer.unref?.();
-      }),
-    ]);
-    if (timer !== null) clearTimeout(timer);
-    if (!exitedEarly) {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-      await proc.exited.catch(() => {});
-    }
+    return Boolean(this.inProcessBridge?.isRunning());
   }
 
   /** 仅在代次未变化、无结束/（可选）无启动并发且引用匹配时清理本次自建桥接，绝不误杀新会话或抬高代次 */
   private async cleanupOwnedBridgeIfUnchanged(opts: {
     expectedGen: number;
-    managedProc: CinemaManagedProcess | null;
     inProcessBridge: InProcessCoWatchBridge | null;
     requireNoActiveStart?: boolean;
   }): Promise<void> {
-    if (!opts.managedProc && !opts.inProcessBridge) return;
+    if (!opts.inProcessBridge) return;
     if (this.bridgeLifecycleGen !== opts.expectedGen || this.activeEndingCount > 0) return;
     if (opts.requireNoActiveStart && this.activeStartingCount > 0) return;
-    if (opts.managedProc) {
-      await this.terminateManagedProcOnly(opts.managedProc).catch(() => {});
-    }
-    if (opts.inProcessBridge && this.inProcessBridge === opts.inProcessBridge) {
+    if (this.inProcessBridge === opts.inProcessBridge) {
       const bridge = opts.inProcessBridge;
       await bridge.stop().catch(() => {});
       if (this.inProcessBridge === bridge && !this.injectedInProcessBridge) {
@@ -988,7 +768,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
   }
 
-  /** 优雅终止由 Psyber 本次自动拉起的本地采集子进程（SIGTERM → 宽限超时 SIGKILL） */
+  /** 停止进程内伴看采集引擎 */
   async stopManagedBridge(opts: { shutdown?: boolean } = {}): Promise<void> {
     this.bridgeLifecycleGen += 1;
     if (opts.shutdown) {
@@ -1003,7 +783,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       if (opts.shutdown) {
         await this.clearProposals().catch(() => {});
       }
-      await this.terminateManagedProcOnly();
       const bridge = this.inProcessBridge;
       if (bridge) {
         await bridge.stop().catch(() => {});
@@ -1044,162 +823,82 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     timeoutOverrideMs?: number,
     jsonBody?: Record<string, unknown>,
   ): Promise<{ ok: true; data: T } | { ok: false; error: string; status?: number }> {
-    if (this.shouldUseInProcessBridge()) {
-      if (!this.inProcessBridge) {
-        return { ok: false, error: "进程内伴看引擎未启动" };
-      }
-      if (signal?.aborted) {
-        return { ok: false, error: "已取消伴看采集请求" };
-      }
-      const timeoutMs = Math.max(100, timeoutOverrideMs ?? this.getCinemaConfig().timeoutMs);
-      const timeoutAc = new AbortController();
-      const combinedAc = new AbortController();
-      const forwardAbort = (reason: unknown) => {
-        if (!combinedAc.signal.aborted) {
-          combinedAc.abort(reason);
-        }
-      };
-      const onCallerAbort = () => forwardAbort(signal?.reason ?? new Error("已取消伴看采集请求"));
-      const onTimeoutAbort = () =>
-        forwardAbort(new Error(`进程内伴看采集请求超时（${timeoutMs}ms）`));
-      if (signal) {
-        signal.addEventListener("abort", onCallerAbort, { once: true });
-      }
-      timeoutAc.signal.addEventListener("abort", onTimeoutAbort, { once: true });
-      const reqPromise = this.inProcessBridge.requestJson<T>(
-        method,
-        relPath,
-        params,
-        jsonBody,
-        combinedAc.signal,
-      );
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      let onAbort: (() => void) | null = null;
-      try {
-        return await Promise.race([
-          reqPromise,
-          new Promise<{ ok: false; error: string }>((resolve) => {
-            timer = setTimeout(() => {
-              timeoutAc.abort();
-              resolve({ ok: false, error: `进程内伴看采集请求超时（${timeoutMs}ms）` });
-            }, timeoutMs);
-            timer.unref?.();
-            if (signal) {
-              onAbort = () => resolve({ ok: false, error: "已取消伴看采集请求" });
-              signal.addEventListener("abort", onAbort, { once: true });
-            }
-          }),
-        ]);
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-        timeoutAc.signal.removeEventListener("abort", onTimeoutAbort);
-        if (signal) {
-          signal.removeEventListener("abort", onCallerAbort);
-          if (onAbort) signal.removeEventListener("abort", onAbort);
-        }
-      }
+    if (!this.hasBridgeConfigured()) {
+      return { ok: false, error: "当前平台暂不支持内置伴看采集引擎（仅 macOS）" };
     }
-    const base = this.getBridgeBaseUrl();
-    if (!base) {
-      return { ok: false, error: "未配置本地伴看采集服务地址（cinema.bridgeUrl）" };
+    if (!this.inProcessBridge) {
+      return { ok: false, error: "进程内伴看引擎未启动" };
     }
-    const u = new URL(`${base}${relPath}`);
-    if (params) {
-      for (const [k, v] of Object.entries(params)) {
-        if (v !== undefined && v !== "") u.searchParams.set(k, v);
+    if (signal?.aborted) {
+      return { ok: false, error: "已取消伴看采集请求" };
+    }
+    const timeoutMs = Math.max(100, timeoutOverrideMs ?? this.getCinemaConfig().timeoutMs);
+    const timeoutAc = new AbortController();
+    const combinedAc = new AbortController();
+    const forwardAbort = (reason: unknown) => {
+      if (!combinedAc.signal.aborted) {
+        combinedAc.abort(reason);
       }
+    };
+    const onCallerAbort = () => forwardAbort(signal?.reason ?? new Error("已取消伴看采集请求"));
+    const onTimeoutAbort = () =>
+      forwardAbort(new Error(`进程内伴看采集请求超时（${timeoutMs}ms）`));
+    if (signal) {
+      signal.addEventListener("abort", onCallerAbort, { once: true });
     }
-    const timeoutMs = timeoutOverrideMs ?? this.getCinemaConfig().timeoutMs;
+    timeoutAc.signal.addEventListener("abort", onTimeoutAbort, { once: true });
+    const reqPromise = this.inProcessBridge.requestJson<T>(
+      method,
+      relPath,
+      params,
+      jsonBody,
+      combinedAc.signal,
+    );
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
     try {
-      const resp = await this.fetchImpl(u.toString(), {
-        method,
-        ...(jsonBody !== undefined
-          ? {
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(jsonBody),
-            }
-          : {}),
-        signal: combineAbortSignals(timeoutMs, signal),
-      });
-      if (!resp.ok) {
-        return { ok: false, error: `采集服务 HTTP ${resp.status}`, status: resp.status };
+      return await Promise.race([
+        reqPromise,
+        new Promise<{ ok: false; error: string }>((resolve) => {
+          timer = setTimeout(() => {
+            timeoutAc.abort();
+            resolve({ ok: false, error: `进程内伴看采集请求超时（${timeoutMs}ms）` });
+          }, timeoutMs);
+          timer.unref?.();
+          if (signal) {
+            onAbort = () => resolve({ ok: false, error: "已取消伴看采集请求" });
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      timeoutAc.signal.removeEventListener("abort", onTimeoutAbort);
+      if (signal) {
+        signal.removeEventListener("abort", onCallerAbort);
+        if (onAbort) signal.removeEventListener("abort", onAbort);
       }
-      const data = (await resp.json()) as T;
-      return { ok: true, data };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
   private async fetchBridgeImage(
     relPath: string,
     localFallbackPath?: string,
-    signal?: AbortSignal,
+    _signal?: AbortSignal,
   ): Promise<{ image: ToolResultImage; bytes: Uint8Array } | null> {
-    if (this.shouldUseInProcessBridge()) {
-      const res = await this.inProcessBridge?.readImage(relPath);
-      if (res && res.bytes.byteLength > 0 && res.bytes.byteLength <= DEFAULT_LLM_IMAGE_HARD_BYTES) {
-        return {
-          image: {
-            type: "image",
-            data: Buffer.from(res.bytes).toString("base64"),
-            mimeType: res.mimeType,
-          },
-          bytes: res.bytes,
-        };
-      }
-      if (this.allowLocalFileFallback && localFallbackPath && localFallbackPath.trim()) {
-        try {
-          const buf = new Uint8Array(await fs.readFile(localFallbackPath.trim()));
-          const strictMime = detectImageMimeStrict(buf);
-          if (strictMime && buf.byteLength > 0 && buf.byteLength <= DEFAULT_LLM_IMAGE_HARD_BYTES) {
-            return {
-              image: {
-                type: "image",
-                data: Buffer.from(buf).toString("base64"),
-                mimeType: strictMime,
-              },
-              bytes: buf,
-            };
-          }
-        } catch {
-          // ignore
-        }
-      }
-      return null;
+    if (!this.hasBridgeConfigured()) return null;
+    const res = await this.inProcessBridge?.readImage(relPath);
+    if (res && res.bytes.byteLength > 0 && res.bytes.byteLength <= DEFAULT_LLM_IMAGE_HARD_BYTES) {
+      return {
+        image: {
+          type: "image",
+          data: Buffer.from(res.bytes).toString("base64"),
+          mimeType: res.mimeType,
+        },
+        bytes: res.bytes,
+      };
     }
-    const base = this.getBridgeBaseUrl();
-    const timeoutMs = this.getCinemaConfig().timeoutMs;
-    if (base) {
-      try {
-        const resp = await this.fetchImpl(`${base}${relPath}`, {
-          method: "GET",
-          signal: combineAbortSignals(timeoutMs, signal),
-        });
-        if (resp.ok) {
-          const buf = new Uint8Array(await resp.arrayBuffer());
-          if (buf.byteLength > 0 && buf.byteLength <= DEFAULT_LLM_IMAGE_HARD_BYTES) {
-            return {
-              image: {
-                type: "image",
-                data: Buffer.from(buf).toString("base64"),
-                mimeType: detectImageMime(buf, resp.headers.get("content-type")),
-              },
-              bytes: buf,
-            };
-          }
-        }
-      } catch {
-        // 回退尝试本机文件读取
-      }
-    }
-    if (
-      this.allowLocalFileFallback &&
-      base &&
-      isLoopbackBridgeUrl(base) &&
-      localFallbackPath &&
-      localFallbackPath.trim()
-    ) {
+    if (this.allowLocalFileFallback && localFallbackPath && localFallbackPath.trim()) {
       try {
         const buf = new Uint8Array(await fs.readFile(localFallbackPath.trim()));
         const strictMime = detectImageMimeStrict(buf);
@@ -1214,7 +913,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           };
         }
       } catch {
-        // 忽略本机不可读文件
+        // ignore
       }
     }
     return null;
@@ -1222,30 +921,17 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
   /** 代理拉取最新动态分镜图二进制（支持 index=0/1，供 Flutter 跨端预览与快照展示） */
   async proxyLatestGridImage(
-    signal?: AbortSignal,
+    _signal?: AbortSignal,
     index = 0,
   ): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    if (!this.hasBridgeConfigured()) return null;
     const safeIndex = Number.isFinite(index) && index > 0 ? Math.trunc(index) : 0;
     const relPath = safeIndex > 0 ? `/api/grid.jpg?index=${safeIndex}` : "/api/grid.jpg";
-    if (this.shouldUseInProcessBridge()) {
-      const res = await this.inProcessBridge?.readImage(relPath);
-      if (!res || res.bytes.byteLength === 0 || res.bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) return null;
-      return res;
-    }
-    const base = this.getBridgeBaseUrl();
-    if (!base) return null;
-    try {
-      const resp = await this.fetchImpl(`${base}${relPath}`, {
-        method: "GET",
-        signal: combineAbortSignals(this.getCinemaConfig().timeoutMs, signal),
-      });
-      if (!resp.ok) return null;
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      if (bytes.byteLength === 0 || bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) return null;
-      return { bytes, mimeType: detectImageMime(bytes, resp.headers.get("content-type")) };
-    } catch {
+    const res = await this.inProcessBridge?.readImage(relPath);
+    if (!res || res.bytes.byteLength === 0 || res.bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) {
       return null;
     }
+    return res;
   }
 
   private resolveCanonicalDrama(rawDrama?: string): string {
@@ -1472,65 +1158,17 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   }> {
     const explicitDrama = (drama ?? "").trim();
     let targetDrama = this.resolveCurrentDramaName(drama);
-    if (this.shouldUseInProcessBridge()) {
-      if (!this.inProcessBridge || !this.inProcessBridge.isRunning()) {
-        if (!targetDrama) {
-          return {
-            bridgeOk: true,
-            drama: "",
-            characters: [],
-            proposals: this.listProposals(),
-          };
-        }
-      } else if (!explicitDrama) {
-        // 未显式指定 drama 时，先对齐进程内 /health 的活窗口状态，防止运行中关窗仍返回旧剧角色表
-        const healthRes = await this.bridgeJson<CinemaBridgeHealth>(
-          "GET",
-          "/health",
-          undefined,
-          signal,
-          Math.min(this.getCinemaConfig().timeoutMs, 1500),
-        );
-        if (healthRes.ok && healthRes.data?.has_window === false) {
-          return {
-            bridgeOk: true,
-            drama: "",
-            characters: [],
-            proposals: this.listProposals(),
-          };
-        }
-      }
-    } else if (!targetDrama) {
-      if (!this.hasBridgeConfigured()) {
-        return {
-          bridgeOk: false,
-          error: "未配置本地伴看采集服务地址（cinema.bridgeUrl）",
-          drama: "",
-          characters: [],
-          proposals: this.listProposals(),
-        };
-      }
-      const healthRes = await this.bridgeJson<CinemaBridgeHealth>(
-        "GET",
-        "/health",
-        undefined,
-        signal,
-        Math.min(this.getCinemaConfig().timeoutMs, 1500),
-      );
-      if (!healthRes.ok) {
-        return {
-          bridgeOk: false,
-          error: healthRes.error,
-          ...(healthRes.status !== undefined ? { status: healthRes.status } : {}),
-          drama: "",
-          characters: [],
-          proposals: this.listProposals(),
-        };
-      }
-      const healthHasWindow =
-        typeof healthRes.data?.has_window === "boolean" ? healthRes.data.has_window : undefined;
-      const liveDrama = this.resolveUsableDrama(healthRes.data?.active_drama, healthHasWindow);
-      if (!liveDrama) {
+    if (!this.hasBridgeConfigured()) {
+      return {
+        bridgeOk: false,
+        error: "当前平台暂不支持内置伴看采集引擎（仅 macOS）",
+        drama: "",
+        characters: [],
+        proposals: this.listProposals(),
+      };
+    }
+    if (!this.inProcessBridge || !this.inProcessBridge.isRunning()) {
+      if (!targetDrama) {
         return {
           bridgeOk: true,
           drama: "",
@@ -1538,7 +1176,23 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           proposals: this.listProposals(),
         };
       }
-      targetDrama = liveDrama;
+    } else if (!explicitDrama) {
+      // 未显式指定 drama 时，先对齐进程内 /health 的活窗口状态，防止运行中关窗仍返回旧剧角色表
+      const healthRes = await this.bridgeJson<CinemaBridgeHealth>(
+        "GET",
+        "/health",
+        undefined,
+        signal,
+        Math.min(this.getCinemaConfig().timeoutMs, 1500),
+      );
+      if (healthRes.ok && healthRes.data?.has_window === false) {
+        return {
+          bridgeOk: true,
+          drama: "",
+          characters: [],
+          proposals: this.listProposals(),
+        };
+      }
     }
     const res = await this.bridgeJson<{
       ok?: boolean;
@@ -1694,7 +1348,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (!res.ok) {
       const errMsg =
         res.status === 404
-          ? "当前本地 cowatch 采集服务版本暂不支持批量导入角色接口（/api/characters/import），请重启最新版 cowatch serve。"
+          ? "当前进程内伴看引擎不支持批量导入角色接口（/api/characters/import）。"
           : res.error;
       return {
         ok: false,
@@ -1740,35 +1394,19 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   async proxyCharacterAvatar(
     name: string,
     drama?: string,
-    signal?: AbortSignal,
+    _signal?: AbortSignal,
   ): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    if (!this.hasBridgeConfigured()) return null;
     const cleanName = name.trim();
     if (!cleanName) return null;
     const targetDrama = this.resolveCurrentDramaName(drama);
     if (!targetDrama) return null;
-    if (this.shouldUseInProcessBridge()) {
-      const params = new URLSearchParams({ name: cleanName, drama: targetDrama });
-      const res = await this.inProcessBridge?.readImage(`/api/avatar?${params.toString()}`);
-      if (!res || res.bytes.byteLength === 0 || res.bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) return null;
-      return res;
-    }
-    const base = this.getBridgeBaseUrl();
-    if (!base || !cleanName) return null;
-    const u = new URL(`${base}/api/avatar`);
-    u.searchParams.set("name", cleanName);
-    u.searchParams.set("drama", targetDrama);
-    try {
-      const resp = await this.fetchImpl(u.toString(), {
-        method: "GET",
-        signal: combineAbortSignals(this.getCinemaConfig().timeoutMs, signal),
-      });
-      if (!resp.ok) return null;
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      if (bytes.byteLength === 0 || bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) return null;
-      return { bytes, mimeType: detectImageMime(bytes, resp.headers.get("content-type")) };
-    } catch {
+    const params = new URLSearchParams({ name: cleanName, drama: targetDrama });
+    const res = await this.inProcessBridge?.readImage(`/api/avatar?${params.toString()}`);
+    if (!res || res.bytes.byteLength === 0 || res.bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) {
       return null;
     }
+    return res;
   }
 
   async getProposalPreviewImage(
@@ -2619,69 +2257,39 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     });
   }
 
-  /** 非破坏性探测本地采集服务健康态（用于抽屉与设置展示） */
-  async probeBridgeStatus(signal?: AbortSignal): Promise<CinemaBridgeStatus> {
+  /** 非破坏性探测进程内采集引擎健康态（用于抽屉与设置展示） */
+  async probeBridgeStatus(_signal?: AbortSignal): Promise<CinemaBridgeStatus> {
     const cfg = this.getCinemaConfig();
-    const base = this.getBridgeBaseUrl();
-    const canAutoStart = this.canAutoStart(cfg, base);
+    const canAutoStart = this.canAutoStart();
     const managedByServer = this.hasManagedProcess();
     const relayStats = this.getRelayStats();
     const common = {
-      autoStart: cfg.autoStart,
       canAutoStart,
       managedByServer,
-      stopOnEnd: cfg.stopOnEnd,
       relayEnabled: cfg.relayEnabled,
       relaySegmentsCount: relayStats.segmentsCount,
       relayChars: relayStats.totalChars,
       proactiveCommentEnabled: cfg.proactiveCommentEnabled,
     };
-    if (this.shouldUseInProcessBridge()) {
-      if (!this.inProcessBridge || !this.inProcessBridge.isRunning()) {
-        return {
-          bridgeUrl: "in-process",
-          configured: true,
-          reachable: false,
-          ...common,
-        };
-      }
-      const res = await this.inProcessBridge.requestJson<CinemaBridgeHealth>("GET", "/health");
-      if (!res.ok) {
-        return {
-          bridgeUrl: "in-process",
-          configured: true,
-          reachable: false,
-          ...common,
-          error: res.error,
-        };
-      }
+    if (!this.hasBridgeConfigured()) {
       return {
-        bridgeUrl: "in-process",
-        configured: true,
-        reachable: Boolean(res.data?.ok !== false),
-        ...common,
-        health: res.data,
-      };
-    }
-    if (!base) {
-      return {
-        bridgeUrl: cfg.bridgeUrl,
         configured: false,
         reachable: false,
         ...common,
         canAutoStart: false,
+        error: "当前平台暂不支持内置伴看采集引擎（仅 macOS）",
       };
     }
-    const res = await this.bridgeJson<CinemaBridgeHealth>(
-      "GET",
-      "/health",
-      undefined,
-      signal,
-      Math.min(cfg.timeoutMs, 1500),
-    );
+    if (!this.inProcessBridge || !this.inProcessBridge.isRunning()) {
+      return {
+        configured: true,
+        reachable: false,
+        ...common,
+      };
+    }
+    const res = await this.inProcessBridge.requestJson<CinemaBridgeHealth>("GET", "/health");
     if (!res.ok) {
       return {
-        bridgeUrl: base,
         configured: true,
         reachable: false,
         ...common,
@@ -2689,7 +2297,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       };
     }
     return {
-      bridgeUrl: base,
       configured: true,
       reachable: Boolean(res.data?.ok !== false),
       ...common,
@@ -2698,32 +2305,26 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   }
 
   /**
-   * 开启伴看前确保采集服务已就绪：
-   * - 已运行则直接复用（不重复拉起，也不接管外部手动进程）；
-   * - 未运行且允许本地自启时，通过 spawnProcess 拉起并短轮询 /health 至多 startTimeoutMs；
-   * - 若失败或超时，清理自起子进程并返回 readable error，绝不阻断纯对话伴看。
+   * 开启伴看前确保进程内采集引擎已就绪：
+   * - 按需启动 InProcessCoWatchBridge；
+   * - 若当前平台不支持或启动失败，返回可读 error，绝不阻断纯对话伴看。
    */
   private async ensureBridgeStarted(
     signal?: AbortSignal,
     opts: { expectedGen?: number; requireActiveSession?: boolean } = {},
   ): Promise<{
     bridge: CinemaBridgeStatus;
-    startedManagedProc: CinemaManagedProcess | null;
     startedInProcessBridge: InProcessCoWatchBridge | null;
   }> {
     return this.launchMutex.runExclusive(async () => {
       const makeCancelled = (base?: CinemaBridgeStatus): CinemaBridgeStatus => {
         const cfg = this.getCinemaConfig();
-        const bridgeUrl = this.getBridgeBaseUrl() ?? "";
         const relayStats = this.getRelayStats();
         return {
           ...(base ?? {
             configured: this.hasBridgeConfigured(),
-            bridgeUrl,
             reachable: false,
-            autoStart: cfg.autoStart,
-            canAutoStart: this.canAutoStart(cfg, bridgeUrl || null),
-            stopOnEnd: cfg.stopOnEnd,
+            canAutoStart: this.canAutoStart(),
             relayEnabled: cfg.relayEnabled,
             relaySegmentsCount: relayStats.segmentsCount,
             relayChars: relayStats.totalChars,
@@ -2732,13 +2333,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           }),
           reachable: false,
           managedByServer: false,
-          error: "已取消拉起伴看采集服务",
+          error: "已取消拉起伴看采集引擎",
         };
       };
       if (signal?.aborted || this.isBridgeStartStale(opts)) {
         return {
           bridge: makeCancelled(),
-          startedManagedProc: null,
           startedInProcessBridge: null,
         };
       }
@@ -2756,339 +2356,79 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
           return {
             bridge: makeCancelled(initial),
-            startedManagedProc: null,
             startedInProcessBridge: null,
           };
         }
         if (initial.reachable || !initial.configured || !initial.canAutoStart) {
           return {
             bridge: initial,
-            startedManagedProc: null,
             startedInProcessBridge: null,
           };
         }
-        if (this.shouldUseInProcessBridge()) {
-          const cfg = this.getCinemaConfig();
-          const wasRunningBefore = Boolean(this.inProcessBridge?.isRunning());
-          let bridge = this.inProcessBridge;
-          let createdOrStartedBridge: InProcessCoWatchBridge | null = null;
-          try {
-            if (!bridge) {
-              const envDataDir = cfg.env?.COWATCH_DATA_DIR?.trim();
-              const dataDir =
-                envDataDir || (this.deps.dataDir ? path.join(this.deps.dataDir, "cowatch") : undefined);
-              bridge = new InProcessCoWatchBridge({
-                dataDir,
-                cowatchDir: this.deps.cowatchDir ? expandHomePath(this.deps.cowatchDir) : undefined,
-                stateFile: cfg.env?.COWATCH_STATE_FILE,
-                cursorFile: cfg.env?.COWATCH_CURSOR_FILE,
-                packFilename: cfg.env?.COWATCH_PACK_FILENAME,
-                helperBinOverride: cfg.env?.COWATCH_HELPER_BIN,
-                subtitleLang: cfg.env?.COWATCH_SUBTITLE_LANG,
-                engineOpts: {
-                  resolveDramaAlias: (raw) => this.resolveCanonicalDrama(raw) || null,
-                },
-              });
-              this.inProcessBridge = bridge;
-            }
-            if (!wasRunningBefore) {
-              createdOrStartedBridge = bridge;
-            }
-            await bridge.startAsync(ac.signal);
-            if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
-              await bridge.stop().catch(() => {});
-              if (this.inProcessBridge === bridge && !this.injectedInProcessBridge) {
-                this.inProcessBridge = null;
-              }
-              return {
-                bridge: makeCancelled(initial),
-                startedManagedProc: null,
-                startedInProcessBridge: null,
-              };
-            }
-            const probed = await this.probeBridgeStatus(ac.signal);
-            if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
-              await bridge.stop().catch(() => {});
-              if (this.inProcessBridge === bridge && !this.injectedInProcessBridge) {
-                this.inProcessBridge = null;
-              }
-              return {
-                bridge: makeCancelled(probed),
-                startedManagedProc: null,
-                startedInProcessBridge: null,
-              };
-            }
-            return {
-              bridge: probed,
-              startedManagedProc: null,
-              startedInProcessBridge: createdOrStartedBridge,
-            };
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (bridge && !this.injectedInProcessBridge) {
-              await bridge.stop().catch(() => {});
-              if (this.inProcessBridge === bridge) {
-                this.inProcessBridge = null;
-              }
-            }
-            return {
-              bridge: {
-                ...initial,
-                reachable: false,
-                managedByServer: false,
-                error: ac.signal.aborted || this.isBridgeStartStale(opts)
-                  ? "已取消拉起伴看采集服务"
-                  : `进程内伴看采集引擎启动失败：${msg}`,
-              },
-              startedManagedProc: null,
-              startedInProcessBridge: null,
-            };
-          }
-        }
-
-        const cfg = this.getCinemaConfig();
-        const base = this.getBridgeBaseUrl();
-        if (!base) {
-          return {
-            bridge: initial,
-            startedManagedProc: null,
-            startedInProcessBridge: null,
-          };
-        }
-
-        if (this.managedProc) {
-          // 若曾以 stopOnEnd=false 保留旧热进程但当前配置（如新 bridgeUrl 端口）已不可达，先清理失配旧进程再重拉
-          await this.terminateManagedProcOnly();
-        }
-        if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
-          return {
-            bridge: makeCancelled(initial),
-            startedManagedProc: null,
-            startedInProcessBridge: null,
-          };
-        }
-
-        const env: Record<string, string> = {};
-        for (const [k, v] of Object.entries(process.env)) {
-          if (v !== undefined) env[k] = v;
-        }
-        const u = new URL(base);
-        const port = u.port || (u.protocol === "https:" ? "443" : "80");
-        env.COWATCH_HOST = u.hostname === "[::1]" ? "::1" : u.hostname;
-        env.COWATCH_PORT = port;
-        if (this.deps.dataDir && !env.COWATCH_DATA_DIR) {
-          env.COWATCH_DATA_DIR = path.join(this.deps.dataDir, "cowatch");
-        }
-
-        let resolvedCwd: string | undefined;
-        let resolvedCommand = expandHomePath(cfg.command);
-        let resolvedArgs = [...cfg.args];
-
-        if (cfg.cwd && cfg.cwd.trim()) {
-          resolvedCwd = path.resolve(expandHomePath(cfg.cwd));
-          try {
-            const st = await fs.stat(resolvedCwd);
-            if (!st.isDirectory()) {
-              return {
-                bridge: {
-                  ...initial,
-                  managedByServer: false,
-                  error: `自动拉起采集服务失败：工作目录不是文件夹（${resolvedCwd}）`,
-                },
-                startedManagedProc: null,
-                startedInProcessBridge: null,
-              };
-            }
-          } catch {
-            return {
-              bridge: {
-                ...initial,
-                managedByServer: false,
-                error: `自动拉起采集服务失败：工作目录不存在（${resolvedCwd}）`,
-              },
-              startedManagedProc: null,
-              startedInProcessBridge: null,
-            };
-          }
-        } else if (cfg.command.trim() === "cowatch") {
-          // 未显式配置 cwd 且使用默认 cowatch 命令时，优先自动发现主仓内置 cowatch/ 目录
-          const candidateCowatchDir = this.deps.cowatchDir
-            ? path.resolve(expandHomePath(this.deps.cowatchDir))
-            : path.resolve(import.meta.dir, "../../../cowatch");
-          const candidateHelper = path.join(candidateCowatchDir, "youku_helper.swift");
-          const candidateBin = path.join(candidateCowatchDir, "youku_helper");
-          const hasBuiltinCowatch =
-            (await fs
-              .stat(candidateHelper)
-              .then((st) => st.isFile())
-              .catch(() => false)) ||
-            (await fs
-              .stat(candidateBin)
-              .then((st) => st.isFile())
-              .catch(() => false));
-          if (hasBuiltinCowatch) {
-            resolvedCwd = candidateCowatchDir;
-          }
-        }
-
-        if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
-          return {
-            bridge: makeCancelled(initial),
-            startedManagedProc: null,
-            startedInProcessBridge: null,
-          };
-        }
-
-        if (
-          resolvedCwd &&
-          !path.isAbsolute(resolvedCommand) &&
-          (resolvedCommand.includes("/") || resolvedCommand.includes("\\"))
-        ) {
-          resolvedCommand = path.resolve(resolvedCwd, resolvedCommand);
-        }
-
-        if (cfg.env) {
-          Object.assign(env, cfg.env);
-        }
-
-        this.lastManagedStderr = "";
-        this.lastManagedExitCode = null;
-        this.managedStderrDone = Promise.resolve();
-
-        let proc: CinemaManagedProcess;
+        const wasRunningBefore = Boolean(this.inProcessBridge?.isRunning());
+        let bridge = this.inProcessBridge;
+        let createdOrStartedBridge: InProcessCoWatchBridge | null = null;
         try {
-          proc = this.spawnProcess({
-            command: resolvedCommand,
-            args: resolvedArgs,
-            ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
-            env,
-          });
+          if (!bridge) {
+            const dataDir = this.deps.dataDir ? path.join(this.deps.dataDir, "cowatch") : undefined;
+            bridge = new InProcessCoWatchBridge({
+              dataDir,
+              cowatchDir: this.deps.cowatchDir ? expandHomePath(this.deps.cowatchDir) : undefined,
+              engineOpts: {
+                resolveDramaAlias: (raw) => this.resolveCanonicalDrama(raw) || null,
+              },
+            });
+            this.inProcessBridge = bridge;
+          }
+          if (!wasRunningBefore) {
+            createdOrStartedBridge = bridge;
+          }
+          await bridge.startAsync(ac.signal);
+          if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
+            await bridge.stop().catch(() => {});
+            if (this.inProcessBridge === bridge && !this.injectedInProcessBridge) {
+              this.inProcessBridge = null;
+            }
+            return {
+              bridge: makeCancelled(initial),
+              startedInProcessBridge: null,
+            };
+          }
+          const probed = await this.probeBridgeStatus(ac.signal);
+          if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
+            await bridge.stop().catch(() => {});
+            if (this.inProcessBridge === bridge && !this.injectedInProcessBridge) {
+              this.inProcessBridge = null;
+            }
+            return {
+              bridge: makeCancelled(probed),
+              startedInProcessBridge: null,
+            };
+          }
+          return {
+            bridge: probed,
+            startedInProcessBridge: createdOrStartedBridge,
+          };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          if (bridge && !this.injectedInProcessBridge) {
+            await bridge.stop().catch(() => {});
+            if (this.inProcessBridge === bridge) {
+              this.inProcessBridge = null;
+            }
+          }
           return {
             bridge: {
               ...initial,
+              reachable: false,
               managedByServer: false,
-              error: `自动拉起伴看采集服务失败（${msg}）；请检查 cinema.command（当前：${resolvedCommand}）`,
+              error: ac.signal.aborted || this.isBridgeStartStale(opts)
+                ? "已取消拉起伴看采集引擎"
+                : `进程内伴看采集引擎启动失败：${msg}`,
             },
-            startedManagedProc: null,
             startedInProcessBridge: null,
           };
         }
-
-        this.managedProc = proc;
-        this.managedStderrDone = attachStderrTail(proc.stderr, (chunk) => {
-          this.lastManagedStderr = (this.lastManagedStderr + chunk).slice(-1500);
-        });
-        void proc.exited.then(
-          (code) => {
-            if (this.managedProc === proc) {
-              this.managedProc = null;
-            }
-            this.lastManagedExitCode = code ?? null;
-          },
-          () => {
-            if (this.managedProc === proc) {
-              this.managedProc = null;
-            }
-          },
-        );
-
-        const deadline = Date.now() + cfg.startTimeoutMs;
-        let lastProbe = initial;
-        while (!ac.signal.aborted && !this.isBridgeStartStale(opts)) {
-          lastProbe = await this.probeBridgeStatus(ac.signal);
-          if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
-            await this.terminateManagedProcOnly(proc);
-            return {
-              bridge: makeCancelled(lastProbe),
-              startedManagedProc: null,
-              startedInProcessBridge: null,
-            };
-          }
-          if (lastProbe.reachable) {
-            return {
-              bridge: lastProbe,
-              startedManagedProc: proc,
-              startedInProcessBridge: null,
-            };
-          }
-          const activeProc = this.managedProc;
-          if (!activeProc) {
-            await this.drainManagedStderr();
-            const detail = summarizeStderr(this.lastManagedStderr);
-            const codeText =
-              this.lastManagedExitCode !== null ? `退出码 ${this.lastManagedExitCode}` : "进程已退出";
-            return {
-              bridge: {
-                ...lastProbe,
-                reachable: false,
-                managedByServer: false,
-                error: `自动拉起伴看采集服务失败（${codeText}）${detail ? `：${detail}` : ""}`,
-              },
-              startedManagedProc: null,
-              startedInProcessBridge: null,
-            };
-          }
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) break;
-
-          const stepMs = Math.min(this.startPollIntervalMs, remaining);
-          await new Promise<void>((resolve) => {
-            let done = false;
-            const finish = () => {
-              if (done) return;
-              done = true;
-              clearTimeout(timer);
-              ac.signal.removeEventListener("abort", finish);
-              resolve();
-            };
-            const timer = setTimeout(finish, stepMs);
-            timer.unref?.();
-            ac.signal.addEventListener("abort", finish, { once: true });
-            void activeProc.exited.then(finish, finish);
-          });
-        }
-
-        if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
-          await this.terminateManagedProcOnly(proc);
-          return {
-            bridge: makeCancelled(lastProbe),
-            startedManagedProc: null,
-            startedInProcessBridge: null,
-          };
-        }
-
-        const finalProbe = await this.probeBridgeStatus(ac.signal);
-        if (ac.signal.aborted || this.isBridgeStartStale(opts)) {
-          await this.terminateManagedProcOnly(proc);
-          return {
-            bridge: makeCancelled(finalProbe),
-            startedManagedProc: null,
-            startedInProcessBridge: null,
-          };
-        }
-        if (finalProbe.reachable) {
-          return {
-            bridge: finalProbe,
-            startedManagedProc: proc,
-            startedInProcessBridge: null,
-          };
-        }
-
-        await this.terminateManagedProcOnly(proc);
-        await this.drainManagedStderr();
-        const detail = summarizeStderr(this.lastManagedStderr);
-        return {
-          bridge: {
-            ...finalProbe,
-            reachable: false,
-            managedByServer: false,
-            error: `自动拉起伴看采集服务超时（${cfg.startTimeoutMs}ms 内未就绪）${detail ? `：${detail}` : ""}`,
-          },
-          startedManagedProc: null,
-          startedInProcessBridge: null,
-        };
       } finally {
         signal?.removeEventListener("abort", onExternalAbort);
         if (this.launchAbort === ac) {
@@ -3130,7 +2470,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
 
     const metaPatch: Record<string, unknown> = {
-      bridgeUrl: bridge.bridgeUrl,
       bridgeConnected: bridge.reachable,
       ...(bridge.managedByServer ? { bridgeManagedByServer: true } : {}),
       ...(detectedDrama ? { dramaName: detectedDrama } : {}),
@@ -3205,13 +2544,11 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const cfg = this.getCinemaConfig();
     const {
       bridge: initialBridge,
-      startedManagedProc,
       startedInProcessBridge,
     } = await this.ensureBridgeStarted(signal, guard);
     const cleanupOwnedIfUnchanged = async () => {
       await this.cleanupOwnedBridgeIfUnchanged({
         expectedGen: startGen,
-        managedProc: startedManagedProc,
         inProcessBridge: startedInProcessBridge,
         requireNoActiveStart: true,
       });
@@ -3282,9 +2619,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (this.shuttingDown || signal?.aborted || this.activeEndingCount > 0 || !this.getActiveSession()) {
       return false;
     }
-    const cfg = this.getCinemaConfig();
-    const base = this.getBridgeBaseUrl();
-    if (!this.canAutoStart(cfg, base)) return false;
+    if (!this.canAutoStart()) return false;
     const nowMs = this.deps.clock.now();
     if (
       this.lastLazyAutoRecoverAttemptMs > 0 &&
@@ -3306,7 +2641,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   ): Promise<{ ok: boolean; enabled: boolean; error?: string }> {
     const flag = typeof enabled === "boolean" ? enabled : this.getCinemaConfig().audioRewindEnabled;
     if (!this.hasBridgeConfigured()) {
-      return { ok: false, enabled: flag, error: "未配置本地伴看采集服务地址" };
+      return { ok: false, enabled: flag, error: "当前平台暂不支持内置伴看采集引擎（仅 macOS）" };
     }
     const res = await this.bridgeJson<{ ok?: boolean; audio_rewind_enabled?: boolean }>(
       "POST",
@@ -3368,96 +2703,13 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         error: "伴看音频缓存仅保留最近 60 秒，请求时刻已超出范围",
       };
     }
-    if (this.shouldUseInProcessBridge()) {
-      if (!this.inProcessBridge) {
-        return { ok: false, code: "UNAVAILABLE", error: "进程内伴看引擎未启动" };
-      }
-      return this.inProcessBridge.extractAudioClip({ secondsAgo, durationSec });
+    if (!this.hasBridgeConfigured()) {
+      return { ok: false, code: "UNCONFIGURED", error: "当前平台暂不支持内置伴看采集引擎（仅 macOS）" };
     }
-    const base = this.getBridgeBaseUrl();
-    if (!base) {
-      return { ok: false, code: "UNCONFIGURED", error: "未配置本地伴看采集服务地址" };
+    if (!this.inProcessBridge) {
+      return { ok: false, code: "UNAVAILABLE", error: "进程内伴看引擎未启动" };
     }
-
-    const url = new URL(`${base}/api/audio_clip`);
-    url.searchParams.set("seconds_ago", String(secondsAgo));
-    url.searchParams.set("duration_sec", String(durationSec));
-
-    const ctrl = new AbortController();
-    const timeoutMs = Math.max(cfg.timeoutMs, 8000);
-    const timer = setTimeout(() => ctrl.abort(new Error("cinema audio clip timeout")), timeoutMs);
-    const onAbort = () => ctrl.abort(opts.signal?.reason);
-    if (opts.signal) {
-      if (opts.signal.aborted) ctrl.abort(opts.signal.reason);
-      else opts.signal.addEventListener("abort", onAbort, { once: true });
-    }
-    try {
-      const resp = await this.fetchImpl(url.toString(), {
-        method: "GET",
-        signal: ctrl.signal,
-      });
-      if (!resp.ok) {
-        let errMsg = `HTTP ${resp.status}`;
-        let outOfRange = resp.status === 410;
-        let code: "DISABLED" | "OUT_OF_RANGE" | "UNAVAILABLE" | "EMPTY" =
-          resp.status === 410 ? "OUT_OF_RANGE" : resp.status === 409 ? "DISABLED" : "EMPTY";
-        try {
-          const data = (await resp.json()) as {
-            error?: string;
-            out_of_range?: boolean;
-            code?: string;
-          };
-          if (typeof data.error === "string" && data.error.trim()) {
-            errMsg = data.error.trim();
-          }
-          if (data.out_of_range || data.code === "OUT_OF_RANGE") {
-            outOfRange = true;
-            code = "OUT_OF_RANGE";
-          } else if (data.code === "DISABLED" || data.code === "PAUSED") {
-            code = "DISABLED";
-          }
-        } catch {
-          // 忽略非 JSON 错误体
-        }
-        return {
-          ok: false,
-          code,
-          ...(outOfRange ? { outOfRange: true } : {}),
-          error: errMsg,
-        };
-      }
-
-      const contentLength = Number(resp.headers.get("content-length") ?? "0");
-      if (Number.isFinite(contentLength) && contentLength > MAX_MEDIA_UPLOAD_BYTES) {
-        return { ok: false, code: "UNAVAILABLE", error: "伴看音频片段体积超出上限" };
-      }
-
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      if (bytes.byteLength === 0) {
-        return { ok: false, code: "EMPTY", error: "伴看音频片段为空" };
-      }
-      if (bytes.byteLength > MAX_MEDIA_UPLOAD_BYTES) {
-        return { ok: false, code: "UNAVAILABLE", error: "伴看音频片段体积超出上限" };
-      }
-      const mimeType = normalizeAudioMimeType(resp.headers.get("content-type") || "audio/mp4");
-      const hdrDur = Number(resp.headers.get("x-audio-duration") ?? "");
-      const hdrBuffered = Number(resp.headers.get("x-audio-buffered-sec") ?? "");
-      const hdrHasSound = resp.headers.get("x-audio-has-sound");
-      return {
-        ok: true,
-        bytes,
-        mimeType,
-        durationSec: Number.isFinite(hdrDur) && hdrDur > 0 ? hdrDur : durationSec,
-        hasAudio: hdrHasSound === null ? true : hdrHasSound !== "0" && hdrHasSound !== "false",
-        bufferedSec: Number.isFinite(hdrBuffered) && hdrBuffered >= 0 ? hdrBuffered : 0,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, code: "UNAVAILABLE", error: `拉取伴看回溯音频失败：${msg}` };
-    } finally {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-    }
+    return this.inProcessBridge.extractAudioClip({ secondsAgo, durationSec });
   }
 
   /** 供客户端伴看条与全屏悬浮窗一键捞回刚刚剧声并落盘 media/ 挂到待发区 */
@@ -3840,14 +3092,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         const cfg = this.getCinemaConfig();
         const {
           bridge: initialBridge,
-          startedManagedProc,
           startedInProcessBridge,
         } = await this.ensureBridgeStarted(opts.signal, { expectedGen: startGen });
         let bridge = initialBridge;
         const cleanupNewlyStartedBridge = async () => {
           await this.cleanupOwnedBridgeIfUnchanged({
             expectedGen: startGen,
-            managedProc: startedManagedProc,
             inProcessBridge: startedInProcessBridge,
           });
         };
@@ -3869,7 +3119,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
         }
 
-        if (bridge.reachable && this.shouldUseInProcessBridge() && bridge.health?.has_window === false) {
+        if (bridge.reachable && this.hasBridgeConfigured() && bridge.health?.has_window === false) {
           await this.bridgeJson(
             "POST",
             "/auto_window",
@@ -3953,7 +3203,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           ...(typeof bridge.health?.audio_rewind_supported === "boolean"
             ? { audioRewindSupported: bridge.health.audio_rewind_supported }
             : {}),
-          bridgeUrl: bridge.bridgeUrl,
           bridgeConnected: bridge.reachable,
           ...(bridge.managedByServer ? { bridgeManagedByServer: true } : {}),
           ...(bridge.reachable ? { latestFrameUrl: `/api/v1/activities/cinema/grid?t=${nowMs}` } : {}),
@@ -4047,7 +3296,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const stopOrPauseBridgeNow = async () => {
       if (bridgeStoppedOrPaused) return;
       bridgeStoppedOrPaused = true;
-      if (this.hasManagedProcess() && cfg.stopOnEnd) {
+      if (this.hasManagedProcess()) {
         await this.stopManagedBridge().catch(() => {});
       } else if (cfg.syncPauseResume && this.hasBridgeConfigured()) {
         await this.bridgeJson("POST", "/pause").catch(() => {});
@@ -4786,7 +4035,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   registerTools(registry: ToolRegistry): void {
     const ensureBridgeReady = (): { ok: true } | { ok: false; output: string } => {
       if (!this.hasBridgeConfigured()) {
-        return { ok: false, output: "未配置本地伴看采集服务地址（cinema.bridgeUrl）。" };
+        return { ok: false, output: "当前平台暂不支持内置伴看采集引擎（仅 macOS）。" };
       }
       return { ok: true };
     };
@@ -4892,7 +4141,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           if (listed.status === 404) {
             return {
               ok: false,
-              output: "当前本地 cowatch 采集服务版本暂不支持角色表接口（/api/characters），请重启最新版 cowatch serve。",
+              output: "当前进程内伴看引擎不支持角色表接口（/api/characters）。",
             };
           }
           return {
@@ -4976,7 +4225,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             if (cropRes.status === 404) {
               return {
                 ok: false,
-                output: "当前本地 cowatch 采集服务版本暂不支持人脸预抠图确认接口（/api/characters/preview_crop），请重启最新版 cowatch serve。",
+                output: "当前进程内伴看引擎不支持人脸预抠图确认接口（/api/characters/preview_crop）。",
               };
             }
             return { ok: false, output: `预抠角色人脸失败：${cropRes.error}` };
@@ -5125,7 +4374,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           if (listed.status === 404) {
             return {
               ok: false,
-              output: "当前本地 cowatch 采集服务版本暂不支持角色表接口（/api/characters），请重启最新版 cowatch serve。",
+              output: "当前进程内伴看引擎不支持角色表接口（/api/characters）。",
             };
           }
           return {
@@ -5268,7 +4517,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           return { ok: false, output: res.data?.error || "未找到可回看的历史关键帧" };
         }
 
-        const frameBridgeBase = this.getBridgeBaseUrl();
         const images: ToolResultImage[] = [];
         let frameBytes: Uint8Array | undefined;
         let frameMime: string | undefined;
@@ -5294,7 +4542,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           }
         } else if (
           this.allowLocalFileFallback &&
-          (this.shouldUseInProcessBridge() || (frameBridgeBase && isLoopbackBridgeUrl(frameBridgeBase))) &&
+          this.hasBridgeConfigured() &&
           typeof res.data.image_path === "string" &&
           res.data.image_path.trim()
         ) {

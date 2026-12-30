@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 describe("tool_result_folding 单元测试", () => {
-  test("resolveEffectiveToolCall 正确解包 tool_call / call_tool 并支持 fallbackCall 兜底", () => {
+  test("resolveEffectiveToolCall 正确解包 tool_call 并支持 fallbackCall 兜底", () => {
     const direct = resolveEffectiveToolCall("tool_call", {
       name: "hub.book_read_chapter",
       arguments: { item_id: "book-1", chapter: 8 },
@@ -31,7 +31,7 @@ describe("tool_result_folding 单元测试", () => {
     expect(direct.toolName).toBe("hub.book_read_chapter");
     expect(direct.args).toEqual({ item_id: "book-1", chapter: 8 });
 
-    const fromFallback = resolveEffectiveToolCall("call_tool", undefined, {
+    const fromFallback = resolveEffectiveToolCall("tool_call", undefined, {
       name: "tool_call",
       arguments: {
         name: "web_fetch",

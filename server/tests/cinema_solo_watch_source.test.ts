@@ -5,6 +5,7 @@ import path from "node:path";
 import { hashBearerToken } from "../src/api/app.ts";
 import { VirtualClock } from "../src/core/clock.ts";
 import { DEFAULT_CINEMA_CONFIG, mergeHubConfig, saveConfig } from "../src/core/config.ts";
+import { createFakeInProcessBridge } from "./helpers/fake_cowatch_bridge.ts";
 import { loadCinemaPriorContext, maybeRefreshCinemaRunningSynopsis } from "../src/engine/digest.ts";
 import { collectCinemaSessionPlotGroups } from "../src/extensions/hub/plot_synthesizer.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
@@ -142,7 +143,7 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       chatModel: makeMockChatModel(capturedChatReqs),
       digestModel: makeMockDigestModel(),
       fetchImpl: mockFetch,
-      cinemaAllowAutoSpawn: false,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
       catchUpMissedBedtime: false,
     });
@@ -159,7 +160,6 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       });
       runtime.config.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
-        bridgeUrl: "http://127.0.0.1:18765",
         proactiveCommentEnabled: true,
         relayEnabled: true,
         relayThreshold: 75,
@@ -359,7 +359,7 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       clock,
       chatModel: makeMockChatModel([]),
       fetchImpl: mockFetch,
-      cinemaAllowAutoSpawn: false,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
       catchUpMissedBedtime: false,
     });
@@ -376,7 +376,6 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       });
       runtime.config.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
-        bridgeUrl: "http://127.0.0.1:18765",
         relayEnabled: true,
         relayThreshold: 75,
       };
@@ -559,6 +558,7 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       dataDir,
       clock,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       chatModel: makeMockChatModel([]),
       digestModel,
     });
@@ -574,7 +574,6 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       });
       runtime.config.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
-        bridgeUrl: "http://127.0.0.1:18765",
         relayEnabled: true,
         relayThreshold: 60,
         relayPollIntervalSec: 1,
@@ -715,6 +714,7 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       dataDir,
       clock,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       chatModel: makeMockChatModel([]),
       digestModel: makeMockDigestModel(),
     });
@@ -730,7 +730,6 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       });
       runtime.config.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
-        bridgeUrl: "http://127.0.0.1:18765",
         relayEnabled: true,
         relayThreshold: 60,
         relayPollIntervalSec: 1,
@@ -933,9 +932,9 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       dataDir,
       clock,
       fetchImpl: mockFetch,
+      cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       chatModel: makeMockChatModel([]),
       digestModel,
-      cinemaAllowAutoSpawn: false,
       startHeartbeatTimer: false,
       catchUpMissedBedtime: false,
     });
@@ -952,7 +951,6 @@ describe("Spec 12 Phase 3 · 影院独看记录隔离、热切换与 watchSource
       });
       runtime.config.cinema = {
         ...DEFAULT_CINEMA_CONFIG,
-        bridgeUrl: "http://127.0.0.1:18765",
         relayEnabled: true,
         relayThreshold: 60,
       };

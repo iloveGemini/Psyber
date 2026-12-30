@@ -337,8 +337,6 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   ask_user: "向你发起了确认/输入",
   share: "递出了一张分享卡",
   leave_door_note: "在门缝下留了一张纸条",
-  drawer_read: "翻看了自己的抽屉",
-  drawer_write: "往抽屉里写了一点东西",
   drawer_private: "在自己的抽屉里忙了一会儿",
   drawer_list_user: "看了看对方抽屉露出的标题",
   drawer_request_access: "发起了一次抽屉查阅请求",
@@ -412,8 +410,6 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   ask_user: "趁你不在，尝试发起确认/输入（未弹出）",
   share: "留了一张分享卡",
   leave_door_note: "趁你不在，在门缝下留了一张纸条",
-  drawer_read: "趁你不在，翻看了自己的抽屉",
-  drawer_write: "趁你不在，往抽屉里写了一点东西",
   drawer_private: "趁你不在，在自己的抽屉里待了一会儿",
   drawer_list_user: "趁你不在，看了看你抽屉露出的标题",
   drawer_request_access: "趁你不在，发来了一条抽屉查阅请求",
@@ -658,8 +654,6 @@ export function categorizeWakeTools(toolNames: readonly string[]): string[] {
     ) {
       add("memory");
     } else if (
-      name === "drawer_read" ||
-      name === "drawer_write" ||
       name === "drawer_private" ||
       name === "drawer_list_user" ||
       name === "drawer_request_access" ||
@@ -2205,7 +2199,7 @@ export class DirectEngine {
           const rec = tc as { name?: unknown; arguments?: unknown };
           if (rec.name === "leave_door_note") return true;
           if (
-            (rec.name === "tool_call" || rec.name === "call_tool") &&
+            rec.name === "tool_call" &&
             rec.arguments &&
             typeof rec.arguments === "object" &&
             !Array.isArray(rec.arguments) &&
@@ -2294,7 +2288,7 @@ export class DirectEngine {
               )
               .map((tc) => ({
                 id: tc.id,
-                name: tc.name === "call_tool" ? "tool_call" : tc.name,
+                name: tc.name,
                 arguments:
                   tc.arguments && typeof tc.arguments === "object" && !Array.isArray(tc.arguments)
                     ? tc.arguments
@@ -2327,9 +2321,7 @@ export class DirectEngine {
         const toolCallId = typeof ev.metadata?.toolCallId === "string" ? ev.metadata.toolCallId : "";
         const rawMetaToolName =
           typeof ev.metadata?.toolName === "string" ? ev.metadata.toolName : "";
-        const normalizedMetaToolName =
-          rawMetaToolName === "call_tool" ? "tool_call" : rawMetaToolName;
-        const toolName = normalizedMetaToolName || "tool";
+        const toolName = rawMetaToolName || "tool";
         const matchedCall = toolCallId ? pendingToolCalls.get(toolCallId) : undefined;
         if (toolCallId && matchedCall) {
           pendingToolCalls.delete(toolCallId);
@@ -2337,7 +2329,7 @@ export class DirectEngine {
           let renderedContent = this.historyToolResultCache.get(ev.id);
           if (renderedContent === undefined) {
             renderedContent = foldHistoricalToolResult({
-              rawToolName: normalizedMetaToolName,
+              rawToolName: rawMetaToolName,
               rawArgs: ev.metadata?.arguments,
               fallbackCall: matchedCall,
               content: ev.content,

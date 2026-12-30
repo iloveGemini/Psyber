@@ -1,6 +1,6 @@
 # Psyber 记忆系统契约（MEMORY）
 
-> **版本**：v1.1（2026-12-07，精简必填 `kind` 并放宽 `threads/` 2 层子目录与自由分类；解耦内容有效性 `status: active|disputed|obsolete` 与记忆冷热 `warmth: warm|cold`，历史 `faded`/`resolved`/`archived` 与 90 天软淡出 `episodes/` 统一归入冷态支持点名秒捞；升级端到端 Markdown 结构化 Chunk 分块检索）
+> **版本**：v1.1（2026-12-07，2026-12-30 清理 `resolved`/`archived`；精简必填 `kind` 并放宽 `threads/` 2 层子目录与自由分类；解耦内容有效性 `status: active|disputed|obsolete` 与记忆冷热 `warmth: warm|cold`，索引层短期 TTL `faded` 与 90 天软淡出 `episodes/` 统一归入冷态支持点名秒捞；升级端到端 Markdown 结构化 Chunk 分块检索）
 > **核心理念**：记忆不是通用客观知识库，而是**为人与 AI 的真实互动服务的活代码库**；`memory/` 中的一切皆由 AI 自己记录、双方相处演化而来。
 
 ## 1. 双层真相切分与配置层隔离
@@ -82,7 +82,7 @@ memory/
 ```yaml
 ---
 title: 深夜聊天不瞎猜时间           # 简短标题（缺省取文件名）
-status: active                    # 内容有效性：active | disputed | obsolete（仅被推翻/不再作数才标 obsolete；历史 faded/resolved/archived 兼容视作有效+冷态）
+status: active                    # 内容有效性：active | disputed | obsolete（仅被推翻/不再作数才标 obsolete；索引层短期 TTL 状态 faded 视作有效+冷态）
 warmth: warm                      # 可选记忆冷热：warm（默认） | cold（有效但已完结/暂告段落，平时隐身、点名秒捞）
 kind: movie                       # 可选：固定目录已由路径决定，无需填写；仅 threads/ 可按需自由设定简短分类词
 pinned: true                      # 可选布尔：仅极少数需长期保持热态、免于 90 天自动降温的 ep-*.md 使用
@@ -103,7 +103,7 @@ source: live                      # live | import
 | `gists/{days,weeks,months,years}/*.md` | 永不降温 | 专供 `<continuity>` 时间骨架，不进入日常 FTS5/向量检索池 |
 | `episodes/YYYY/MM/DD/ep-*.md` | 索引层 90 天自动降温（`recall.episodeFadeDays`，`0` 禁用） | 参与全局检索与近 72h 闲聊补挂；未标 `pinned: true`、超 90 天无更新/未被召回且无 `core/`/`favorite/`/`lessons/` 有效入链时自动降为冷态（绝不改盘，平时泛聊/1 跳自动跳过；点名或高匹配追问时仍可精准捞出并自然回温） |
 | `reflections/{days,weeks,months,years}/*.md` | 慢衰减 / 可追溯 | 不参与自动召回，供长期复盘与追溯心路 |
-| `threads/*` · `lessons/*` · `entities/*` · `favorite/*` | `entities`/`favorite` 永不自动降温；`threads` 按 `REGISTRY.yaml` `decay`、`lessons` 仅对 `lessons/REGISTRY.yaml` 显式标注 `short`/`slow` 的阶段性分类经周反思只读雷达提示 | 按触发词、链接 `read`、`<lesson_situation>` 情境触发或语义/FTS5 检索按需浮现；其中 `lessons/` 默认走两段式 `hint_only`（`recall.lessons.deliveryMode`，实跑 `bun run eval:lesson-slots` 完成 §3.3 精确率 ≥ 0.9 验收后可切换 `hybrid`，并支持通过 `enabledMoods`/`enabledSituations` 填写达标枚举白名单，或退回 `legacy_dynamic`）：`hybrid` 下结构化槽位或显式活动高置信命中（`>= directPinThreshold`）静默固化进 Segment 2 `<pinned_lesson>`（每轮最多 2 张，UI/导出/原话检索严格隐藏），其余边界命中（及 `hint_only` 全部命中）在 Dynamic Tail 以极简 `<lesson_hints>` 索引行（≤ 4 条）提示并由 Psyber 按需主动 `read` 固化（≤ 1500 字免折叠，同会话已读/已固化排除、改写重提、换段清零，同情境累计 2 次未读进入 30m 退避）；`<lesson_situation>` 严格隔离只服务 `lessons/` 绝不抬升普通记忆 `needs_memory`；周反思纯本地扫描久未活跃的热态 `threads/` 与阶段性 `lessons/`（`short` ≥ 30d、`slow` ≥ 90d，豁免 `decay: none`/`thread:lists`）及 `lessons/` E0/E1/E2 卫生信号送入 `<memory_radar>` 由 Psyber 自主决定是否标为 `warmth: cold`（有效降温）或 `status: obsolete`（旧规废止）；`favorite/` 超软水位时仅作精选整理提醒，绝不拦截写入 |
+| `threads/*` · `lessons/*` · `entities/*` · `favorite/*` | `entities`/`favorite` 永不自动降温；`threads` 按 `REGISTRY.yaml` `decay`、`lessons` 仅对 `lessons/REGISTRY.yaml` 显式标注 `short`/`slow` 的阶段性分类经周反思只读雷达提示 | 按触发词、链接 `read`、`<lesson_situation>` 情境触发或语义/FTS5 检索按需浮现；其中 `lessons/` 默认走两段式 `hint_only`（`recall.lessons.deliveryMode`，实跑 `bun run eval:lesson-slots` 完成 §3.3 精确率 ≥ 0.9 验收后可切换 `hybrid`，并支持通过 `enabledMoods`/`enabledSituations` 填写达标枚举白名单）：`hybrid` 下结构化槽位或显式活动高置信命中（`>= directPinThreshold`）静默固化进 Segment 2 `<pinned_lesson>`（每轮最多 2 张，UI/导出/原话检索严格隐藏），其余边界命中（及 `hint_only` 全部命中）在 Dynamic Tail 以极简 `<lesson_hints>` 索引行（≤ 4 条）提示并由 Psyber 按需主动 `read` 固化（≤ 1500 字免折叠，同会话已读/已固化排除、改写重提、换段清零，同情境累计 2 次未读进入 30m 退避）；`<lesson_situation>` 严格隔离只服务 `lessons/` 绝不抬升普通记忆 `needs_memory`；周反思纯本地扫描久未活跃的热态 `threads/` 与阶段性 `lessons/`（`short` ≥ 30d、`slow` ≥ 90d，豁免 `decay: none`/`thread:lists`）及 `lessons/` E0/E1/E2 卫生信号送入 `<memory_radar>` 由 Psyber 自主决定是否标为 `warmth: cold`（有效降温）或 `status: obsolete`（旧规废止）；`favorite/` 超软水位时仅作精选整理提醒，绝不拦截写入 |
 | `sensitive/*` | 永不自动降温 | **高敏物理隔离区**：明文 Markdown 存于本机；**对外 `memory_mcp` 全工具默认硬屏蔽（大小写与多级 `./` 规范化防绕过）**；默认不发往外部 Embedding 接口与快脑体检雷达（`recall.sensitive.allowExternalEmbedding = false`），未配 Embedding 走全卡直扫时亦先经本地 FTS5 过滤绝不把未命中高敏卡标题外发给云端决策模型；仅走本地 FTS5 命中 + 高门槛精排（默认 `0.55`）按需浮现，严禁被近 72h 闲聊补挂与 1 跳双链自动带出；召回评测默认排除 |
 
 ## 4. 原生 5 文件工具沙箱（Tier 1 常驻核心）
@@ -128,7 +128,7 @@ source: live                      # live | import
 3. **极简 3 步召回 + 专名直通轨道、查询预处理（时间结构化过滤、三层停用词、回指/归责正则兜底）、长卡 Chunk 分块、冷卡点名直击、原话证据补充轨（`recall.verbatim`）、Decision 联合门控精排、1 跳双链早停扩展与全量可观测/错题快照回归**：
    - ① **专名直通与查询预处理（`memory/recall_query.ts`）**：先扫描 `entities/REGISTRY.yaml` 的实体本名与 `aliases`（单非 emoji 字符忽略、emoji 允许，ASCII 词边界校验），命中即走 `entity_direct` 轨道（豁免空档短路与 `needs_memory` 门控拒判，受本会话 2h 去重约束，最终「专名在前、记忆在后」并标注 `[专名直通]`）；其余查询过空档短路（豁免续接触发词与过去回指/归责线索）后，解析显式/相对时间表达式（前后各放宽 1 天）结构化收窄候选池（空窗或无过线命中自动回落全集）并剥离纯时间词；FTS5 查询侧采用三层停用词（通用虚词 + `core/self.md`/`core/user.md` 双方称呼 + 有效卡数 ≥10 时的高 DF ≥60% 词元，带安全退化链）；命中明确过去回指或归责线索（如“上次/还记得/之前说过/你点的/下次不许/怪你”）时兜底放行低分 `needs_memory` 门控防漏判；拼装「当前一句 + 最近 N 轮对话」作为查询窗口与 `<resident_context>` 常驻摘要；
    - ② **端到端长卡 Chunk 分块**：短卡（≤ 1,000 字）单块缓存零膨胀；长卡（> 1,000 字）按 Markdown `##`/`###` 小节与段落分块（~700 字/块，带 ~100 字重叠与小节标题头，按 `chunk_hash` 增量缓存至 `card_embeddings`）。粗筛按卡归并取最高分块，精排直接把命中片段（配简短导语）送给裁判，最终注入超预算时优先聚焦展示导语 + 命中片段；
-   - ③ **冷热分层（热卡常规召回 + 冷卡点名秒捞 + `obsolete` 彻底隔离）**：`status: obsolete` 彻底退出所有自动召回；有效冷卡（显式 `warmth: cold`、历史 `faded`/`resolved`/`archived` 及 >90 天软淡出 `episodes/`）跳过 `daily_recent`、`same_activity` 与 1 跳联想，但当本轮对话**标题直呼**或跨过更高精准语义/FTS 门槛时，进入独立点名通道并附 `[冷记忆]` 提示经精排确认后精准捞出；
+   - ③ **冷热分层（热卡常规召回 + 冷卡点名秒捞 + `obsolete` 彻底隔离）**：`status: obsolete` 彻底退出所有自动召回；有效冷卡（显式 `warmth: cold`、索引层到期 `faded` 及 >90 天软淡出 `episodes/`）跳过 `daily_recent`、`same_activity` 与 1 跳联想，但当本轮对话**标题直呼**或跨过更高精准语义/FTS 门槛时，进入独立点名通道并附 `[冷记忆]` 提示经精排确认后精准捞出；
    - ④ **原话证据补充轨（`memory/verbatim.ts` + `recall.verbatim`）**：弥补记忆卡片有损压缩遗漏的具体原话与“谁提的/谁做的”细小归属——排除当前会话且仅检索 `status = 'active'` 对话（严守删除与用户撤回不对称性并脱敏），采用三层借词策略（当前 `user` 词优先；借词时优先取紧邻上轮与本会话 `user` 共现词及近 2 轮 `user` 词，拦截 `assistant` 单方面低频比喻词污染），在 `event_fts` 执行低 DF 筛选（全库超 `maxDf` 时自动收窄至近 14 天局部低 DF 复查，且为近 7 天命中保留至多 2 个保底坑位），按命中发言方动态打包同会话 30 分钟内的「一问一答」微切片（命中 `assistant` 拼前 1 条 `user`，命中 `user` 拼后 1 条 `assistant`）；切片零额外往返并入当轮 `Decision` 并行精排（独立高门槛 `0.55`、高敏伤痛未主动提及一律判 `false`、**无 Decision 裁判或超时时严格不降级直塞**），单轮最多注入 2 条 / ≤ 1100 字并走 2h 按 `seq` 去重与 `recall_traces` 留痕；
    - ⑤ **轻量 1 跳双链扩展 + 证据充分性早停**：若门控放行且 Top-5 尚有空位，从派生表 `card_links` 查锚点卡的双向 `[[短标题]]`/相对路径热态邻卡（排除冷卡与 `sensitive/`；无邻卡则 0 额外调用直接结束）；有邻卡时在严格预算内发起至多 1 次并行 `DecisionClient.decide` 判定 `evidence_sufficient` 与 `hop_neighbor_relevance`；
    - ⑥ **2h 本会话去重、预算截断与全量复盘留痕**：2h 本会话去重（续接触发词豁免）并按 3200 字符预算截断（原话切片使用独立 1100 字预算，可完整容纳两条最长 ~508 字原话切片加标题开销）；每轮召回决策（`recalled` / `skipped_blank` / `skipped_gate` / `decision_timeout` / `empty_pool` / `filtered_out` 及门控分/过滤前候选）自动写入 `recall_logs`；用户对某轮标注 `noisy`/`missed` 时同步把当轮问句、近 4 轮上下文、卡片标题/摘要与记忆库 Git `HEAD` 冻结到 `recall_mistakes`（按 `(turn_id, card_path, verdict)` 去重），供 `recall_eval.ts` 的 `runMistakesRegression` 离线回归验错。

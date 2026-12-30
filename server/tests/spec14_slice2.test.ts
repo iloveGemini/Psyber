@@ -108,7 +108,7 @@ describe("Spec 14 Slice 2 · 配置合并、校验与路径归一化", () => {
 
     const merged = mergeRecallConfig(undefined, {
       lessons: {
-        deliveryMode: "legacy_dynamic",
+        deliveryMode: "hybrid",
         directPinThreshold: 0.72,
         unreadBackoffMin: 45,
         enabledMoods: ["LOW", "tired", "bogus"],
@@ -116,7 +116,7 @@ describe("Spec 14 Slice 2 · 配置合并、校验与路径归一化", () => {
       },
     });
     expect(merged.lessons).toEqual({
-      deliveryMode: "legacy_dynamic",
+      deliveryMode: "hybrid",
       directPinThreshold: 0.72,
       unreadBackoffMin: 45,
       enabledMoods: ["low", "tired"],
@@ -358,26 +358,6 @@ describe("Spec 14 Slice 2 · <lesson_hints> 两段式召回、已读排除、改
     expect(lessonTrace!.track).toBe("lesson_hint");
     expect(lessonTrace!.excerpt).toContain("何时想起：一起看悬疑片暂停或对方感叹画面时");
     expect(lessonTrace!.fullContent).toContain("正文详情1");
-
-    // legacy_dynamic 回退为旧版整篇混入 <recalled_memories>
-    const legacyRes = await recallMemories({
-      db: ctx.db,
-      dataDir: ctx.dataDir,
-      index: ctx.index,
-      clock: ctx.clock,
-      sessionId: "sess-legacy",
-      turnId: "t-legacy-1",
-      query: "今晚继续一起看悬疑片暂停聊画面吧",
-      decisionClient: alwaysPassDecision,
-      promptsDir: PROMPTS_DIR,
-      recallConfig: {
-        lessons: { deliveryMode: "legacy_dynamic", directPinThreshold: 0.65, unreadBackoffMin: 30 },
-      },
-    });
-    expect(legacyRes.lessonHints).toBeUndefined();
-    expect(legacyRes.renderedBlock).not.toContain("<lesson_hints");
-    expect(legacyRes.renderedBlock).toContain("lessons/cowatch-rule-1.md");
-    expect(legacyRes.renderedBlock).toContain("正文详情1");
   });
 
   test("会话级已读排除（含路径归一化与 [[短标题]]）、updated_at > seenAt 改写重提与换 sessionId 清零", async () => {

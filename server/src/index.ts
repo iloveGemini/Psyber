@@ -73,10 +73,10 @@ import {
   isCinemaSoloSession,
   type ActivitySessionView,
   type CinemaEndedSummary,
-  type CinemaProcessSpawner,
   type CinemaRelayDigester,
   type CinemaRelayHarvestResult,
 } from "./extensions/cinema.ts";
+import type { InProcessCoWatchBridge } from "./extensions/cinema/cowatch/in_process_bridge.ts";
 import {
   createDigestPlotSynthesizer,
   type HubPlotSynthesizerFn,
@@ -220,11 +220,9 @@ export interface BootOptions {
   fetchImpl?: typeof fetch;
   /** 可注入看风景 URL 守卫选项（仅离线测试跳过 DNS 解析） */
   worldWebcamUrlGuard?: UrlGuardOptions;
-  /** 观影伴看（cinema）子进程启动器与生命周期参数（默认禁用在 mock fetch 测试里误拉真实系统进程） */
-  cinemaProcessSpawner?: CinemaProcessSpawner;
+  /** 可选注入进程内伴看引擎（供离线测试模拟），以及是否允许自动拉起真实 macOS 进程内采集引擎（注入 mock fetch 时默认关闭防误拉） */
+  cinemaInProcessBridge?: InProcessCoWatchBridge;
   cinemaAllowAutoSpawn?: boolean;
-  cinemaStartPollIntervalMs?: number;
-  cinemaKillGraceMs?: number;
   /** 可注入模型探测工厂，供 /api/v1/llm/test 离线测试 */
   llmTestClientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
   /** 可注入外部 MCP 客户端工厂与超时配置，供离线单测验证 */
@@ -403,11 +401,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     db,
     events,
     clock,
-    getInstanceId: () => config.instanceId,
     onUserDeskActivity: (info) => housePresence.recordDeskActivity(info),
   });
   await space.ensureDirs();
-  await space.migrateLegacySealedDrawer();
 
   const memoryTools = new MemoryTools(dataDir, memoryIndex, clock);
   let onDepartedHook: (() => void) | null = null;
@@ -557,11 +553,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     getConfig: () => config,
     getActiveSessionId: () => engineRef?.getActiveSessionId() ?? events.getActiveSessionState()?.sessionId ?? ulid(clock.now()),
     media,
-    fetchImpl: opts.fetchImpl,
-    allowAutoSpawn: opts.cinemaAllowAutoSpawn ?? (opts.cinemaProcessSpawner ? true : !opts.fetchImpl),
-    spawnProcess: opts.cinemaProcessSpawner,
-    startPollIntervalMs: opts.cinemaStartPollIntervalMs,
-    killGraceMs: opts.cinemaKillGraceMs,
+    allowAutoSpawn: opts.cinemaAllowAutoSpawn ?? (opts.cinemaInProcessBridge ? true : !opts.fetchImpl),
+    inProcessBridge: opts.cinemaInProcessBridge,
     digestRelaySegment: (o) =>
       digestCinemaRelayHook ? digestCinemaRelayHook(o) : Promise.resolve(null),
     refreshRunningSynopsis: (o) => {

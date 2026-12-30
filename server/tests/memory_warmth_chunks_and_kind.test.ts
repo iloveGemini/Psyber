@@ -76,7 +76,7 @@ describe("记忆系统三项升级：kind 精简 + 冷热/时效解耦 + 端到�
     expect(badWarmth.output).toContain("非法 warmth");
   });
 
-  test("2) 冷热 warmth 与有效性 status 解耦：冷卡/旧 archived/90 天软淡出平时隐身但点名秒捞，obsolete 彻底屏蔽", async () => {
+  test("2) 冷热 warmth 与有效性 status 解耦：冷卡/faded/90 天软淡出平时隐身但点名秒捞，obsolete 彻底屏蔽", async () => {
     // 当前时间：2026-12-07
     ctx = await createTestContext({ initialTimeMs: Date.UTC(2026, 11, 7, 6, 0, 0) });
 
@@ -109,13 +109,16 @@ describe("记忆系统三项升级：kind 精简 + 冷热/时效解耦 + 端到�
       { trustFrontmatterDates: true },
     );
 
-    // 冷卡 2：历史旧卡 status: archived（旧项目赛博小屋，应兼容视作有效+冷态）
-    const legacyArchived = "entities/projects/cyber-cabin.md";
-    await ctx.tools.write(
-      legacyArchived,
-      "---\ntitle: 项目·赛博小屋\nstatus: archived\ncreated: 2026-06-01\nupdated: 2026-06-20\n---\n早期一起折腾过的赛博小屋原型。\n",
+    // 冷卡 2：由系统索引层 expireOverdueStateCards() 自动标为 faded 的到期短期 state 卡（磁盘保持 active）
+    const legacyFaded = "entities/projects/cyber-cabin.md";
+    const writeFadedState = await ctx.tools.write(
+      legacyFaded,
+      "---\ntitle: 项目·赛博小屋\nkind: state\nstatus: active\nttl_days: 7\ncreated: 2026-06-01\nupdated: 2026-06-20\n---\n早期一起折腾过的赛博小屋原型。\n",
       { trustFrontmatterDates: true },
     );
+    expect(writeFadedState.ok).toBe(true);
+    expect(ctx.index.expireOverdueStateCards()).toBeGreaterThanOrEqual(1);
+    expect(ctx.index.getRow(legacyFaded)?.status).toBe("faded");
 
     // 冷卡 3：超过 90 天未活跃的普通 episodes/ 切片（自动降为冷态）
     const oldEpisode = "episodes/2026/07/10/ep-late-night-dumplings.md";
@@ -150,11 +153,11 @@ describe("记忆系统三项升级：kind 精简 + 冷热/时效解耦 + 端到�
     const casualPaths = casualRecall.items.map((i) => i.path);
     expect(casualPaths).toContain(hotDrama);
     expect(casualPaths).not.toContain(coldDrama);
-    expect(casualPaths).not.toContain(legacyArchived);
+    expect(casualPaths).not.toContain(legacyFaded);
     expect(casualPaths).not.toContain(oldEpisode);
     expect(casualPaths).not.toContain(obsoleteRule);
 
-    // 场景 B：点名直呼冷卡《雀骨》与历史 archived《赛博小屋》-> 秒捞出，且带 cold_direct 轨道和冷记忆标记
+    // 场景 B：点名直呼冷卡《雀骨》与 faded《赛博小屋》-> 秒捞出，且带 cold_direct 轨道和冷记忆标记
     const directCold = await recallMemories({
       db: ctx.db,
       dataDir: ctx.dataDir,
@@ -177,7 +180,7 @@ describe("记忆系统三项升级：kind 精简 + 冷热/时效解耦 + 端到�
       turnId: "t-direct-cabin",
       query: "你还记得早期做过的赛博小屋吗",
     });
-    expect(directLegacy.items.some((i) => i.path === legacyArchived && i.track === "cold_direct")).toBe(true);
+    expect(directLegacy.items.some((i) => i.path === legacyFaded && i.track === "cold_direct")).toBe(true);
 
     // 场景 C：点名直呼 90 天软淡出的 episodes/ -> 精准捞出并自动刷新 last_accessed 实现自然回温
     expect(ctx.index.computeSoftFadedEpisodePaths({ fadeAfterDays: 90 }).has(oldEpisode)).toBe(true);

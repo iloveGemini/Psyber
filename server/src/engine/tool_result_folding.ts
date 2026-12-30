@@ -139,14 +139,14 @@ function pickNumber(obj: Record<string, unknown>, key: string): number | null {
 }
 
 /**
- * 解包 `tool_call` / `call_tool` 包装层，还原实际调用的 Tier 2/3 工具名与入参。
+ * 解包 `tool_call` 包装层，还原实际调用的 Tier 2/3 工具名与入参。
  */
 export function resolveEffectiveToolCall(
   rawToolName: string,
   rawArgs?: unknown,
   fallbackCall?: HistoricalToolCallHint,
 ): EffectiveToolCall {
-  const normalizedRaw = rawToolName === "call_tool" ? "tool_call" : rawToolName.trim();
+  const normalizedRaw = rawToolName.trim();
   const directArgs = asRecord(rawArgs);
   const fallbackArgs = asRecord(fallbackCall?.arguments);
   const mergedWrapperArgs =

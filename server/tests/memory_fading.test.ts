@@ -438,22 +438,28 @@ describe("双层记忆淡出机制（episodes 索引层软淡出 + threads 周�
     expect(threadRow?.access_count).toBe(1);
     expect(threadRow?.last_accessed).toBe(ctx.clock.now());
 
-    // 3. 手动标为 status: faded 的非 state 卡，read 时提示「已自然淡出」而非「已过短期 TTL」
+    // 3. tools.write 禁止主动写入仅限索引层使用的 status: faded；存量已落盘的非 state faded 卡仍兼容读取并提示「已自然淡出」
     const fadedThread = "threads/hobbies/old-stamp.md";
-    await ctx.tools.write(
-      fadedThread,
-      [
-        "---",
-        "title: 线索·集邮计划",
-        "kind: serial",
-        "status: faded",
-        "created: 2026-06-01",
-        "updated: 2026-06-01",
-        "---",
-        "曾经想集邮，后来淡了。",
-      ].join("\n"),
-      { trustFrontmatterDates: true },
-    );
+    const fadedContent = [
+      "---",
+      "title: 线索·集邮计划",
+      "kind: serial",
+      "status: faded",
+      "created: 2026-06-01",
+      "updated: 2026-06-01",
+      "---",
+      "曾经想集邮，后来淡了。",
+    ].join("\n");
+    const rejectedWrite = await ctx.tools.write(fadedThread, fadedContent, {
+      trustFrontmatterDates: true,
+    });
+    expect(rejectedWrite.ok).toBe(false);
+    expect(rejectedWrite.output).toContain("非法 status");
+
+    const absFadedThread = path.join(ctx.dataDir, "memory", fadedThread);
+    await fs.mkdir(path.dirname(absFadedThread), { recursive: true });
+    await fs.writeFile(absFadedThread, fadedContent, "utf8");
+    await ctx.index.reindexAll();
     const readFaded = await ctx.tools.read(fadedThread);
     expect(readFaded.ok).toBe(true);
     expect(readFaded.output).toContain("已自然淡出");

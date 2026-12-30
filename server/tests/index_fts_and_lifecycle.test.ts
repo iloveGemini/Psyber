@@ -126,7 +126,7 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect(filteredWithSub).toContain("未过期条目的缩进子说明应保留");
   });
 
-  test("历史 resolved 按冷态退出常规热召回但保留在默认 grep；标为 obsolete 后彻底退出召回与默认 grep", async () => {
+  test("历史 resolved/archived 被拒绝；warmth: cold 按冷态退出常规热召回但保留在默认 grep；obsolete 彻底退出召回与默认 grep", async () => {
     ctx = await createTestContext();
 
     const md = [
@@ -142,9 +142,32 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect((await ctx.tools.write("episodes/2026/11/20/ep-cold.md", md)).ok).toBe(true);
     expect(ctx.index.searchFts("感冒").length).toBe(1);
 
-    // 1. 历史 resolved：兼容视为有效冷态，退出常规热 FTS5 但仍保留在默认 grep 与点名通道中
+    // 0. 已退役的 resolved / archived 与仅限索引层维护的 faded 写入磁盘 frontmatter 均应被拒绝
+    const badResolved = await ctx.tools.edit(
+      "episodes/2026/11/20/ep-cold.md",
+      "status: active",
+      "status: resolved",
+    );
+    expect(badResolved.ok).toBe(false);
+    expect(badResolved.output).toContain("非法 status");
+    const badArchived = await ctx.tools.edit(
+      "episodes/2026/11/20/ep-cold.md",
+      "status: active",
+      "status: archived",
+    );
+    expect(badArchived.ok).toBe(false);
+    expect(badArchived.output).toContain("非法 status");
+    const badFaded = await ctx.tools.edit(
+      "episodes/2026/11/20/ep-cold.md",
+      "status: active",
+      "status: faded",
+    );
+    expect(badFaded.ok).toBe(false);
+    expect(badFaded.output).toContain("非法 status");
+
+    // 1. warmth: cold：有效冷态，退出常规热 FTS5 但仍保留在默认 grep 与点名通道中
     expect(
-      (await ctx.tools.edit("episodes/2026/11/20/ep-cold.md", "status: active", "status: resolved")).ok,
+      (await ctx.tools.edit("episodes/2026/11/20/ep-cold.md", "status: active", "status: active\nwarmth: cold")).ok,
     ).toBe(true);
     expect(ctx.index.searchFts("感冒").length).toBe(0);
     expect(ctx.index.searchFts("感冒", 5, { includeCold: true }).length).toBe(1);
@@ -154,7 +177,7 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
 
     // 2. 改为 status: obsolete：内容本身废止，彻底退出全部 FTS5（含 includeCold）与默认 grep
     expect(
-      (await ctx.tools.edit("episodes/2026/11/20/ep-cold.md", "status: resolved", "status: obsolete")).ok,
+      (await ctx.tools.edit("episodes/2026/11/20/ep-cold.md", "status: active", "status: obsolete")).ok,
     ).toBe(true);
     expect(ctx.index.searchFts("感冒", 5, { includeCold: true }).length).toBe(0);
 

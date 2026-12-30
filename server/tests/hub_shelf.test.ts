@@ -25,6 +25,7 @@ import { bootPsyberRuntime } from "../src/index.ts";
 import { registerHubTools } from "../src/extensions/hub/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
+import { createFakeInProcessBridge } from "./helpers/fake_cowatch_bridge.ts";
 
 // 极简合法 1x1 PNG，用于验证 TMDB 海报本地落盘 media/
 const TINY_PNG = Buffer.from(
@@ -34,6 +35,7 @@ const TINY_PNG = Buffer.from(
 
 async function setupRuntime(opts: {
   fetchImpl?: typeof fetch;
+  cinemaFetchImpl?: typeof fetch;
   digestModel?: MockChatModel;
   plotDelaySec?: number;
 } = {}) {
@@ -53,6 +55,9 @@ async function setupRuntime(opts: {
     chatModel,
     digestModel: opts.digestModel,
     fetchImpl: opts.fetchImpl ?? offlineFetch,
+    ...(opts.cinemaFetchImpl
+      ? { cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: opts.cinemaFetchImpl }) }
+      : {}),
     cinemaAllowAutoSpawn: false,
     writeLocalPairFile: false,
   });
@@ -429,7 +434,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
     }) as typeof fetch;
 
     const { rt, authHeaders, cleanup } = await setupRuntime({
-      fetchImpl: mockFetch,
+      cinemaFetchImpl: mockFetch,
       digestModel: mockDigest,
       plotDelaySec: 0,
     });
@@ -879,7 +884,10 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
 
-    const { rt, authHeaders, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    const { rt, authHeaders, cleanup } = await setupRuntime({
+      fetchImpl: mockFetch,
+      cinemaFetchImpl: mockFetch,
+    });
     try {
       const noKeyRes = await rt.app.request("/api/v1/activities/cinema/cast/candidates?drama=示例科幻剧", {
         headers: authHeaders,
@@ -1030,7 +1038,10 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
 
-    const { rt, authHeaders, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    const { rt, authHeaders, cleanup } = await setupRuntime({
+      fetchImpl: mockFetch,
+      cinemaFetchImpl: mockFetch,
+    });
     try {
       await rt.hub.setTmdbApiKey("secret-tmdb-key-xyz");
 
@@ -2903,7 +2914,10 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
 
-    const { rt, authHeaders, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    const { rt, authHeaders, cleanup } = await setupRuntime({
+      fetchImpl: mockFetch,
+      cinemaFetchImpl: mockFetch,
+    });
     try {
       await rt.hub.setTmdbApiKey("demo-tmdb-key");
       return429OnSecondBatch = true;

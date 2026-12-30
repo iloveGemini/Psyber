@@ -936,7 +936,6 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                 final isTogether = activity?.isTogetherCinema == true;
                 final bridgeReachable = bridge?.reachable == true;
                 final canAutoStart = bridge?.canAutoStart == true;
-                final autoStartEnabled = bridge?.autoStart == true;
                 final bridgeError = (bridge?.error ?? '').trim();
                 final proactiveEnabled = settings?.cinema.proactiveCommentEnabled ??
                     bridge?.proactiveCommentEnabled ??
@@ -1008,10 +1007,8 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                       : (bridgeHasWindow == false ? '暂未检测到视频窗口' : null);
                 } else if (canAutoStart) {
                   subtitle = null;
-                } else if (autoStartEnabled && bridge?.configured == true) {
-                  subtitle = '未配置本地采集命令，可在设置配置或手动运行 cowatch serve';
                 } else {
-                  subtitle = '需先在终端运行 cowatch serve';
+                  subtitle = '当前平台暂不支持内置伴看采集引擎';
                 }
 
                 return Container(

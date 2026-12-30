@@ -184,16 +184,11 @@ function sanitizeSettings(
       })),
     };
 
-    const { reranker: _legacyReranker, ...cleanSlots } = (cfg.llm?.slots ?? {}) as Record<
-      string,
-      unknown
-    >;
-
     return {
     timezone: cfg.timezone,
     llm: {
       providers,
-      slots: cleanSlots,
+      slots: cfg.llm?.slots ?? {},
       thinking: {
         enabled: effectiveLevel !== "off",
         level: effectiveLevel,
@@ -757,10 +752,9 @@ function validateRecallPatch(patch: Partial<RecallConfig>): string | null {
     if (
       patch.lessons.deliveryMode !== undefined &&
       patch.lessons.deliveryMode !== "hint_only" &&
-      patch.lessons.deliveryMode !== "hybrid" &&
-      patch.lessons.deliveryMode !== "legacy_dynamic"
+      patch.lessons.deliveryMode !== "hybrid"
     ) {
-      return "recall.lessons.deliveryMode 仅支持 hint_only | hybrid | legacy_dynamic";
+      return "recall.lessons.deliveryMode 仅支持 hint_only | hybrid";
     }
     if (
       patch.lessons.directPinThreshold !== undefined &&
@@ -1513,18 +1507,6 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       if (!body.cinema || typeof body.cinema !== "object" || Array.isArray(body.cinema)) {
         return c.json({ error: { code: "INVALID_SETTINGS", message: "cinema 配置必须为对象" } }, 400);
       }
-      if (body.cinema.bridgeUrl !== undefined) {
-        if (typeof body.cinema.bridgeUrl !== "string") {
-          return c.json({ error: { code: "INVALID_SETTINGS", message: "cinema.bridgeUrl 必须为字符串" } }, 400);
-        }
-        const trimmedUrl = body.cinema.bridgeUrl.trim();
-        if (trimmedUrl && !isValidHttpUrl(trimmedUrl)) {
-          return c.json(
-            { error: { code: "INVALID_SETTINGS", message: "cinema.bridgeUrl 必须为合法 http/https 地址或空字符串" } },
-            400,
-          );
-        }
-      }
       if (
         body.cinema.timeoutMs !== undefined &&
         (typeof body.cinema.timeoutMs !== "number" ||
@@ -1543,18 +1525,6 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           400,
         );
       }
-      if (body.cinema.autoStart !== undefined && typeof body.cinema.autoStart !== "boolean") {
-        return c.json(
-          { error: { code: "INVALID_SETTINGS", message: "cinema.autoStart 须为布尔值" } },
-          400,
-        );
-      }
-      if (body.cinema.stopOnEnd !== undefined && typeof body.cinema.stopOnEnd !== "boolean") {
-        return c.json(
-          { error: { code: "INVALID_SETTINGS", message: "cinema.stopOnEnd 须为布尔值" } },
-          400,
-        );
-      }
       if (
         body.cinema.audioRewindEnabled !== undefined &&
         typeof body.cinema.audioRewindEnabled !== "boolean"
@@ -1564,60 +1534,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           400,
         );
       }
-      if (body.cinema.command !== undefined) {
-        if (typeof body.cinema.command !== "string" || /[\0\r\n]/.test(body.cinema.command)) {
-          return c.json(
-            { error: { code: "INVALID_SETTINGS", message: "cinema.command 须为合法单行命令字符串" } },
-            400,
-          );
-        }
-      }
-      if (body.cinema.args !== undefined) {
-        if (
-          !Array.isArray(body.cinema.args) ||
-          body.cinema.args.some((a) => typeof a !== "string" || /[\0\r\n]/.test(a))
-        ) {
-          return c.json(
-            { error: { code: "INVALID_SETTINGS", message: "cinema.args 须为合法单行字符串数组" } },
-            400,
-          );
-        }
-      }
-      if (body.cinema.cwd !== undefined) {
-        if (typeof body.cinema.cwd !== "string" || /[\0\r\n]/.test(body.cinema.cwd)) {
-          return c.json(
-            { error: { code: "INVALID_SETTINGS", message: "cinema.cwd 须为合法单行路径字符串" } },
-            400,
-          );
-        }
-      }
-      if (body.cinema.env !== undefined) {
-        if (
-          !body.cinema.env ||
-          typeof body.cinema.env !== "object" ||
-          Array.isArray(body.cinema.env) ||
-          Object.entries(body.cinema.env).some(
-            ([k, v]) => typeof v !== "string" || /[\0\r\n]/.test(k) || /\0/.test(v),
-          )
-        ) {
-          return c.json(
-            { error: { code: "INVALID_SETTINGS", message: "cinema.env 须为字符串键值对象" } },
-            400,
-          );
-        }
-      }
-      if (
-        body.cinema.startTimeoutMs !== undefined &&
-        (typeof body.cinema.startTimeoutMs !== "number" ||
-          !Number.isFinite(body.cinema.startTimeoutMs) ||
-          body.cinema.startTimeoutMs < 1000 ||
-          body.cinema.startTimeoutMs > 30_000)
-      ) {
-        return c.json(
-          { error: { code: "INVALID_SETTINGS", message: "cinema.startTimeoutMs 须为 1000..30000 的数值" } },
-          400,
-        );
-      }
+
       if (body.cinema.relayEnabled !== undefined && typeof body.cinema.relayEnabled !== "boolean") {
         return c.json(
           { error: { code: "INVALID_SETTINGS", message: "cinema.relayEnabled 须为布尔值" } },
@@ -1973,9 +1890,6 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.recall && typeof body.recall === "object" && !Array.isArray(body.recall)) {
       cfg.recall = mergeRecallConfig(cfg.recall, body.recall);
-      if (cfg.llm?.slots && "reranker" in (cfg.llm.slots as Record<string, unknown>)) {
-        delete (cfg.llm.slots as Record<string, unknown>).reranker;
-      }
     }
     if (body.radar && typeof body.radar === "object" && !Array.isArray(body.radar)) {
       cfg.radar = mergeRadarConfig(cfg.radar, body.radar);
@@ -2070,7 +1984,6 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         ...(cfg.llm?.slots ?? {}),
         ...(body.llm.slots ?? {}),
       };
-      delete nextSlots.reranker;
       for (const [k, v] of Object.entries(nextSlots)) {
         if (v === null) {
           delete nextSlots[k];

@@ -263,7 +263,7 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /api/v1/drawer/resident` | 列举 Psyber `<dataDir>/private/` 中**非隐藏**条目的标题清单（返回 `path`, `title`, `createdAt`, `updatedAt`, `pendingRequestId?`，**绝不返回正文**）。*(兼容期 `GET /api/v1/drawer` 可映射至本接口；旧强拆端点 `POST /api/v1/drawer/:id/open` 正式退役返回 `410 GONE` 并提示改用查阅请求。)* |
+| `GET /api/v1/drawer/resident` | 列举 Psyber `<dataDir>/private/` 中**非隐藏**条目的标题清单（返回 `path`, `title`, `createdAt`, `updatedAt`, `pendingRequestId?`，**绝不返回正文**）。*(兼容期 `GET /api/v1/drawer` 可映射至本接口；旧强拆端点 `POST /api/v1/drawer/:id/open` 已移除。)* |
 | `GET /api/v1/drawer/requests` | 列举双向查阅请求列表（含 `incoming` 发给用户的请求与 `outgoing` 用户发给 Psyber 的请求，默认返回全部 `pending` + 最近 20 条已处理记录）。 |
 | `POST /api/v1/drawer/requests` | 用户向 Psyber 发起查阅请求：`{ targetPath, reason? }` → 校验目标存在且非隐藏 → 写 `pending` 请求并广播 `drawer.request.updated`。 |
 | `POST /api/v1/drawer/requests/:id/decide` | 用户回应 Psyber 发来的查阅请求：`{ decision: "approve_once" \| "move_to_desk" \| "decline", replyNote? }`：<br>• `approve_once`：将用户笔记以一次性分享卡送入当前对话（原件留 `user_drawer/`）；<br>• `move_to_desk`：将笔记移入 `<dataDir>/desk/` 永久共享并通知 Psyber；<br>• `decline`：礼貌拒绝并写入客观事件通知 Psyber。 |
@@ -325,7 +325,7 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 
 ### Phase 2 · 双向对称查阅请求与「TA 的抽屉」升级
 - **后端**：
-  - 退役 `POST /api/v1/drawer/:id/open`（返 `410 GONE`），上线 `GET /api/v1/drawer/resident` 与 `/api/v1/drawer/requests/*`；
+  - 退役并移除 `POST /api/v1/drawer/:id/open`，上线 `GET /api/v1/drawer/resident` 与 `/api/v1/drawer/requests/*`；
   - 注册 Tier 3 `drawer_list_user` / `drawer_request_access` / `drawer_respond_request` 与升级 `share(from_private_path)`；
   - `<events_notice>` 接入双向请求与处理结果的客观通知；
 - **客户端**：落地「TA 的抽屉」露标题清单 + 「请求看看」流程、双方待处理请求卡（「给看这一次 / 摆上书桌 / 先不给看」）、以及笔记「藏深处 / 露标题」开关；移除设置页旧强拆抽屉入口。
@@ -347,6 +347,5 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 - [ ] **物理隔离单测**：`fs_*` 与 `bash` 任何相对路径、符号链接、绝对路径触碰 `user_drawer/`、`memory/`、`credentials.json` 100% 硬拦截；`space="desk"` 写 `private/...` 路径被防呆拒写；
 - [ ] **脱敏与直出测试**：`space="private"` 工具调用在聊天 `journalSteps` 与 SSE 中零正文/路径泄露；`space="desk"` 写入/编辑/搬上桌稳定产出 `turn.desk_card` 与 `metadata.deskCards[]`；
 - [ ] **书桌动态注入测试**：用户在 `desk/` 新增随手记或置顶便利贴 → 下轮 `<desk>` 准确透出且非静默轮结束后推进 `desk_seen_at` 不重复刷屏；
-- [ ] **双向对称请求测试**：旧 `/drawer/:id/open` 返回 `410`；用户未设 `visible_title: true` 的笔记对 `drawer_list_user` 完全不可见；双向 `approve_once`（一次性分享卡、原件留抽屉）/ `move_to_desk`（永久移入书桌）/ `decline` 全路径幂等防重；
-- [ ] **历史迁移测试**：含旧 `.sealed` 的测试目录启动后无损迁出 `.md` 且原 `.sealed` 备份留底，重跑幂等；
+- [ ] **双向对称请求测试**：旧 `/drawer/:id/open` 已移除（返回 `404`）；用户未设 `visible_title: true` 的笔记对 `drawer_list_user` 完全不可见；双向 `approve_once`（一次性分享卡、原件留抽屉）/ `move_to_desk`（永久移入书桌）/ `decline` 全路径幂等防重；
 - [ ] **Flutter Widget 测试**：四空间导航、便利贴勾选、一键收进私藏匣、`DeskCard` 展开与双向请求卡全绿。

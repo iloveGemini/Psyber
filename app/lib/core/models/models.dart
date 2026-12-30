@@ -4394,15 +4394,8 @@ class ActivitySessionView {
 @immutable
 class CinemaSettings {
   const CinemaSettings({
-    this.bridgeUrl = 'http://127.0.0.1:18765',
     this.timeoutMs = 2500,
     this.syncPauseResume = true,
-    this.autoStart = true,
-    this.command = 'cowatch',
-    this.args = const <String>['serve'],
-    this.cwd,
-    this.startTimeoutMs = 8000,
-    this.stopOnEnd = true,
     this.audioRewindEnabled = true,
     this.relayEnabled = true,
     this.relayPollIntervalSec = 10,
@@ -4413,15 +4406,8 @@ class CinemaSettings {
     this.proactiveCooldownMin = 2,
   });
 
-  final String bridgeUrl;
   final int timeoutMs;
   final bool syncPauseResume;
-  final bool autoStart;
-  final String command;
-  final List<String> args;
-  final String? cwd;
-  final int startTimeoutMs;
-  final bool stopOnEnd;
   final bool audioRewindEnabled;
   final bool relayEnabled;
   final int relayPollIntervalSec;
@@ -4431,33 +4417,10 @@ class CinemaSettings {
   final bool proactiveCommentEnabled;
   final int proactiveCooldownMin;
 
-  bool get isBuiltinEngine {
-    final cmd = command.trim().toLowerCase();
-    final isBuiltinCmd = cmd.isEmpty || cmd == 'cowatch' || cmd == 'in-process';
-    if (!isBuiltinCmd) return false;
-    final rawUrl = bridgeUrl.trim();
-    if (rawUrl.isEmpty) return true;
-    final uri = Uri.tryParse(rawUrl);
-    final host = uri?.host.trim().toLowerCase() ?? '';
-    return host == '127.0.0.1' || host == 'localhost' || host == '::1';
-  }
-
   factory CinemaSettings.fromJson(Map<String, dynamic> json) {
-    final rawArgs = json['args'];
     return CinemaSettings(
-      bridgeUrl: json['bridgeUrl'] as String? ?? 'http://127.0.0.1:18765',
       timeoutMs: (json['timeoutMs'] as num?)?.toInt() ?? 2500,
       syncPauseResume: json['syncPauseResume'] != false,
-      autoStart: json['autoStart'] != false,
-      command: json['command'] as String? ?? 'cowatch',
-      args: rawArgs is List<dynamic>
-          ? rawArgs.whereType<String>().toList(growable: false)
-          : const <String>['serve'],
-      cwd: (json['cwd'] as String?)?.trim().isNotEmpty == true
-          ? (json['cwd'] as String).trim()
-          : null,
-      startTimeoutMs: (json['startTimeoutMs'] as num?)?.toInt() ?? 8000,
-      stopOnEnd: json['stopOnEnd'] != false,
       audioRewindEnabled: json['audioRewindEnabled'] != false,
       relayEnabled: json['relayEnabled'] != false,
       relayPollIntervalSec: (json['relayPollIntervalSec'] as num?)?.toInt() ?? 10,
@@ -4470,17 +4433,14 @@ class CinemaSettings {
   }
 }
 
-/// 本地伴看采集桥接状态（如 cowatch serve 127.0.0.1:18765）。
+/// 进程内伴看采集引擎状态。
 @immutable
 class CinemaBridgeInfo {
   const CinemaBridgeInfo({
-    required this.bridgeUrl,
     required this.configured,
     required this.reachable,
-    this.autoStart = false,
     this.canAutoStart = false,
     this.managedByServer = false,
-    this.stopOnEnd = true,
     this.audioRewindEnabled = true,
     this.relayEnabled = true,
     this.relaySegmentsCount = 0,
@@ -4495,13 +4455,10 @@ class CinemaBridgeInfo {
     this.contentModeOverride,
   });
 
-  final String bridgeUrl;
   final bool configured;
   final bool reachable;
-  final bool autoStart;
   final bool canAutoStart;
   final bool managedByServer;
-  final bool stopOnEnd;
   final bool audioRewindEnabled;
   final bool relayEnabled;
   final int relaySegmentsCount;
@@ -4515,19 +4472,14 @@ class CinemaBridgeInfo {
   final String? contentMode;
   final String? contentModeOverride;
 
-  bool get isInProcess => bridgeUrl.trim().toLowerCase() == 'in-process';
-
   factory CinemaBridgeInfo.fromJson(Map<String, dynamic> json) {
     final rawHealth = json['health'];
     final health = rawHealth is Map<String, dynamic> ? rawHealth : const <String, dynamic>{};
     return CinemaBridgeInfo(
-      bridgeUrl: json['bridgeUrl'] as String? ?? '',
       configured: json['configured'] == true,
       reachable: json['reachable'] == true,
-      autoStart: json['autoStart'] == true,
       canAutoStart: json['canAutoStart'] == true,
       managedByServer: json['managedByServer'] == true,
-      stopOnEnd: json['stopOnEnd'] != false,
       audioRewindEnabled: json['audioRewindEnabled'] != false,
       relayEnabled: json['relayEnabled'] != false,
       relaySegmentsCount: (json['relaySegmentsCount'] as num?)?.toInt() ?? 0,

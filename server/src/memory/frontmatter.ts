@@ -10,9 +10,9 @@ export type CardKind = string;
 /**
  * 内容有效性状态（回答「里面写的东西现在还作不作数」）：
  * - 新标准值：active（有效）| disputed（有分歧/待确认）| obsolete（已废止/被推翻，仅作史料，彻底退出自动召回）
- * - 历史兼容值：resolved | faded | archived（统一视作「内容仍有效 + 冷态 warmth=cold」，保住旧档案点名秒捞能力）
+ * - 索引层运行态：faded（到期短期 state 卡在索引层自动视为「内容仍有效 + 冷态 warmth=cold」，磁盘保持 active）
  */
-export type CardStatus = "active" | "disputed" | "obsolete" | "resolved" | "faded" | "archived";
+export type CardStatus = "active" | "disputed" | "obsolete" | "faded";
 /** 记忆冷热（回答「平时泛聊该不该抢注意力预算」）：warm=常规活跃，cold=平时隐身、点名秒捞 */
 export type CardWarmth = "warm" | "cold";
 export type DateKind = "ordinary" | "celebrate" | "gentle" | "deadline";
@@ -29,13 +29,18 @@ export const VALID_CARD_KINDS = new Set<string>([
   "favorite",
   "sensitive",
 ]);
+/** Psyber 写入磁盘 Markdown frontmatter 允许的 status 值（不含仅由系统在索引层维护的 faded） */
+export const VALID_FRONTMATTER_STATUSES = new Set<CardStatus>([
+  "active",
+  "disputed",
+  "obsolete",
+]);
+/** 解析与索引层兼容的完整状态集合（保留 faded 供索引层过期态与历史磁盘文件兼容读取） */
 export const VALID_CARD_STATUSES = new Set<CardStatus>([
   "active",
   "disputed",
   "obsolete",
-  "resolved",
   "faded",
-  "archived",
 ]);
 export const VALID_CARD_WARMTHS = new Set<CardWarmth>(["warm", "cold"]);
 export const VALID_DATE_KINDS = new Set<DateKind>(["ordinary", "celebrate", "gentle", "deadline"]);
@@ -464,9 +469,9 @@ export function isObsoleteStatus(status: string): boolean {
   return status === "obsolete";
 }
 
-/** 历史旧值 faded / resolved / archived 统一按「内容仍有效 + 冷态」兼容处理 */
+/** 索引层短期 TTL 到期态 faded 按「内容仍有效 + 冷态」处理 */
 export function isLegacyColdStatus(status: string): boolean {
-  return status === "faded" || status === "resolved" || status === "archived";
+  return status === "faded";
 }
 
 /** 判断卡片内容本身是否仍然有效（active / disputed 以及兼容的旧冷态均为有效，仅 obsolete 废止） */
@@ -494,7 +499,7 @@ export function effectiveStatus(
 
 /**
  * 计算卡片的运行时记忆冷热（warm | cold）：
- * - 显式 warmth: cold、历史 faded/resolved/archived、到期 state 卡、以及超 90 天未活跃无保护入链的 episodes/ 统一归入 cold；
+ * - 显式 warmth: cold、索引层到期 faded / state 卡、以及超 90 天未活跃无保护入链的 episodes/ 统一归入 cold；
  * - 冷卡平时泛聊/同空间顺带/1 跳自动跳过，但点名或高匹配追问时仍可精准捞出。
  */
 export function effectiveWarmth(

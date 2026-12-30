@@ -1,5 +1,5 @@
 ---
-version: 10
+version: 11
 name: _memory-schema.md
 slot: memory_shared
 description: 记忆系统运行机制说明与最小 Schema 底座（合并去重后的紧凑结构：端到端长卡分块边界与单卡粒度、冷热 warmth 与有效性 status 解耦、目录与路径统一速查、lessons/ Trigger + Delta + 删除测试标准、最小 Frontmatter 与安全红线）
@@ -12,7 +12,7 @@ description: 记忆系统运行机制说明与最小 Schema 底座（合并去�
 - **按需检索、长卡分块与单卡粒度**：每轮按 `title`、`when_to_recall`、正文及 `threads/REGISTRY.yaml` 的 `triggers` 检索，再按约 3,200 字预算注入最相关片段并顺 `[[短标题]]` 做 1 跳联想。≤ 1,000 字的短卡整篇索引；> 1,000 字的长卡自动按 `##`/`###` 与段落分块索引并聚焦命中片段。由于**每个分块向量都拼入整卡 `title`，且 `felt`、`warmth`、保活回温与 1 跳联想均按整卡生效**（长卡命中后半段也会带出导语），**同一长线/项目/实体可放心纵向追加在同一张卡**（善用 `##`/`###` 小节），而**互不相关的独立事件（尤其 `episodes/`）须各自独立成卡**；同一内容只存一份，跨卡用 `[[短标题]]` 关联。
 - **冷热（`warmth`）与有效性（`status`）分开管**：
   - `warmth: warm | cold`（缺省 `warm`）决定平时泛聊是否主动浮现：事实有效但已完结或暂告段落（看完的剧、结项旧事）标 `cold`，平时泛聊、同空间顺带与 1 跳联想跳过它，对方点名或直接追问仍可精准捞出。
-  - `status: active | disputed | obsolete`（缺省 `active`）决定内容现在还作不作数：历史事件与看完的作品永远有效，保持 `active`；仅被推翻的旧规矩或失效结论标 `obsolete`（彻底退出自动召回，仅作史料，正文可注「已被 `[[新卡]]` 取代」）。旧卡遗留的 `faded` / `resolved` / `archived` 自动兼容为「有效 + 冷态」。
+  - `status: active | disputed | obsolete`（缺省 `active`）决定内容现在还作不作数：历史事件与看完的作品永远有效，保持 `active`；仅被推翻的旧规矩或失效结论标 `obsolete`（彻底退出自动召回，仅作史料，正文可注「已被 `[[新卡]]` 取代」）。到期的短期 `state` 卡会在索引层自动标为 `faded`（有效 + 冷态），不改写磁盘文件。
 
 # 目录定位、路径形态与留存周期
 

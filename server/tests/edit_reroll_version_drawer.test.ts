@@ -269,7 +269,7 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
     }
   });
 
-  test("Spec 09 双向对称抽屉：fs_write(space=private) 隔离与脱敏 + 强拆退役 410 + 查阅请求经 events_notice 交由 Psyber 自主回应", async () => {
+  test("Spec 09 双向对称抽屉：fs_write(space=private) 隔离与脱敏 + 旧强拆端点已移除 + 查阅请求经 events_notice 交由 Psyber 自主回应", async () => {
     const dataDir = await createTempDir("psyber-drawer-");
     const clock = new VirtualClock(Date.UTC(2026, 10, 21, 13, 0, 0), "Asia/Shanghai");
     const seenUserBlocks: string[] = [];
@@ -383,7 +383,7 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
         headers: auth,
         body: JSON.stringify({ confirmed: true }),
       });
-      expect(openRes.status).toBe(410);
+      expect(openRes.status).toBe(404);
 
       clock.advance(5000);
       const reqRes = await rt.app.request("/api/v1/drawer/requests", {

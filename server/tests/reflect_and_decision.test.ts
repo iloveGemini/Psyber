@@ -590,7 +590,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
       );
       await fs.writeFile(
         path.join(memDir, "lessons", "archived-long.md"),
-        `---\ntitle: 经验·已归档长卡\nkind: lesson\nstatus: archived\nwhen_to_recall: 旧场景\n---\n${"旧".repeat(1200)}\n`,
+        `---\ntitle: 经验·已转冷长卡\nkind: lesson\nstatus: active\nwarmth: cold\nwhen_to_recall: 旧场景\n---\n${"旧".repeat(1200)}\n`,
       );
       await fs.writeFile(
         path.join(memDir, "lessons", "short.md"),

@@ -68,10 +68,8 @@ class FakePsyberApiClient implements PsyberApiClient {
   );
   ActivitySessionView? activeActivity;
   CinemaBridgeInfo cinemaBridgeInfo = const CinemaBridgeInfo(
-    bridgeUrl: 'http://127.0.0.1:18765',
     configured: true,
     reachable: true,
-    autoStart: true,
     canAutoStart: true,
     activeDrama: '测试剧集',
     progress: '12:03 / 45:00',
@@ -588,24 +586,9 @@ class FakePsyberApiClient implements PsyberApiClient {
     final rawCinema = patch['cinema'];
     if (rawCinema is Map<String, dynamic>) {
       final cur = settings.cinema;
-      final rawArgs = rawCinema['args'];
       final nextCinema = CinemaSettings(
-        bridgeUrl: rawCinema['bridgeUrl'] as String? ?? cur.bridgeUrl,
         timeoutMs: (rawCinema['timeoutMs'] as num?)?.toInt() ?? cur.timeoutMs,
         syncPauseResume: rawCinema['syncPauseResume'] as bool? ?? cur.syncPauseResume,
-        autoStart: rawCinema['autoStart'] as bool? ?? cur.autoStart,
-        command: rawCinema['command'] as String? ?? cur.command,
-        args: rawArgs is List<dynamic>
-            ? rawArgs.whereType<String>().toList(growable: false)
-            : cur.args,
-        cwd: rawCinema.containsKey('cwd')
-            ? ((rawCinema['cwd'] as String?)?.trim().isNotEmpty == true
-                ? (rawCinema['cwd'] as String).trim()
-                : null)
-            : cur.cwd,
-        startTimeoutMs:
-            (rawCinema['startTimeoutMs'] as num?)?.toInt() ?? cur.startTimeoutMs,
-        stopOnEnd: rawCinema['stopOnEnd'] as bool? ?? cur.stopOnEnd,
         relayEnabled: rawCinema['relayEnabled'] as bool? ?? cur.relayEnabled,
         relayPollIntervalSec: (rawCinema['relayPollIntervalSec'] as num?)?.toInt() ??
             cur.relayPollIntervalSec,
@@ -7135,21 +7118,17 @@ void main() {
 
       final api = FakePsyberApiClient()
         ..cinemaBridgeInfo = const CinemaBridgeInfo(
-          bridgeUrl: 'http://127.0.0.1:18765',
           configured: true,
           reachable: false,
-          autoStart: true,
           canAutoStart: true,
           error: 'ECONNREFUSED',
         )
         ..cinemaStartBridgeOverride = const CinemaBridgeInfo(
-          bridgeUrl: 'http://127.0.0.1:18765',
           configured: true,
           reachable: false,
-          autoStart: true,
           canAutoStart: true,
           relaySegmentsCount: 2,
-          error: '自动拉起伴看采集服务失败（退出码 1）：ModuleNotFoundError: cowatch',
+          error: '进程内伴看采集引擎启动失败：模拟异常',
         );
       final storage = MemorySessionStorage(
         const ConnectionProfile(
@@ -7181,7 +7160,7 @@ void main() {
       await tester.tap(find.byKey(const Key('start_activity_button')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('activity_popover_card')), findsOneWidget);
-      expect(find.textContaining('ModuleNotFoundError: cowatch'), findsOneWidget);
+      expect(find.textContaining('进程内伴看采集引擎启动失败：模拟异常'), findsOneWidget);
       expect(find.textContaining('已暂存 2 段前情'), findsOneWidget);
       expect(api.cinemaBridgeProbeCount, probesBeforeStart);
 
@@ -7229,7 +7208,6 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('cinema_settings_section')), findsOneWidget);
-      expect(find.byKey(const Key('cinema_stop_on_end_switch')), findsNothing);
       expect(find.byKey(const Key('cinema_edit_config_button')), findsNothing);
 
       await tester.ensureVisible(find.byKey(const Key('cinema_relay_enabled_switch')));
@@ -7245,72 +7223,37 @@ void main() {
         isFalse,
       );
 
-      // 展开高级设置并切换到「外部服务」，再编辑采集命令与桥接地址
+      // 展开高级设置并编辑内置伴看采集参数（外部模式与 bridgeUrl 已于 T2.4b 移除）
       await tester.ensureVisible(find.byKey(const Key('cinema_advanced_toggle')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('cinema_advanced_toggle')));
       await tester.pumpAndSettle();
       await tester.drag(toolsScrollable, const Offset(0, -240));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('cinema_mode_builtin')), findsOneWidget);
-      expect(find.byKey(const Key('cinema_mode_external')), findsOneWidget);
+      expect(find.byKey(const Key('cinema_mode_builtin')), findsNothing);
+      expect(find.byKey(const Key('cinema_mode_external')), findsNothing);
+      expect(find.byKey(const Key('cinema_edit_config_button')), findsNothing);
+      expect(find.byKey(const Key('cinema_autostart_switch')), findsNothing);
+      expect(find.byKey(const Key('cinema_stop_on_end_switch')), findsNothing);
 
-      await tester.ensureVisible(find.byKey(const Key('cinema_mode_external')));
+      await tester.ensureVisible(find.byKey(const Key('cinema_edit_params_button')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('cinema_mode_external')));
+      await tester.tap(find.byKey(const Key('cinema_edit_params_button')));
       await tester.pumpAndSettle();
-
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('cinema_edit_config_button')),
-        200,
-        scrollable: toolsScrollable,
-      );
-      await tester.pumpAndSettle();
-
-      final probesBeforeSwitch = api.cinemaBridgeProbeCount;
-      await tester.ensureVisible(find.byKey(const Key('cinema_stop_on_end_switch')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('cinema_stop_on_end_switch')));
-      await tester.pumpAndSettle();
-      expect((api.settingsPatches.last['cinema'] as Map<String, dynamic>)['stopOnEnd'], isFalse);
-      expect(api.cinemaBridgeProbeCount, greaterThan(probesBeforeSwitch));
-
-      await tester.ensureVisible(find.byKey(const Key('cinema_edit_config_button')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('cinema_edit_config_button')));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byKey(const Key('cinema_command_field')), '.venv/bin/python');
-      await tester.enterText(
-        find.byKey(const Key('cinema_args_field')),
-        '-u -m cowatch.cli serve',
-      );
-      await tester.enterText(
-        find.byKey(const Key('cinema_cwd_field')),
-        '~/workspace/screen-share',
-      );
+      expect(find.byKey(const Key('cinema_bridge_url_field')), findsNothing);
+      expect(find.byKey(const Key('cinema_command_field')), findsNothing);
+      expect(find.byKey(const Key('cinema_args_field')), findsNothing);
+      expect(find.byKey(const Key('cinema_cwd_field')), findsNothing);
+      expect(find.byKey(const Key('cinema_start_timeout_field')), findsNothing);
       await tester.enterText(find.byKey(const Key('cinema_relay_threshold_field')), '65');
       await tester.enterText(find.byKey(const Key('cinema_proactive_cooldown_field')), '8');
       await tester.tap(find.byKey(const Key('cinema_save_config_button')));
       await tester.pumpAndSettle();
 
       final savedCinema = api.settingsPatches.last['cinema'] as Map<String, dynamic>;
-      expect(savedCinema['command'], '.venv/bin/python');
-      expect(savedCinema['args'], ['-u', '-m', 'cowatch.cli', 'serve']);
-      expect(savedCinema['cwd'], '~/workspace/screen-share');
+      expect(savedCinema.containsKey('bridgeUrl'), isFalse);
       expect(savedCinema['relayThreshold'], 65);
       expect(savedCinema['proactiveCooldownMin'], 8);
-
-      // 切回「内置（推荐）」后恢复默认内置参数并隐藏外部配置项
-      await tester.ensureVisible(find.byKey(const Key('cinema_mode_builtin')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('cinema_mode_builtin')));
-      await tester.pumpAndSettle();
-      final builtinCinema = api.settingsPatches.last['cinema'] as Map<String, dynamic>;
-      expect(builtinCinema['command'], 'cowatch');
-      expect(builtinCinema['args'], ['serve']);
-      expect(builtinCinema['cwd'], '');
-      expect(builtinCinema['bridgeUrl'], 'http://127.0.0.1:18765');
-      expect(find.byKey(const Key('cinema_edit_config_button')), findsNothing);
     },
   );
 
@@ -9495,10 +9438,8 @@ void main() {
       var listCalls = 0;
       final api = FakePsyberApiClient()
         ..cinemaBridgeInfo = const CinemaBridgeInfo(
-          bridgeUrl: 'http://127.0.0.1:18765',
           configured: true,
           reachable: true,
-          autoStart: true,
           canAutoStart: true,
           contentMode: 'drama',
           contentModeOverride: 'auto',
@@ -9964,7 +9905,6 @@ void main() {
 
   testWidgets('未检测到视频窗口（has_window=false）：桥接卡片隐藏旧剧名并展示未检测到视频窗口', (tester) async {
     final parsed = CinemaBridgeInfo.fromJson(const <String, dynamic>{
-      'bridgeUrl': 'in-process',
       'configured': true,
       'reachable': true,
       'health': <String, dynamic>{
@@ -10424,10 +10364,8 @@ void main() {
     final api = FakePsyberApiClient()
       ..hubTmdbKeyConfigured = false
       ..cinemaBridgeInfo = const CinemaBridgeInfo(
-        bridgeUrl: 'http://127.0.0.1:18765',
         configured: true,
         reachable: true,
-        autoStart: true,
         canAutoStart: true,
         activeDrama: '',
       )

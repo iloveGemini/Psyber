@@ -239,7 +239,7 @@ abstract class PsyberApiClient {
   /// Ring 1.5：拉取活跃活动会话（Ring 1 服务端未挂载时返回 null）。
   Future<ActivitySessionView?> getActiveActivity(ConnectionProfile profile);
 
-  /// Ring 1.5：探测本地伴看采集服务状态（如 cowatch serve）。
+  /// Ring 1.5：探测进程内伴看采集引擎状态。
   Future<CinemaBridgeInfo?> getCinemaBridgeStatus(ConnectionProfile profile);
 
   /// Ring 1.5 / Spec 12：开启观影会话（mode: 'together' 一起看 | 'solo' 独看记录）。
