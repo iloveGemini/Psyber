@@ -131,7 +131,7 @@ cd app && flutter analyze --no-pub && flutter test --no-pub
 
 进入 UI 美化与交互打磨阶段后，**改哪页拆哪页**即可，不必一口气停工重构全端。以下是体量最大、最影响后续迭代手感的 4 个文件：
 
-- [ ] **T3.1 拆分 `app/lib/features/settings/settings_panel.dart`（11,382 行，全库第 1 大文件）**
+- [x] **T3.1 拆分 `app/lib/features/settings/settings_panel.dart`（11,382 行，全库第 1 大文件）**
   - **建议切片**：先拆壳与共享表单组件，再按设置分类拆出独立子页到 `app/lib/features/settings/sections/`（如 `models_section.dart`、`memory_recall_section.dart`、`perception_pulse_section.dart`、`cinema_hub_section.dart`、`mcp_tools_section.dart`、`space_backup_section.dart`、`appearance_section.dart`）。
   - **附加收益**：明确区分「日常外观/体验设置」与「低频高级/实验调试开关」，后续调设置页 UI 与交互会非常清爽。
 - [ ] **T3.2 拆分 `app/lib/features/hub/book_reader_page.dart`（5,562 行）**
