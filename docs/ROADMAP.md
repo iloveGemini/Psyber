@@ -44,7 +44,7 @@
   - [x] 非阻塞 C2.7 写后复核修订轮接入（`server/src/engine/review.ts` + `config.review` + `tidy_review_and_reconcile.test.ts` 已落地）；
   - [x] 引用感知 `media/` 分级自动清理（`server/src/core/media_cleanup.ts` + `config.mediaCleanup` + `PATCH /api/v1/settings` + 睡前热备后自动执行，瞬态默认 24h / 聊天媒体默认 30d，保护结构资产、活跃活动会话与全量 GC Roots，淘汰后返回 `410 MEDIA_EXPIRED`；原 `activity:cinema` 专题整理轮已确认退役，由「架子」分集剧情归档 + 标准 `daily_wrapup`/`bedtime` 承接）；
   - [ ] Flutter 多地址并发竞速、`POST /api/v1/stickers` 后端上传接口、`GET /api/v1/recall/stats`、`POST /api/v1/devices/push-token`；
-  - [ ] GFS 三级备份轮转与 `export`/`restore` CLI；结合 [`DESIGN.md`](../DESIGN.md) 与 `Spec 10` 完成剩余低优先级 UI 细节收口（历史草稿 [`UI-POLISH-BRIEF-20261120.md`](UI-POLISH-BRIEF-20261120.md) 主体已由 `DESIGN.md` 承接）。
+  - [ ] GFS 三级备份轮转与 `export`/`restore` CLI；结合 [`DESIGN.md`](../DESIGN.md) 与 `Spec 10` 完成剩余低优先级 UI 细节收口。
 
 ### Ring 2 · 独立扩展能力（多项核心能力 ✅ 已落地，其余按需装入）
 - **✅ 已落地**：

@@ -24,7 +24,7 @@ import {
   runEvalVariant,
   type EvalReport,
   type EvalVariantSpec,
-} from "../src/memory/recall_eval.ts";
+} from "./eval/recall_eval.ts";
 
 const PROMPTS_DIR = path.resolve(import.meta.dir, "../../prompts");
 

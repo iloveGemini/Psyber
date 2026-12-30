@@ -6,7 +6,7 @@ import { VirtualClock } from "../src/core/clock.ts";
 import { saveConfig } from "../src/core/config.ts";
 import { bootPsyberRuntime, type PsyberRuntime } from "../src/index.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
-import { DrawerStore } from "../src/memory/drawer.ts";
+import { encodeSealedFile, sha256Hex } from "../src/core/legacy_sealed.ts";
 
 const PROMPTS_DIR = path.resolve(import.meta.dir, "../../prompts");
 
@@ -486,12 +486,24 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
       door: { state: "open", note: null, updatedAt: clock.now() },
       auth: { devices: [] },
     });
-    const legacyDrawer = new DrawerStore(dataDir, () => "inst-sealed-mig", clock);
-    await legacyDrawer.writeEntry({
-      id: "old-sealed-diary",
-      title: "旧日火漆随笔",
-      content: "这是一篇历史封蜡抽屉里的正文。",
-    });
+    const sealedContent = "这是一篇历史封蜡抽屉里的正文。";
+    const sealedNow = clock.now();
+    await fs.mkdir(path.join(dataDir, "private"), { recursive: true });
+    await fs.writeFile(
+      path.join(dataDir, "private", "old-sealed-diary.sealed"),
+      encodeSealedFile(
+        {
+          id: "old-sealed-diary",
+          title: "旧日火漆随笔",
+          createdAt: sealedNow,
+          updatedAt: sealedNow,
+          sha256: sha256Hex(sealedContent),
+        },
+        sealedContent,
+        "inst-sealed-mig",
+      ),
+      "utf8",
+    );
     await fs.mkdir(path.join(dataDir, "private", "_hidden"), { recursive: true });
     await fs.writeFile(
       path.join(dataDir, "private", "_hidden", "ultra-secret.md"),

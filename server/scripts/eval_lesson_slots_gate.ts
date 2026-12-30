@@ -14,7 +14,7 @@ import { DynamicDecisionClient } from "../src/llm/decision.ts";
 import {
   evaluateLessonSlotGate,
   formatLessonSlotEvalReport,
-} from "../src/memory/lesson_slots_eval.ts";
+} from "./eval/lesson_slots_eval.ts";
 import { LESSON_SLOT_CONFIDENCE_THRESHOLD } from "../src/memory/recall.ts";
 
 const PROMPTS_DIR = path.resolve(import.meta.dir, "../../prompts");

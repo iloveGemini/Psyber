@@ -7,7 +7,7 @@
 1. **开发前先读** [`STATE.md`](STATE.md)，再按 [`README.md`](README.md)「文档阅读顺序」读到和这次改动有关的设计（[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md)、[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/MEMORY.md`](docs/MEMORY.md) 或 `docs/spec/` 中的规程与契约；**涉及客户端 UI 改动前同时必读 [`DESIGN.md`](DESIGN.md)**），确认当前阶段与改动入口。加新功能先对照总纲 §1 能力支柱与 §2 明确不做（Non-Goals，如 NG-1 好感度数值、NG-2 独立后台记忆官、NG-4 上帝视角监控等），按 §3 牵连面分层判断归属（Ring 0 全局地基 / Ring 1 首批闭环 / Ring 2 独立扩展插槽），严格遵守服务端单向依赖，绝不外圈反向污染内圈。
 2. **契约先行**：改接口/架构先改 `docs/` 与 `docs/spec/` 中的规程与契约，再改代码。**只要改动Psyber的提示词或上下文拼装（`prompts/*.md`、`docs/spec/01-engine-tools-prompts.md`、`server/src/engine/`），动笔前必须先读 [`prompts/README.md`](prompts/README.md)「编写铁律与提示词规范」与 Spec 01**。改提示词先改根目录 `prompts/`，再同步 spec 引用。
 3. **最小方案与可验证**：用最小方案做出一个可观察的行为；改完跑相关检查（后端 `cd server && bun test`、`bun run typecheck`，客户端 `cd app && flutter test`、`flutter analyze`），非平凡逻辑至少留一个可运行的验证。
-4. **开发后必须写回** [`STATE.md`](STATE.md)：阶段、完成、未完成、问题、下一步、验证结果、日期。
+4. **开发后必须写回** [`STATE.md`](STATE.md)（≤ 30 行：当前阶段、活跃待办/阻塞、关键文档指针、最新验证状态与日期）。
 5. **提交规范**：一轮功能测过再提交一次；不碎提交，也不在工作区堆积未测试代码。
 
 ## 红线
@@ -83,4 +83,4 @@
 
 [`STATE.md`](STATE.md) 是项目当前状态的唯一快速交接入口，记事实和决定，不记过程。代码、测试结果与它不一致时，以可复现的代码行为为准，收工时修正它。未更新 `STATE.md` 的开发任务不算完成。
 
-**保持短**：全文 ≲ 100 行。做完的事压成一行或删掉——过程看 `git log`，设计看 `docs/`；冗长的讨论与实验数据另起 `docs/` 文件，`STATE.md` 里只留链接。
+**保持极简**：全文严格控制在 **≤ 30 行**且不写超长流水账单行，仅保留当前阶段、活跃未完成项/阻塞、关键文档指针与最新验证状态；过程历史交给 `git log`，设计看 `docs/`，冗长讨论与实验数据另起 `docs/` 文件并仅留链接。

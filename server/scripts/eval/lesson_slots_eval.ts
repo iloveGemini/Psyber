@@ -1,17 +1,17 @@
-import type { DecisionClient } from "../core/decision.ts";
+import type { DecisionClient } from "../../src/core/decision.ts";
 import {
   LESSON_MOOD_VALUES,
   LESSON_SITUATION_VALUES,
   type LessonMood,
   type LessonSituation,
-} from "./lesson_slots.ts";
+} from "../../src/memory/lesson_slots.ts";
 import {
   LESSON_SLOT_CONFIDENCE_THRESHOLD,
   buildMoodSituationQuestions,
   extractDetectedSituationStates,
   loadRecallGateInstructions,
   type RecallTurnContext,
-} from "./recall.ts";
+} from "../../src/memory/recall.ts";
 
 /**
  * Spec 14 §3.3 门控枚举准确率验收用纯合成夹具与离线评测器：

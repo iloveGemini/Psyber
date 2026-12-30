@@ -281,7 +281,7 @@ export interface RecallSituationContext {
   - `server/src/memory/radar.ts` 新增 0-token 静态体检：`vague_lesson_trigger`（仅拦缺失/过短/无区分度泛词）与 `overlapping_lesson_trigger`（触发撞车），统一归入 `lesson_hygiene` 并在周反思预留保底名额；
   - 升级 `server/src/perception/ambient.ts`（对照国办发明电〔2026〕10号补齐 2027 法定表、2025–2030 民俗农历表、`MM-DD` 公历文化节点表含平安夜/圣诞/跨年夜等、`calendar_overrides.json` 支持单日与 `MM-DD` 增删/关闭/改回普通工作日及单条容错校验、四类明日拐点预告含「明日收假上班」），透传至 `hub.ts` 与 `pulse_snapshot`；
   - 新增 `lessons/` 可选枚举槽位 `when_mood` / `when_situation`（§3.3）：`server/src/memory/lesson_slots.ts` 单一真相源、写卡未知取值软提醒、Radar 合法槽位免检长度/泛词 + `invalid_lesson_slot` + 槽位相同撞车；
-  - 基线数据沿用 2026-12-27 100 轮离线回放基线（见 `STATE.md`），后续开启 Slice 2/3 前可在部署者本地回放库手动运行 `bun run eval:recall-replay` 对比。
+  - 基线数据沿用 2026-12-27 100 轮离线回放基线（见 `git show 7c7b091:STATE.md`），后续开启 Slice 2/3 前可在部署者本地回放库手动运行 `bun run eval:recall-replay` 对比。
 - [x] **Slice 2（`lessons/` 两段式 `hint_only` 召回、生命周期闭环与线上行为体检）**：
   - 以 `recall.lessons.deliveryMode = "hint_only"` 落地 Dynamic Tail `<lesson_hints>` 索引召回（最多 4 条、独立于 `<recalled_memories>`、不提前累加 `card_index.access_count`）与主动 `read` 固化；
   - 新增 `server/src/memory/lesson_lifecycle.ts` 实现路径归一化、会话级已读/已固化排除、`updated_at > seenAt` 变更重提、换 `sessionId` 清零、同情境 2 次未读退避（30m，切活动/跨时段/到期/改写立即解除）；

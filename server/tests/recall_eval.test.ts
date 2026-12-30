@@ -12,7 +12,7 @@ import {
   readJsonl,
   runEvalVariant,
   type GoldRecord,
-} from "../src/memory/recall_eval.ts";
+} from "../scripts/eval/recall_eval.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
 
 class MockEvalDecisionClient implements DecisionClient {

@@ -33,7 +33,7 @@ import {
   LESSON_SLOT_SYNTHETIC_FIXTURES,
   evaluateLessonSlotGate,
   formatLessonSlotEvalReport,
-} from "../src/memory/lesson_slots_eval.ts";
+} from "../scripts/eval/lesson_slots_eval.ts";
 import {
   getTurnRecallLog,
   getTurnRecallTraces,

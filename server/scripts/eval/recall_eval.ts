@@ -4,28 +4,28 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import YAML from "yaml";
-import { addCalendarDays, localDay, VirtualClock } from "../core/clock.ts";
-import { DEFAULT_CIRCADIAN_CONFIG, type RecallConfig } from "../core/config.ts";
-import { openDatabase, runMigrations } from "../core/db.ts";
+import { addCalendarDays, localDay, VirtualClock } from "../../src/core/clock.ts";
+import { DEFAULT_CIRCADIAN_CONFIG, type RecallConfig } from "../../src/core/config.ts";
+import { openDatabase, runMigrations } from "../../src/core/db.ts";
 import {
   sanitizeUnicode,
   type DecisionClient,
   type DecisionQuestion,
   type DecisionRequest,
   type DecisionResponse,
-} from "../core/decision.ts";
-import type { EmbeddingClient, EmbeddingOptions } from "../core/embedding.ts";
-import { stripFrontmatter } from "../core/prompts.ts";
-import { effectiveStatus } from "./frontmatter.ts";
-import { MemoryIndex, type CardIndexRow } from "./index.ts";
+} from "../../src/core/decision.ts";
+import type { EmbeddingClient, EmbeddingOptions } from "../../src/core/embedding.ts";
+import { stripFrontmatter } from "../../src/core/prompts.ts";
+import { effectiveStatus } from "../../src/memory/frontmatter.ts";
+import { MemoryIndex, type CardIndexRow } from "../../src/memory/index.ts";
 import {
   listRecallMistakes,
   recallMemories,
   type RecallMistakeRecord,
   type RecallResult,
   type RecallSituationContext,
-} from "./recall.ts";
-import { computeSituationTimeSlot } from "./lesson_lifecycle.ts";
+} from "../../src/memory/recall.ts";
+import { computeSituationTimeSlot } from "../../src/memory/lesson_lifecycle.ts";
 
 export type MomentClass = "callback" | "continuation" | "resonance" | "quiet" | "fresh";
 

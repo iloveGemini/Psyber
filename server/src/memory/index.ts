@@ -17,7 +17,7 @@ import {
   extractFtsTokens,
   isBaseFtsStopword,
   tokenizeForFts,
-} from "./fts.ts";
+} from "../core/fts.ts";
 
 export interface CardIndexRow {
   path: string;

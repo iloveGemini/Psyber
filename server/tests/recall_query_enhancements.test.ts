@@ -12,7 +12,7 @@ import {
   saveRecallFeedback,
   type EmbeddingClient,
 } from "../src/memory/recall.ts";
-import { runMistakesRegression } from "../src/memory/recall_eval.ts";
+import { runMistakesRegression } from "../scripts/eval/recall_eval.ts";
 import { isEligibleEntityTrigger } from "../src/memory/recall_query.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
 
