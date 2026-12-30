@@ -1,8 +1,8 @@
 # Psyber 历史包袱清理与架构整理接力方案
 
-> **状态**：Phase 1–5 核心项与 T4.5 已收口（仅余 T3.4），可正式转入 UI 美化与交互体验打磨
+> **状态**：Phase 1–5 全部完成（含 T3.4 与 T4.5），正式转入 UI 美化与交互体验打磨
 >
-> **基准提交**：初始 `7c7b091`（2026-12-29，209 commits，约 23.5 万行生产代码）；已完成 Phase 1（`1b9fd4f`）、Phase 2（`cf32b1d` / `ed2a721`）、Phase 3（T3.1–T3.3）、Phase 4（T4.1–T4.5）与 Phase 5（T5.1–T5.2）
+> **基准提交**：初始 `7c7b091`（2026-12-29，209 commits，约 23.5 万行生产代码）；已完成 Phase 1（`1b9fd4f`）、Phase 2（`cf32b1d` / `ed2a721`）、Phase 3（T3.1–T3.4）、Phase 4（T4.1–T4.5）与 Phase 5（T5.1–T5.2）
 >
 > **目标**：硬功能基本封板、即将转入 **UI 美化与交互体验打磨** 阶段前，按「**先动少返工**」原则分批清理历史遗留、收拢过渡兼容层、拆分超大文件，让后续改 UI 和维护代码更顺手。
 
@@ -138,7 +138,7 @@ cd app && flutter analyze --no-pub && flutter test --no-pub
   - **建议切片**：先对齐现有 `app/lib/features/hub/reader_panels.dart`（1,284 行，已承载排版面板、批注列表与 `ReaderNoteDialog`）的边界，避免拆出两套弹窗/面板文件；再按需抽离 `reader_overlay_chrome.dart`（顶底浮栏与浮层控制）、`reader_toc_search.dart`（目录树与书内检索）、`reader_chapter_view.dart`（正文排版与滚动引擎），并把剩余划线/批注/脚注交互并入 `reader_panels.dart` 或拆出 `reader_annotations.dart`。
 - [x] **T3.3 拆分 `app/lib/core/state/app_controller.dart`（4,531 行）**
   - **建议切片**：保持对外 `AppController` 门面不变，按领域拆分为 `part` 或委托控制器（聊天流/SSE、活动与观影、音乐与播客、空间书桌/抽屉、设置与配对）。
-- [ ] **T3.4 按需拆分 `app/lib/core/models/models.dart`（7,306 行）与 `app/lib/core/network/api_client.dart`（5,492 行）**
+- [x] **T3.4 按需拆分 `app/lib/core/models/models.dart`（7,306 行）与 `app/lib/core/network/api_client.dart`（5,492 行）**
   - **策略**：低优先级；`app/lib/features/hub/hub_models.dart`（1,597 行）已独立存在，仅在某个域改动频繁时，用 `part` 或按域文件（如 `music_models.dart`、`perception_models.dart`、`settings_models.dart`、`chat_models.dart`）渐进拆出。
 
 **Phase 3 验收**：
