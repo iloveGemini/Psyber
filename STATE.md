@@ -20,4 +20,4 @@
 
 ## 4. 最新验证状态
 - **2026-12-30（T4.5 `cinema_routes.ts` 拆分）**：`server` `typecheck` 0 错误，全量 `bun test` 591/594 pass（与基线一致，零回归）。
-- **2026-12-30（T3.4 `models.dart` & `api_client.dart` 领域 `part` 拆分）**：`dart analyze` 在 `lib/core/network` 0 问题、`lib/core/models` 除沙箱外 `package:meta` 的 `@immutable` 外 0 问题；153 声明与 187 方法 100% 对等（待本机终端跑 `flutter test --no-pub` 复核）。
+- **2026-12-30（T3.4 拆分复核 + 沉浸播放页窄屏溢出修复）**：修复 `music_now_playing_page.dart` 窄屏 `AppBar` 溢出；`flutter analyze --no-pub` 0 error / 0 warning（仅 Flutter 3.50 `material.dart` 弃用 info），全量 `flutter test --no-pub` **256/256 pass**。

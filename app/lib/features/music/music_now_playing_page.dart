@@ -946,52 +946,62 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
           icon: Icon(PhosphorIconsLight.caretDown, color: colors.inkDeep),
           onPressed: () => Navigator.of(context).pop(),
         ),
-        title: isWide
+        // 窄屏下将 4 个视图标签移到 AppBar.bottom，避免与右侧「一起听」胶囊和队列按钮争抢宽度导致溢出
+        bottom: isWide
             ? null
-            : Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (final (idx, label) in [
-                    (0, '播放'),
-                    (1, widget.controller.musicController.isCurrentPodcast ? '文稿' : '歌词'),
-                    (2, '评论'),
-                    (3, '记事'),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: InkWell(
-                        key: Key('now_playing_mobile_tab_$idx'),
-                        borderRadius: BorderRadius.circular(999),
-                        onTap: () => setState(() {
-                          _mobileTab = idx;
-                          if (idx == 1) _lastScrolledLyricIdx = -1;
-                        }),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                          decoration: BoxDecoration(
-                            color: _mobileTab == idx
-                                ? colors.accentSoft
-                                : Colors.transparent,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            label,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: _mobileTab == idx
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
-                              color: _mobileTab == idx
-                                  ? colors.inkDeep
-                                  : colors.inkQuiet,
+            : PreferredSize(
+                preferredSize: const Size.fromHeight(44),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final (idx, label) in [
+                          (0, '播放'),
+                          (1, widget.controller.musicController.isCurrentPodcast ? '文稿' : '歌词'),
+                          (2, '评论'),
+                          (3, '记事'),
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            child: InkWell(
+                              key: Key('now_playing_mobile_tab_$idx'),
+                              borderRadius: BorderRadius.circular(999),
+                              onTap: () => setState(() {
+                                _mobileTab = idx;
+                                if (idx == 1) _lastScrolledLyricIdx = -1;
+                              }),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: _mobileTab == idx
+                                      ? colors.accentSoft
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: _mobileTab == idx
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    color: _mobileTab == idx
+                                        ? colors.inkDeep
+                                        : colors.inkQuiet,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ),
+                      ],
                     ),
-                ],
+                  ),
+                ),
               ),
-        centerTitle: true,
         actions: [
           ListenableBuilder(
             listenable: widget.controller.musicController,
