@@ -1,7 +1,8 @@
 # Psyber 系统架构契约（ARCHITECTURE）
 
-> **版本**：v1.1（2026-12-09，同步 Spec 09 共享书桌与双向对称抽屉契约：规划 `extensions/space/` + `api/space_routes.ts` + `app/lib/features/space/`，复用 `<dataDir>/desk/` 为双方共享书桌并写入直出 `DeskCard`，新增 `<dataDir>/user_drawer/` 与双向 `drawer_access_requests`，升级 `fs_*` 统一支持 `space: "desk" | "private" | "host"` 取代专用 `drawer_read`/`drawer_write`）
+> **版本**：v1.2（2026-12-30，同步 Spec 09–14 已落地目录与职责边界，对齐 Phase 1–4 代码重构结构与历史兼容层退役，并明确顶层文档分工）
 > **目标**：从最终能力倒推出一套单进程后端 + 跨端 Flutter 客户端的极简、可扩展、开源全栈架构。
+> **文档分工**：本顶层文档只守**架构不变量**（五条铁律、真相源切分、单向依赖、扩展边界与数据目录约定）；具体功能流程与可调参数细节归口 `docs/spec/`，项目当前进度快照仅在 `STATE.md`（≤ 30 行）维护。
 
 ---
 
@@ -29,32 +30,35 @@
 Psyber/
 ├── docs/                          # 0 号能力总纲、顶层契约与执行规程 (docs/spec/)
 ├── server/                        # Bun + TypeScript 单进程后端
+│   ├── scripts/eval/              # 离线召回与情境经验评测脚本（recall_eval.ts / lesson_slots_eval.ts）
 │   └── src/
-│       ├── core/                  # 时钟 (Clock)、配置、数据目录、SQLite 连接与迁移、源头脱敏 (redact)、感知别名映射、媒体内容仓 (media/)
+│       ├── index.ts / bootstrap.ts / schedulers.ts  # 薄入口、依赖组装启动与定时任务注册
+│       ├── core/                  # 时钟 (Clock)、配置、数据目录、SQLite 连接与迁移、源头脱敏 (redact)、媒体内容仓 (media/) 与清理
 │       ├── store/                 # 只追加事件表 (events)、消息版本 (edit/reroll/delete) 与 event_fts
 │       ├── memory/                # 5 记忆工具、Markdown 扫描与长卡分块 (chunks)、warmth/status 双维索引、雷达体检、双轨召回、评测反馈
 │       ├── tools/                 # 三层工具注册中心 (Registry)、tool_search/tool_call、统一权限守卫与审批状态机
 │       ├── expression/            # 具身表达工具 (express) 与贴纸包管理 (stickers)
-│       ├── llm/                   # @earendil-works/pi-ai 协议封装、官方 OAuth/BYOK/Vertex AI、模型目录、多槽位与 decision->digest 降级
-│       ├── engine/                # 极薄 Direct Engine：三明治上下文、同步收尾换段、confirm 审批循环、主对话/整理/反思/独立梗概/MCP 搬家调度
+│       ├── llm/                   # @earendil-works/pi-ai 协议封装、官方 OAuth/BYOK/Vertex AI、模型目录、多模态能力探测与多槽位降级
+│       ├── engine/                # Direct Engine 薄编排（direct.ts）+ context_assembler / turn_helpers / rollover / tidy / review / reflect / gist_pass / digest / replay
 │       ├── mood/                  # 作息心跳 (circadian.ts)、自主日程/条件触发器 (schedule.ts) 与周期脉冲唤醒门控 (pulse.ts)
 │       ├── notifications/         # 离线通知 Hub（desktop/webhook/bark/ntfy 已落地；Ring 2 扩展 APNs/FCM）
-│       ├── perception/            # 伴生余光感知汇聚中心（客户端 desk 优先级仲裁、气象/AQI/日落、节假日与透明账本 PerceptionHub）
-│       ├── extensions/            # 内置活动 (cinema) + 共享架子 (hub/) + 双轨听歌 (music/) + 共享书桌与抽屉 (space/) + 外部 MCP + Tier 3 工具；Ring 2 预留 browser/video_gen/rp
-│       └── api/                   # Hono HTTP + SSE 路由、Token 鉴权、静态媒体流、架子/音乐/书桌抽屉路由与对外记忆 MCP 服务 (memory_mcp.ts)
+│       ├── perception/            # 伴生余光感知汇聚中心（客户端仲裁、气象/节假日、作息基线 habit_profile 与透明账本 PerceptionHub）
+│       ├── extensions/            # 自研娱乐宿主与扩展：cinema/（含进程内 cowatch/ 采集引擎与 bridge_proxy/characters/relay/tools）、hub/（screen/book/music 分域服务与 reading 伴读）、music/（网易云统一音源、双人解耦 resident_store、播客与聆听工具）、space/（共享书桌与双向对称抽屉）、外部 MCP 与 Tier 3 工具
+│       └── api/                   # Hono HTTP + SSE 路由、Token 鉴权、静态媒体流、hub/music/space/admin 路由与对外记忆 MCP 服务 (memory_mcp.ts)
 └── app/                           # Flutter 全端客户端（Dart）
     └── lib/
-        ├── core/                  # 主备地址无感回退、LAN 发现、streamSeq 500 帧续传、本地感知采样 (perception/)、语音/翻译桥、REST + SSE 客户端
+        ├── core/                  # 主备地址回退、LAN 发现、streamSeq 500 帧续传、本地感知采样 (perception/)、按域拆分的 AppController、REST + SSE 客户端
         ├── expression/            # Expression Renderer：消费震动 (Haptic)、光温氛围、微动效与表情贴纸
         ├── features/
+        │   ├── shell/             # 根级生活空间壳（对话 / 书桌 / 书架 / 唱片机 / 影院）与全局双浮层器皿（Spec 10 / 12）
         │   ├── pairing/           # 扫码/配对码/本机免码配对页
         │   ├── chat/              # 主聊天流、流式 thinking 折叠、编辑/重摇/撤回、工具手账、DeskCard/ShareCard、语音条、审批卡、伴看回看与召回评测浮条
-        │   ├── activities/        # 活动扩展 UI 渲染槽（cinema 观影伴看卡、角色待确认提案与四宫格预览）
-        │   ├── space/             # 「书桌」共享桌面与「抽屉」（我的抽屉随手记/私藏匣 · TA 的抽屉与双向查阅请求，Spec 09 规划）
-        │   ├── hub/               # 「架子」双人共享活动中心（Phase 1a：影视列表/详情、TMDB 建档、双向防剧透剧情与批注拆阅）
-        │   ├── music/             # 全端内置迷你唱片胶囊与唱片抽屉（本地曲库/原生白噪音/网易云扫码/LRC 同步）
+        │   ├── activities/        # 活动扩展 UI 渲染槽（cinema 观影伴看卡、角色待确认提案与分镜预览）
+        │   ├── space/             # 「书桌」共享桌面与「抽屉」（我的抽屉随手记/私藏匣 · TA 的抽屉与双向查阅请求，Spec 09 已落地）
+        │   ├── hub/               # 「书架 / 影院」双人共享活动中心（影视/TMDB/OpenList、暖纸电子书阅读器与「一起读」伴读、双向防剧透剧情与批注）
+        │   ├── music/             # 「唱片机」播放器空间（网易云统一音源、双人数据解耦、评论与播客、系统原生控播，Spec 13 已落地）
         │   ├── genesis/           # 初生引导与模型配置
-        │   └── settings/          # 暖纸日夜双态色板、官方 OAuth、模型能力探测、消耗统计、MCP 预设、脉冲门控与感知账本、iOS 地理围栏与双人头像
+        │   └── settings/          # 按域拆分的设置分区 (sections/)：暖纸日夜双态色板、OAuth、模型探测、消耗统计、MCP 预设、脉冲门控与感知账本
         └── shared/                # 纸感手账主题 token、通用组件
 ```
 
@@ -177,7 +181,7 @@ export interface ExpressionPayload {
 
 - **哲学边界**：从单向“强拆留痕”升级为**双向对称的互相尊重**——双方各有一个私密抽屉、共用一张开放书桌；App 内**谁都不能强行翻看对方抽屉**，只能对对方露标题的条目发起查阅请求，由主人决定「给看这一次（一次性分享卡）/ 搬上书桌（永久共享）/ 先不给看」（本机 CLI 导出继续保障用户换机迁移的数据主权）。
 - **存储与工具统一隔离**：
-  - `<dataDir>/desk/` 为双方共享书桌（永久共享），`<dataDir>/private/` 为 Psyber 私密抽屉（历史 `.sealed` 自动平滑迁移为普通文件），均由 Psyber 经 Tier 1 `fs_read`/`fs_write`/`fs_edit` 与 Tier 3 `fs_list`/`fs_move`（显式 `space: "desk" | "private"`）访问；`space="private"` 在聊天手账折卡强制脱敏，`space="desk"` 写入在聊天流直接渲染为可点开的暖纸 `DeskCard`；
+  - `<dataDir>/desk/` 为双方共享书桌（永久共享），`<dataDir>/private/` 为 Psyber 私密抽屉（明文文件，历史 `.sealed` 迁移链已退役、仅保留防误触安全拦截），均由 Psyber 经 Tier 1 `fs_read`/`fs_write`/`fs_edit` 与 Tier 3 `fs_list`/`fs_move`（显式 `space: "desk" | "private"`）访问；`space="private"` 在聊天手账折卡强制脱敏，`space="desk"` 写入在聊天流直接渲染为可点开的暖纸 `DeskCard`；
   - `<dataDir>/user_drawer/`（用户随手记/日记/私人清单）与 SQLite `user_collections`（用户私藏匣）物理列入 `bash`/`fs_*` 硬拦截名单，Psyber 绝不可直读；
   - 三处空间均与 `memory/.git` 及 SQLite 记忆索引完全隔离，严守 NG-2。
 
@@ -257,13 +261,13 @@ export interface NotificationProvider {
 ├── config.json            # 模型路由、Provider 配置、时区、作息、门状态、鉴权 Token 哈希、工具策略、外部 MCP（不含明文密钥）
 ├── credentials.json       # BYOK API Key 与 pi-ai OAuth Token（文件权限强制 0600，绝不进 Git/日志/SSE）
 ├── DEPARTED.md            # 仅在Psyber正式告别（departed）时生成：亲笔告别信 + 致人类与未来 AI 助手的诚实声明
-├── desk/                  # 双方共享书桌（永久共享：随手记/便利贴/草稿/文件，兼容旧 workspace/ 只读回退）
+├── desk/                  # 双方共享书桌（永久共享：随手记/便利贴/草稿/文件）
 ├── library/               # 本地媒体库（如 library/music/ 本地曲库与同名 .lrc 歌词）
 ├── logs/                  # 可选运行调试日志（logs/perception.jsonl、logs/pulse.jsonl）
 ├── media/                 # 用户发图、语音条、头像、贴纸与「架子」封面资产（按 SHA-256 寻址）
 ├── stickers/              # 互发表情贴纸库（用户与 AI 共享）
-├── private/               # Psyber 私密抽屉（Spec 09 起由 fs_* space="private" 读写明文文件，历史 .sealed 自动迁移；默认露标题由用户请求查阅）
-├── user_drawer/           # 用户私密抽屉（Spec 09 规划：随手记/日记/私人清单，默认完全隐身，bash/fs_* 物理硬拦截禁止 Psyber 直读）
+├── private/               # Psyber 私密抽屉（由 fs_* space="private" 读写明文文件，默认露标题由用户请求查阅）
+├── user_drawer/           # 用户私密抽屉（Spec 09 已落地：随手记/日记/私人清单，默认完全隐身，bash/fs_* 物理硬拦截禁止 Psyber 直读）
 ├── memory/                # 独立 Git 仓库：全部常规 Markdown 记忆卡片唯一真相
 │   ├── .git/
 │   ├── core/              # self.md, user.md, boundaries.md, mirror.md, open.md, state.md, glossary.md, dates.md

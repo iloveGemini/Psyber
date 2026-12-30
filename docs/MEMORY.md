@@ -1,6 +1,6 @@
 # Psyber 记忆系统契约（MEMORY）
 
-> **版本**：v1.1（2026-12-07，2026-12-30 清理 `resolved`/`archived`；精简必填 `kind` 并放宽 `threads/` 2 层子目录与自由分类；解耦内容有效性 `status: active|disputed|obsolete` 与记忆冷热 `warmth: warm|cold`，索引层短期 TTL `faded` 与 90 天软淡出 `episodes/` 统一归入冷态支持点名秒捞；升级端到端 Markdown 结构化 Chunk 分块检索）
+> **版本**：v1.2（2026-12-30，同步 Phase 1–2 整理：退役 `legacy_dynamic` 交付模式与 frontmatter `resolved`/`archived` 历史兼容值、保留索引层短期 TTL `faded`，并将离线评测脚本迁至 `server/scripts/eval/`；精简必填 `kind`、解耦内容有效性 `status: active|disputed|obsolete` 与记忆冷热 `warmth: warm|cold`，升级端到端 Markdown 结构化 Chunk 分块检索）
 > **核心理念**：记忆不是通用客观知识库，而是**为人与 AI 的真实互动服务的活代码库**；`memory/` 中的一切皆由 AI 自己记录、双方相处演化而来。
 
 ## 1. 双层真相切分与配置层隔离
@@ -131,4 +131,4 @@ source: live                      # live | import
    - ③ **冷热分层（热卡常规召回 + 冷卡点名秒捞 + `obsolete` 彻底隔离）**：`status: obsolete` 彻底退出所有自动召回；有效冷卡（显式 `warmth: cold`、索引层到期 `faded` 及 >90 天软淡出 `episodes/`）跳过 `daily_recent`、`same_activity` 与 1 跳联想，但当本轮对话**标题直呼**或跨过更高精准语义/FTS 门槛时，进入独立点名通道并附 `[冷记忆]` 提示经精排确认后精准捞出；
    - ④ **原话证据补充轨（`memory/verbatim.ts` + `recall.verbatim`）**：弥补记忆卡片有损压缩遗漏的具体原话与“谁提的/谁做的”细小归属——排除当前会话且仅检索 `status = 'active'` 对话（严守删除与用户撤回不对称性并脱敏），采用三层借词策略（当前 `user` 词优先；借词时优先取紧邻上轮与本会话 `user` 共现词及近 2 轮 `user` 词，拦截 `assistant` 单方面低频比喻词污染），在 `event_fts` 执行低 DF 筛选（全库超 `maxDf` 时自动收窄至近 14 天局部低 DF 复查，且为近 7 天命中保留至多 2 个保底坑位），按命中发言方动态打包同会话 30 分钟内的「一问一答」微切片（命中 `assistant` 拼前 1 条 `user`，命中 `user` 拼后 1 条 `assistant`）；切片零额外往返并入当轮 `Decision` 并行精排（独立高门槛 `0.55`、高敏伤痛未主动提及一律判 `false`、**无 Decision 裁判或超时时严格不降级直塞**），单轮最多注入 2 条 / ≤ 1100 字并走 2h 按 `seq` 去重与 `recall_traces` 留痕；
    - ⑤ **轻量 1 跳双链扩展 + 证据充分性早停**：若门控放行且 Top-5 尚有空位，从派生表 `card_links` 查锚点卡的双向 `[[短标题]]`/相对路径热态邻卡（排除冷卡与 `sensitive/`；无邻卡则 0 额外调用直接结束）；有邻卡时在严格预算内发起至多 1 次并行 `DecisionClient.decide` 判定 `evidence_sufficient` 与 `hop_neighbor_relevance`；
-   - ⑥ **2h 本会话去重、预算截断与全量复盘留痕**：2h 本会话去重（续接触发词豁免）并按 3200 字符预算截断（原话切片使用独立 1100 字预算，可完整容纳两条最长 ~508 字原话切片加标题开销）；每轮召回决策（`recalled` / `skipped_blank` / `skipped_gate` / `decision_timeout` / `empty_pool` / `filtered_out` 及门控分/过滤前候选）自动写入 `recall_logs`；用户对某轮标注 `noisy`/`missed` 时同步把当轮问句、近 4 轮上下文、卡片标题/摘要与记忆库 Git `HEAD` 冻结到 `recall_mistakes`（按 `(turn_id, card_path, verdict)` 去重），供 `recall_eval.ts` 的 `runMistakesRegression` 离线回归验错。
+   - ⑥ **2h 本会话去重、预算截断与全量复盘留痕**：2h 本会话去重（续接触发词豁免）并按 3200 字符预算截断（原话切片使用独立 1100 字预算，可完整容纳两条最长 ~508 字原话切片加标题开销）；每轮召回决策（`recalled` / `skipped_blank` / `skipped_gate` / `decision_timeout` / `empty_pool` / `filtered_out` 及门控分/过滤前候选）自动写入 `recall_logs`；用户对某轮标注 `noisy`/`missed` 时同步把当轮问句、近 4 轮上下文、卡片标题/摘要与记忆库 Git `HEAD` 冻结到 `recall_mistakes`（按 `(turn_id, card_path, verdict)` 去重），供 `server/scripts/eval/recall_eval.ts` 的 `runMistakesRegression` 离线回归验错。

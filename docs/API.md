@@ -1,6 +1,6 @@
 # Psyber 前后端 API 契约（API）
 
-> **版本**：v1.2（2026-12-17，同步 Spec 06 独处脉冲 `pulse.solitude` 配置校验、Spec 08 `presence` 端内活动字段与书房/唱片角全量路由）
+> **版本**：v1.3（2026-12-30，同步 Spec 12–14 全量接口现状与 Phase 2 历史兼容层退役：移除外部伴看子进程/HTTP `bridgeUrl`、`legacy_dynamic` 及旧抽屉 `410` 桩路由）
 > **原则**：极简、版本化、面向 Flutter 多端（支持本机/局域网/公网选路、断线重连与离线安全降级），严禁泄露底层内部字段。
 
 ---
@@ -154,7 +154,7 @@
 用于向外部第三方客户端（如 Cursor、Claude Code 等）按需暴露记忆检索与受控读写能力。默认关闭且支持零重启热切换：
 
 - **传输端点**：`POST /mcp`（JSON-RPC 2.0，Streamable HTTP，`initialize` 签发 `mcp-session-id`；`notifications/*` 返回 `202`）、`DELETE /mcp`（关闭会话返 `204`）、`GET /mcp`（返回 `405`）。非 `initialize` 请求若携带 `mcp-session-id`，须命中当前令牌对应的活跃会话（已关闭、伪造或跨令牌返回 `404`）；未携带 `mcp-session-id` 时兼容无状态调用。
-- **本地 `stdio` 薄代理入口（`bun run mcp:stdio`）**：[server/scripts/mcp_stdio.ts](file:///Users/joy/workspace/Psyber/server/scripts/mcp_stdio.ts) 将标准输入输出 JSON-RPC 2.0 行流透明转发至本机 `/mcp`，不直连 SQLite 或 `memory/.git`；主服务关闭 `memoryMcp` 后立即失效。
+- **本地 `stdio` 薄代理入口（`bun run mcp:stdio`）**：[`server/scripts/mcp_stdio.ts`](../server/scripts/mcp_stdio.ts) 将标准输入输出 JSON-RPC 2.0 行流透明转发至本机 `/mcp`，不直连 SQLite 或 `memory/.git`；主服务关闭 `memoryMcp` 后立即失效。
 - **四道安全防线**：
   1. `memoryMcp.enabled === false` 时统一返回 `404`；
   2. `memoryMcp.allowRemote === false`（默认）仅放行本机回环 IP，非回环返回 `403`；

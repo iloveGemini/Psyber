@@ -1,8 +1,8 @@
 # Psyber 历史包袱清理与架构整理接力方案
 
-> **状态**：Phase 1（`1b9fd4f`）、Phase 2（T2.1–T2.6）、Phase 3 核心项（T3.1–T3.3，T3.4 按需留置）与 Phase 4 核心项（T4.1–T4.4，T4.5 按需留置）已完成，待进入 Phase 5（契约文档对齐）或 UI 美化打磨
+> **状态**：Phase 1–5 核心项已全部收口（T3.4、T4.5 按需留置），可正式转入 UI 美化与交互体验打磨
 >
-> **基准提交**：初始 `7c7b091`（2026-12-29，209 commits，约 23.5 万行生产代码）；已完成 Phase 1（`1b9fd4f`）、Phase 2（`cf32b1d` / `ed2a721`）及 Phase 3 T3.1–T3.3
+> **基准提交**：初始 `7c7b091`（2026-12-29，209 commits，约 23.5 万行生产代码）；已完成 Phase 1（`1b9fd4f`）、Phase 2（`cf32b1d` / `ed2a721`）、Phase 3（T3.1–T3.3）、Phase 4（T4.1–T4.4）与 Phase 5（T5.1–T5.2）
 >
 > **目标**：硬功能基本封板、即将转入 **UI 美化与交互体验打磨** 阶段前，按「**先动少返工**」原则分批清理历史遗留、收拢过渡兼容层、拆分超大文件，让后续改 UI 和维护代码更顺手。
 
@@ -178,12 +178,12 @@ cd server && bun run typecheck && bun test
 
 `docs/MEMORY.md`、`docs/API.md` 与 `docs/ROADMAP.md` 正文近期仍在持续更新，主要是顶部 `> **版本**：` 行日期滞后（分别停在 `2026-12-07` / `2026-12-17` / `2026-12-17`）；真正残留「规划」旧表述的主要是 `docs/CAPABILITIES.md` 与 `docs/ARCHITECTURE.md`（顶部与正文仍停在 `2026-12-09`）。
 
-- [ ] **T5.1 统一校准顶层契约中的「规划 → 已落地」表述与版本日期**
+- [x] **T5.1 统一校准顶层契约中的「规划 → 已落地」表述与版本日期**
   - `docs/CAPABILITIES.md`：移除 Spec 09“规划”字样，同步 Spec 09–14 现状及「自研宿主 + 精细记忆管线」的定位说明。
   - `docs/ARCHITECTURE.md`：移除 Spec 09“规划”字样（如第 3、53、266 行），同步 `extensions/hub/`、`music/`、`space/`、`cinema/cowatch/` 的真实目录与职责。
   - `docs/MEMORY.md`：刷新顶部版本日期，校准第 134 行 `recall_eval.ts` 新路径说明（Phase 1 已迁至 `server/scripts/eval/`），并同步 Phase 2 定案后的 `legacy_dynamic` / `resolved`·`archived` 口径。
   - `docs/API.md` 与 `docs/ROADMAP.md`：刷新顶部版本日期，收口已落地条目（废弃草稿引用已在 Phase 1 T1.3 移除）。
-- [ ] **T5.2 明确长期文档分工**
+- [x] **T5.2 明确长期文档分工**
   - **顶层文档**只守「架构不变量」（原则、真相源、单向依赖、Non-Goals），不逐条抄写细枝末节的参数变化。
   - **`STATE.md`** 只留 ≤ 30 行当前快照，彻底告别流水账。
 
