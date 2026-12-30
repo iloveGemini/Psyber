@@ -70,8 +70,6 @@ import {
   sanitizeCheckpointMessage,
   sleepWithAbort,
   stripTurnEnvelopeForRecall,
-  type ActiveActivityProvider,
-  type ActiveActivityTurnContext,
   type ActiveTurnJournalStepSnapshot,
   type ActiveTurnSnapshot,
   type ContextUsageSnapshot,
@@ -79,9 +77,7 @@ import {
   type JournalStepRecord,
   type JournalStepTool,
   type PendingToolStepRecord,
-  type RolloverReason,
   type RolloverResult,
-  type RolloverStatusEvent,
   type RunTurnResult,
   type SessionBaselineSnapshot,
   type ToolProgressEvent,
@@ -308,6 +304,7 @@ export class DirectEngine {
     this.contextAssembler.notifyStickersUpdated();
   }
 
+  /** 兼容测试反射调用 buildHistoryMessages（spec14_slice3.test.ts） */
   private buildHistoryMessages(
     userLabel: string,
     excludeUserEventId?: string,

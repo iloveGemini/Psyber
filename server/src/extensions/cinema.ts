@@ -36,7 +36,6 @@ import {
   type CinemaCharacterImportResult,
   type CinemaCharacterItem,
   type CinemaCharacterProposal,
-  type CinemaEndedSummary,
   type CinemaPendingRelaySegment,
   type CinemaPluginHost,
   type CinemaProposalDecision,

@@ -245,6 +245,7 @@ export class HubService {
     return this.screenService.importFromOpenList(input, signal);
   }
 
+  /** 兼容测试反射调用 importSingleOpenListEntry（hub_openlist.test.ts） */
   private importSingleOpenListEntry(
     opts: {
       path: string;
