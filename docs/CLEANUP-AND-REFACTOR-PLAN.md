@@ -134,7 +134,7 @@ cd app && flutter analyze --no-pub && flutter test --no-pub
 - [x] **T3.1 拆分 `app/lib/features/settings/settings_panel.dart`（11,382 行，全库第 1 大文件）**
   - **建议切片**：先拆壳与共享表单组件，再按设置分类拆出独立子页到 `app/lib/features/settings/sections/`（如 `models_section.dart`、`memory_recall_section.dart`、`perception_pulse_section.dart`、`cinema_hub_section.dart`、`mcp_tools_section.dart`、`space_backup_section.dart`、`appearance_section.dart`）。
   - **附加收益**：明确区分「日常外观/体验设置」与「低频高级/实验调试开关」，后续调设置页 UI 与交互会非常清爽。
-- [ ] **T3.2 拆分 `app/lib/features/hub/book_reader_page.dart`（5,562 行）**
+- [x] **T3.2 拆分 `app/lib/features/hub/book_reader_page.dart`（5,562 行）**
   - **建议切片**：先对齐现有 `app/lib/features/hub/reader_panels.dart`（1,284 行，已承载排版面板、批注列表与 `ReaderNoteDialog`）的边界，避免拆出两套弹窗/面板文件；再按需抽离 `reader_overlay_chrome.dart`（顶底浮栏与浮层控制）、`reader_toc_search.dart`（目录树与书内检索）、`reader_chapter_view.dart`（正文排版与滚动引擎），并把剩余划线/批注/脚注交互并入 `reader_panels.dart` 或拆出 `reader_annotations.dart`。
 - [ ] **T3.3 拆分 `app/lib/core/state/app_controller.dart`（4,531 行）**
   - **建议切片**：保持对外 `AppController` 门面不变，按领域拆分为 `part` 或委托控制器（聊天流/SSE、活动与观影、音乐与播客、空间书桌/抽屉、设置与配对）。
