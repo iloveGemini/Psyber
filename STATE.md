@@ -6,7 +6,7 @@
 ## 1. 当前阶段
 - **功能主线**：硬功能基本封板（Spec 01–14 主体已落地，最近完成 `<aside>` 心里话隐身念头、伴看动态多格分镜与接力升级、书房双游标防重锁 `v21`）。
 - **当前重心**：按 [`docs/CLEANUP-AND-REFACTOR-PLAN.md`](docs/CLEANUP-AND-REFACTOR-PLAN.md) 分批清理历史包袱，随后转入 UI 美化与交互打磨（参照 [`DESIGN.md`](DESIGN.md)）。
-- **清理进度**：Phase 1（T1.1–T1.5）、Phase 2（T2.1–T2.6）、Phase 3 核心项（T3.1–T3.3）已完成；Phase 4 已完成 T4.1（`direct.ts` 拆分），继续推进 T4.2–T4.4。
+- **清理进度**：Phase 1（T1.1–T1.5）、Phase 2（T2.1–T2.6）、Phase 3 核心项（T3.1–T3.3）已完成；Phase 4 已完成 T4.1（`direct.ts`）、T4.2（`hub/service.ts`），继续推进 T4.3–T4.4。
 
 ## 2. 活跃待办与阻塞
 - **清理接力**：正在执行 Phase 4（T4.1–T4.4 后端超大文件无损拆分），完成后可进入 Phase 5（契约文档对齐）或启动 UI 美化打磨。
@@ -19,5 +19,5 @@
 - 视觉与交互：[`DESIGN.md`](DESIGN.md) · 执行规程：[`docs/spec/`](docs/spec/) · 整理方案：[`docs/CLEANUP-AND-REFACTOR-PLAN.md`](docs/CLEANUP-AND-REFACTOR-PLAN.md)
 
 ## 4. 最新验证状态
+- **2026-12-30（Phase 4 T4.2 `hub/service.ts` 拆分）**：`server` `typecheck` 0 错误，全量 `bun test` 591/594 pass（与基线一致，零回归）。
 - **2026-12-30（Phase 4 T4.1 `direct.ts` 拆分）**：`server` `typecheck` 0 错误，全量 `bun test` 591/594 pass（与基线一致，零回归）。
-- **2026-12-30（Phase 3 T3.1–T3.3 前端热点拆分）**：`app` 全量 `dart analyze lib/ test/` 0 error / 0 warning（纯物理 `part` 拆分，零行为变更）。
