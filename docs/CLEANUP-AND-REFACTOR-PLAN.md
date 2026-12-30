@@ -152,7 +152,7 @@ cd app && flutter analyze --no-pub && flutter test --no-pub
 
 > 严格要求：**在 Phase 2 清理完成后执行**，纯文件/函数搬迁与职责切片，不改任何 API、Prompt 或数据库语义。
 
-- [ ] **T4.1 拆分 `server/src/engine/direct.ts`（6,104 行）**
+- [x] **T4.1 拆分 `server/src/engine/direct.ts`（6,104 行）**
   - **目标边界**：
     - `context_assembler.ts`：Static Prefix、3 层 `runtime_context` 渲染与差分摘要
     - `turn_helpers.ts`：`<aside>` / `[sticker:id]` 文本处理、工具动作文案映射、静默判定
