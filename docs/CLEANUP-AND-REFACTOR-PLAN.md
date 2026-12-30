@@ -1,6 +1,6 @@
 # Psyber 历史包袱清理与架构整理接力方案
 
-> **状态**：Phase 1（`1b9fd4f`）、Phase 2（T2.1–T2.6）与 Phase 3 核心项（T3.1–T3.3，T3.4 按需留置）已完成，待进入 Phase 4（后端拆分）或 UI 美化打磨
+> **状态**：Phase 1（`1b9fd4f`）、Phase 2（T2.1–T2.6）、Phase 3 核心项（T3.1–T3.3，T3.4 按需留置）与 Phase 4 核心项（T4.1–T4.4，T4.5 按需留置）已完成，待进入 Phase 5（契约文档对齐）或 UI 美化打磨
 >
 > **基准提交**：初始 `7c7b091`（2026-12-29，209 commits，约 23.5 万行生产代码）；已完成 Phase 1（`1b9fd4f`）、Phase 2（`cf32b1d` / `ed2a721`）及 Phase 3 T3.1–T3.3
 >
@@ -162,7 +162,7 @@ cd app && flutter analyze --no-pub && flutter test --no-pub
   - **目标边界**：按资源域拆分 `hub_screen_service.ts`（影视/TMDB/OpenList 导入与合并）、`hub_book_service.ts`（书房/双游标/批注重锚）、`hub_music_service.ts`（音乐条目归档），由 `service.ts` 统一组合导出。
 - [x] **T4.3 拆分 `server/src/extensions/cinema.ts`（5,538 行，完成 T2.4a/b 后再做）**
   - **目标边界**：`cinema.ts` 本身不含 HTTP 路由；建议按职责拆出桥接代理、角色提案与定妆照、接力收割状态机、会话持久化与工具注册（`registerTools`）。
-- [ ] **T4.4 瘦身 `server/src/index.ts`（4,206 行）**
+- [x] **T4.4 瘦身 `server/src/index.ts`（4,206 行）**
   - **目标边界**：抽离 `bootstrap.ts`（依赖组装与启动）与 `schedulers.ts`（心跳/脉冲/备份/感知定时任务注册），让 `index.ts` 退回清晰可读的入口文件。
 - [ ] **T4.5 （可选）拆出 `server/src/api/cinema_routes.ts`**
   - **目标边界**：从 `server/src/api/app.ts`（3,488 行）中把第 2229–2960 行的 19 条 `/api/v1/activities/cinema/*` 路由独立拆出，对齐现有 `hub_routes.ts` / `space_routes.ts` / `music_routes.ts` 惯例。
