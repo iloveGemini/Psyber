@@ -96,10 +96,27 @@ class _RejectingPatchApiClient extends FakePsyberApiClient {
   }
 }
 
+class _StartFailingCinemaApiClient extends FakePsyberApiClient {
+  String? startError;
+
+  @override
+  Future<CinemaStartResult> startCinemaActivity(
+    ConnectionProfile profile, {
+    String? title,
+    String mode = 'together',
+  }) async {
+    if (startError != null) {
+      throw ApiException(statusCode: 500, code: 'CINEMA_FAIL', message: startError!);
+    }
+    return super.startCinemaActivity(profile, title: title, mode: mode);
+  }
+}
+
 void main() {
   tearDown(() {
     DesktopMediaBridge.openAppByBundleIdOverride = null;
     DesktopMediaBridge.openExternalUrlOverride = null;
+    DesktopMediaBridge.openIinaUrlOverride = null;
   });
 
   group('Spec 12 Phase 3 · 观看来源跨端原生拉起（launchWatchSource）', () {
@@ -266,7 +283,7 @@ void main() {
       expect(overlayBridge.hideCount, 1);
     });
 
-    testWidgets('右抽屉最近活动在空闲态展示独看/一起看与最近在看一键续看，独看态隐藏搭话与悬浮开关', (tester) async {
+    testWidgets('右抽屉最近活动在空闲态展示独看/一起看与最近在看双模式续看，并已收拢低频设置开关', (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       final api = FakePsyberApiClient();
@@ -317,22 +334,346 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 空闲态展示「独看记录」「开始一起看」与「继续观看《漫长的季节》」
+      // 空闲态不展示低频开关，展示「继续观看《漫长的季节》」的「一起看 / 独看」与底部的手动开启入口
+      expect(find.byKey(const Key('cinema_card_proactive_switch')), findsNothing);
+      expect(find.byKey(const Key('cinema_card_audio_rewind_switch')), findsNothing);
+      expect(find.byKey(const Key('cinema_card_more_menu_button')), findsOneWidget);
       expect(find.byKey(const Key('start_solo_activity_button')), findsOneWidget);
       expect(find.byKey(const Key('start_activity_button')), findsOneWidget);
       expect(find.byKey(const Key('recent_screen_quick_watch')), findsOneWidget);
+      expect(find.byKey(const Key('recent_screen_watch_together_button')), findsOneWidget);
+      expect(find.byKey(const Key('recent_screen_watch_solo_button')), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('recent_screen_quick_watch')));
-      await tester.pump();
-      expect(launchedBundles, ['com.bilibili.bilibiliPC']);
-
-      // 开启独看记录后隐藏主动搭话与全屏悬浮开关，展示热切换按钮
-      await tester.tap(find.byKey(const Key('start_solo_activity_button')));
+      // 点击「独看」同时拉起播放器并开启独看记录
+      await tester.tap(find.byKey(const Key('recent_screen_watch_solo_button')));
       await tester.pumpAndSettle();
+      expect(launchedBundles, ['com.bilibili.bilibiliPC']);
+      expect(api.startedCinemaModes, ['solo']);
       expect(find.text('独看记录中'), findsOneWidget);
       expect(find.byKey(const Key('cinema_card_proactive_switch')), findsNothing);
       expect(find.byKey(const Key('cinema_card_overlay_switch')), findsNothing);
       expect(find.byKey(const Key('cinema_card_switch_watch_mode_button')), findsOneWidget);
+    });
+
+    testWidgets('最近活动快捷入口支持 OpenList 剧集选集与播放中一键下一集，保留当前模式', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final api = FakePsyberApiClient();
+      final launchedUrls = <String>[];
+      DesktopMediaBridge.openIinaUrlOverride = (url) async {
+        launchedUrls.add(url);
+        return const OpenAppResult(ok: true, appName: 'IINA');
+      };
+
+      const item = HubItemRecord(
+        id: 'screen-ol-1',
+        kind: 'screen',
+        title: '梦响年代',
+        mediaType: 'tv',
+        watchSource: HubWatchSource(
+          kind: 'openlist',
+          openlistPath: '/tv/梦响年代',
+          openlistIsDir: true,
+          openlistLastFile: '/tv/梦响年代/S01E01.mkv',
+        ),
+      );
+      api.hubItems.add(
+        const HubItemSummary(
+          item: item,
+          userParticipant: HubParticipantRecord(
+            itemId: 'screen-ol-1',
+            actor: 'user',
+            status: 'doing',
+            mode: 'together',
+            progressLabel: '第 1 集',
+          ),
+        ),
+      );
+      api.fakeOpenListPlayback = const HubOpenListPlayback(
+        filePath: '/tv/梦响年代/S01E01.mkv',
+        fileName: 'S01E01.mkv',
+        playUrl: 'play-ep1',
+        iinaUrl: 'iina://weblink?url=ep1',
+        isDirSource: true,
+        episodes: [
+          HubOpenListEpisode(
+            name: 'S01E01.mkv',
+            path: '/tv/梦响年代/S01E01.mkv',
+            size: 1024,
+            season: 1,
+            episode: 1,
+            label: 'S01E01',
+          ),
+          HubOpenListEpisode(
+            name: 'S01E02.mkv',
+            path: '/tv/梦响年代/S01E02.mkv',
+            size: 1024,
+            season: 1,
+            episode: 2,
+            label: 'S01E02',
+          ),
+        ],
+        itemId: 'screen-ol-1',
+        title: '梦响年代',
+      );
+
+      final controller = await _createController(api, overlayBridge: _TestOverlayBridge());
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ActivityCardBody(
+                controller: controller,
+                onAfterEnd: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 空闲态 OpenList 剧集展示「一起看」「独看」「选集」
+      expect(find.byKey(const Key('recent_screen_watch_together_button')), findsOneWidget);
+      expect(find.byKey(const Key('recent_screen_watch_solo_button')), findsOneWidget);
+      expect(find.byKey(const Key('recent_screen_episodes_button')), findsOneWidget);
+
+      // 点「选集」弹出选集对话框，默认选中「播并一起看」
+      await tester.tap(find.byKey(const Key('recent_screen_episodes_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('openlist_episode_picker_dialog')), findsOneWidget);
+      final togetherChip = tester.widget<ChoiceChip>(
+        find.widgetWithText(ChoiceChip, '播并一起看'),
+      );
+      expect(togetherChip.selected, isTrue);
+
+      // 点选第 1 集自动唤起 IINA 并开启一起看
+      await tester.tap(find.text('S01E01'));
+      await tester.pumpAndSettle();
+      expect(launchedUrls, ['iina://weblink?url=ep1']);
+      expect(api.startedCinemaModes, ['together']);
+
+      // 伴看进行中：快捷入口展示「下一集」与「选集」，点击「下一集」保持一起看模式切到第 2 集
+      expect(find.byKey(const Key('recent_screen_next_episode_button')), findsOneWidget);
+      expect(find.byKey(const Key('recent_screen_episodes_button')), findsOneWidget);
+
+      api.fakeOpenListPlayback = const HubOpenListPlayback(
+        filePath: '/tv/梦响年代/S01E01.mkv',
+        fileName: 'S01E01.mkv',
+        playUrl: 'play-ep2',
+        iinaUrl: 'iina://weblink?url=ep2',
+        isDirSource: true,
+        episodes: [
+          HubOpenListEpisode(
+            name: 'S01E01.mkv',
+            path: '/tv/梦响年代/S01E01.mkv',
+            size: 1024,
+            season: 1,
+            episode: 1,
+            label: 'S01E01',
+          ),
+          HubOpenListEpisode(
+            name: 'S01E02.mkv',
+            path: '/tv/梦响年代/S01E02.mkv',
+            size: 1024,
+            season: 1,
+            episode: 2,
+            label: 'S01E02',
+          ),
+        ],
+        itemId: 'screen-ol-1',
+        title: '梦响年代',
+      );
+
+      await tester.tap(find.byKey(const Key('recent_screen_next_episode_button')));
+      await tester.pumpAndSettle();
+      expect(launchedUrls.last, 'iina://weblink?url=ep2');
+      expect(controller.activeActivityNotifier.value?.isTogetherCinema, isTrue);
+
+      // 回归：伴看进行中但剧名尚为空/占位时，不应误绑架子里的第一部 OpenList 剧集
+      controller.activeActivityNotifier.value = const ActivitySessionView(
+        id: 'act-untitled',
+        slug: 'cinema',
+        title: '一起看视频',
+        topicHint: '',
+        status: 'active',
+        startedAt: 1,
+        lastHeartbeatAt: 1,
+        metadata: <String, dynamic>{'watchMode': 'together'},
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('recent_screen_quick_watch')), findsNothing);
+
+      // 回归：当前路径非空但未在 episodes 中命中时，提示点「选集」确认而非静默重播第 1 集
+      api.fakeOpenListPlayback = const HubOpenListPlayback(
+        filePath: '/tv/梦响年代/已重命名.mkv',
+        fileName: '已重命名.mkv',
+        playUrl: 'play-ep1',
+        iinaUrl: 'iina://weblink?url=ep1',
+        isDirSource: true,
+        episodes: [
+          HubOpenListEpisode(
+            name: 'S01E01.mkv',
+            path: '/tv/梦响年代/S01E01.mkv',
+            size: 1024,
+            season: 1,
+            episode: 1,
+            label: 'S01E01',
+          ),
+        ],
+        itemId: 'screen-ol-1',
+        title: '梦响年代',
+      );
+      controller.activeActivityNotifier.value = const ActivitySessionView(
+        id: 'act-ol-1',
+        slug: 'cinema',
+        title: '梦响年代',
+        topicHint: '',
+        status: 'active',
+        startedAt: 1,
+        lastHeartbeatAt: 1,
+        metadata: <String, dynamic>{'watchMode': 'together'},
+      );
+      await tester.pumpAndSettle();
+      final launchesBeforeMiss = launchedUrls.length;
+      await tester.tap(find.byKey(const Key('recent_screen_next_episode_button')));
+      await tester.pumpAndSettle();
+      expect(launchedUrls.length, launchesBeforeMiss);
+      expect(find.textContaining('未定位到当前集数'), findsOneWidget);
+    });
+
+    testWidgets('快捷续看遇到伴看开启 warning 时保留抽屉并展示提示，模糊匹配优先最长剧名', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      DesktopMediaBridge.openAppByBundleIdOverride = (bundleId) async =>
+          const OpenAppResult(ok: true, appName: 'Bilibili');
+      final api = _StartFailingCinemaApiClient()..startError = '伴看桥未就绪';
+      api.hubItems.addAll(const [
+        HubItemSummary(
+          item: HubItemRecord(
+            id: 'screen-short',
+            kind: 'screen',
+            title: '爱情',
+            mediaType: 'tv',
+            watchSource: HubWatchSource(
+              kind: 'openlist',
+              openlistPath: '/tv/爱情',
+              openlistIsDir: true,
+            ),
+          ),
+          userParticipant: HubParticipantRecord(
+            itemId: 'screen-short',
+            actor: 'user',
+            status: 'doing',
+            mode: 'together',
+          ),
+        ),
+        HubItemSummary(
+          item: HubItemRecord(
+            id: 'screen-long',
+            kind: 'screen',
+            title: '爱情公寓',
+            mediaType: 'tv',
+            watchSource: HubWatchSource(
+              kind: 'openlist',
+              openlistPath: '/tv/爱情公寓',
+              openlistIsDir: true,
+            ),
+          ),
+          userParticipant: HubParticipantRecord(
+            itemId: 'screen-long',
+            actor: 'user',
+            status: 'doing',
+            mode: 'together',
+          ),
+        ),
+        HubItemSummary(
+          item: HubItemRecord(
+            id: 'screen-bili',
+            kind: 'screen',
+            title: '漫长的季节',
+            mediaType: 'tv',
+            watchSource: HubWatchSource(
+              kind: 'app',
+              appName: '哔哩哔哩',
+              bundleId: 'com.bilibili.bilibiliPC',
+            ),
+          ),
+          userParticipant: HubParticipantRecord(
+            itemId: 'screen-bili',
+            actor: 'user',
+            status: 'doing',
+            mode: 'together',
+          ),
+        ),
+      ]);
+      var afterEndCalls = 0;
+      final controller = await _createController(api);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ActivityCardBody(
+                controller: controller,
+                onAfterEnd: () => afterEndCalls += 1,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 模糊匹配优先最长剧名：《爱情公寓 第1集》应命中《爱情公寓》而非列表靠前的《爱情》
+      controller.activeActivityNotifier.value = const ActivitySessionView(
+        id: 'act-fuzzy',
+        slug: 'cinema',
+        title: '爱情公寓 第1集',
+        topicHint: '',
+        status: 'active',
+        startedAt: 1,
+        lastHeartbeatAt: 1,
+        metadata: <String, dynamic>{'watchMode': 'together'},
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('《爱情公寓》'), findsOneWidget);
+
+      // 空闲态快捷续看播放器成功但伴看开启失败（res.warning 非空）：不关闭抽屉并展示警告
+      api.hubItems
+        ..clear()
+        ..add(
+          const HubItemSummary(
+            item: HubItemRecord(
+              id: 'screen-bili',
+              kind: 'screen',
+              title: '漫长的季节',
+              mediaType: 'tv',
+              watchSource: HubWatchSource(
+                kind: 'app',
+                appName: '哔哩哔哩',
+                bundleId: 'com.bilibili.bilibiliPC',
+              ),
+            ),
+            userParticipant: HubParticipantRecord(
+              itemId: 'screen-bili',
+              actor: 'user',
+              status: 'doing',
+              mode: 'together',
+            ),
+          ),
+        );
+      controller.hubRevisionNotifier.value += 1;
+      controller.activeActivityNotifier.value = null;
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('recent_screen_watch_together_button')));
+      await tester.pumpAndSettle();
+      expect(afterEndCalls, 0);
+      expect(find.textContaining('未能开启一起看'), findsOneWidget);
     });
 
     test('SettingsSnapshot 解析并钳制 llm.maxInlineVideoDurationSec', () {

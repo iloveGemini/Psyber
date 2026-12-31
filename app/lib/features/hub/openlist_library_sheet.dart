@@ -41,17 +41,19 @@ Future<OpenListSelectedTarget?> showOpenListLibraryDialog(
   );
 }
 
-/// 打开 OpenList 剧集目录选集弹窗，点选任意一集立即用 IINA 播放（可选联动一起看/独看）。
+/// 打开 OpenList 剧集目录选集弹窗，点选任意一集立即用 IINA 播放（默认联动一起看/独看）。
 Future<void> showOpenListEpisodePickerDialog(
   BuildContext context,
   AppController controller,
-  HubItemRecord item,
-) {
+  HubItemRecord item, {
+  String? initialLaunchMode,
+}) {
   return showDialog<void>(
     context: context,
     builder: (_) => _OpenListEpisodePickerDialog(
       controller: controller,
       item: item,
+      initialLaunchMode: initialLaunchMode,
     ),
   );
 }
@@ -1006,10 +1008,12 @@ class _OpenListEpisodePickerDialog extends StatefulWidget {
   const _OpenListEpisodePickerDialog({
     required this.controller,
     required this.item,
+    this.initialLaunchMode,
   });
 
   final AppController controller;
   final HubItemRecord item;
+  final String? initialLaunchMode;
 
   @override
   State<_OpenListEpisodePickerDialog> createState() => _OpenListEpisodePickerDialogState();
@@ -1021,11 +1025,14 @@ class _OpenListEpisodePickerDialogState extends State<_OpenListEpisodePickerDial
   List<HubOpenListEpisode> _episodes = const <HubOpenListEpisode>[];
   String? _currentFilePath;
   String? _launchingPath;
-  String _launchMode = 'play_only';
+  late String _launchMode;
 
   @override
   void initState() {
     super.initState();
+    final active = widget.controller.activeActivityNotifier.value;
+    _launchMode = widget.initialLaunchMode ??
+        (active != null && active.isSoloCinema ? 'solo' : 'together');
     unawaited(_loadEpisodes());
   }
 

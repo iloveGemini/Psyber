@@ -9,6 +9,7 @@ import '../../core/state/app_controller.dart';
 import '../../shared/theme.dart';
 import '../chat/widgets/app_drawers.dart';
 import '../music/turntable_player_page.dart';
+import '../settings/settings_panel.dart';
 import 'book_file_picker.dart';
 import 'openlist_library_sheet.dart';
 import 'shelf_page.dart';
@@ -387,6 +388,57 @@ class _CinemaConsoleBannerState extends State<CinemaConsoleBanner> {
                           ),
                         ),
                       ),
+                      const SizedBox(width: 2),
+                      PopupMenuButton<String>(
+                        key: const Key('cinema_console_more_menu_button'),
+                        enabled: !_busy,
+                        tooltip: '更多伴看操作与设置',
+                        padding: EdgeInsets.zero,
+                        icon: Icon(
+                          PhosphorIconsLight.dotsThree,
+                          size: 18,
+                          color: colors.inkQuiet,
+                        ),
+                        iconSize: 18,
+                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                        onSelected: (action) {
+                          if (action == 'pick_window') {
+                            unawaited(_pickWindow());
+                          } else if (action == 'open_settings') {
+                            unawaited(
+                              showSettingsDialog(
+                                context,
+                                controller: widget.controller,
+                                initialSection: SettingsSection.toolsDevices,
+                              ),
+                            );
+                          }
+                        },
+                        itemBuilder: (_) => <PopupMenuEntry<String>>[
+                          if (bridgeReachable || isCinema)
+                            const PopupMenuItem<String>(
+                              value: 'pick_window',
+                              child: Row(
+                                children: [
+                                  Icon(PhosphorIconsLight.appWindow, size: 15),
+                                  SizedBox(width: 8),
+                                  Text('选择视频窗口', style: TextStyle(fontSize: 13)),
+                                ],
+                              ),
+                            ),
+                          if (bridgeReachable || isCinema) const PopupMenuDivider(height: 8),
+                          const PopupMenuItem<String>(
+                            value: 'open_settings',
+                            child: Row(
+                              children: [
+                                Icon(PhosphorIconsLight.gearSix, size: 15),
+                                SizedBox(width: 8),
+                                Text('更多伴看设置…', style: TextStyle(fontSize: 13)),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
                     ],
                   ),
                   if (detailLine != null) ...[
@@ -506,7 +558,8 @@ class _CinemaConsoleBannerState extends State<CinemaConsoleBanner> {
                           ),
                         ),
                       ],
-                      if (bridgeReachable || isCinema)
+                      if ((isCinema && activity.metadata['hasWindow'] == false && bridgeReachable) ||
+                          (!isCinema && bridgeReachable && bridgeHasWindow == false))
                         TextButton.icon(
                           key: const Key('cinema_console_pick_window_button'),
                           onPressed: _busy ? null : () => unawaited(_pickWindow()),

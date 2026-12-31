@@ -7164,13 +7164,10 @@ void main() {
       expect(find.textContaining('已暂存 2 段前情'), findsOneWidget);
       expect(api.cinemaBridgeProbeCount, probesBeforeStart);
 
-      // 弹窗内直接切换「看剧时允许主动搭话」
-      await tester.tap(find.byKey(const Key('cinema_card_proactive_switch')));
-      await tester.pumpAndSettle();
-      expect(
-        (api.settingsPatches.last['cinema'] as Map<String, dynamic>)['proactiveCommentEnabled'],
-        isTrue,
-      );
+      // 快捷入口已将主动搭话与音频回溯开关收进设置页，仅保留「更多」菜单入口
+      expect(find.byKey(const Key('cinema_card_proactive_switch')), findsNothing);
+      expect(find.byKey(const Key('cinema_card_audio_rewind_switch')), findsNothing);
+      expect(find.byKey(const Key('cinema_card_more_menu_button')), findsOneWidget);
 
       // 回归 #4：SSE 推送 activity.updated 将 relaySegmentsCount 归零后，即使 bridge 仍是旧快照 2，界面也应立刻清除「已暂存 2 段前情」
       final curAct = controller.activeActivityNotifier.value!;
@@ -7220,7 +7217,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         (api.settingsPatches.last['cinema'] as Map<String, dynamic>)['proactiveCommentEnabled'],
-        isFalse,
+        isTrue,
       );
 
       // 展开高级设置并编辑内置伴看采集参数（外部模式与 bridgeUrl 已于 T2.4b 移除）
@@ -9499,24 +9496,23 @@ void main() {
       await tester.tap(find.byKey(const Key('right_drawer_button')));
       await tester.pumpAndSettle();
 
-      // 1. 验证三态模式菜单：初始自动识别为影视，切锁定综艺后再切回自动
-      expect(find.text('自动·影视'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('cinema_mode_menu_button')));
+      // 1. 验证三态模式菜单已收拢到「更多」菜单：切锁定综艺后再切回自动
+      await tester.tap(find.byKey(const Key('cinema_card_more_menu_button')));
       await tester.pumpAndSettle();
       await tester.tap(find.text('锁定综艺模式'));
       await tester.pumpAndSettle();
       expect(api.selectedCinemaModes, ['variety']);
-      expect(find.text('综艺模式'), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('cinema_mode_menu_button')));
+      await tester.tap(find.byKey(const Key('cinema_card_more_menu_button')));
       await tester.pumpAndSettle();
       await tester.tap(find.textContaining('自动识别'));
       await tester.pumpAndSettle();
       expect(api.selectedCinemaModes, ['variety', 'auto']);
-      expect(find.text('自动·影视'), findsOneWidget);
 
-      // 2. 打开选窗口弹窗：即便初始列表为空，selectionMode=auto 仍勾选「自动识别播放器窗口」
-      await tester.tap(find.text('选窗口'));
+      // 2. 从「更多」菜单打开选窗口弹窗：即便初始列表为空，selectionMode=auto 仍勾选「自动识别播放器窗口」
+      await tester.tap(find.byKey(const Key('cinema_card_more_menu_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择视频窗口'));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('cinema_window_auto_check')), findsOneWidget);
       expect(find.textContaining('暂未检测到打开的视频窗口'), findsOneWidget);

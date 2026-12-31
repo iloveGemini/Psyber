@@ -19,6 +19,6 @@
 - 视觉与交互：[`DESIGN.md`](DESIGN.md) · 执行规程：[`docs/spec/`](docs/spec/) · 整理方案：[`docs/CLEANUP-AND-REFACTOR-PLAN.md`](docs/CLEANUP-AND-REFACTOR-PLAN.md)
 
 ## 4. 最新验证状态
+- **2026-12-31（伴看快捷入口精简重构 + 审查修复）**：`app_drawers.dart` / `living_space_pages.dart` 收拢低频开关至「更多」菜单，补齐 OpenList 续看/选集/下一集快捷动作（`openlist_library_sheet.dart` 默认联动）；修复 `res.warning` 静默吞错、路径未命中误回第 1 集与子串匹配短名截胡；`flutter analyze --no-pub` 0 error/warning（仅 94 条既有弃用 info），两套测试 **107/107 pass**。
 - **2026-12-31（原生视频直传 90s 默认上限 + 服务端临时 `ffmpeg` 压缩 + 审查修复）**：默认软上限 `90s`（`llm.maxInlineVideoDurationSec`，`1..600`），超 `14 MiB` 临时压缩推理副本；修复 `oauth.ts` / `genesis` 抹掉配置、客户端硬编码 `90s`、`view_media` 缺失 `durationSec` 盲压长视频、双档超时叠加与长时长码率下限过高；`server` `typecheck` 0 错误，两套测试 **15/15 pass**，Spec 11 已同步。
 - **2026-12-30（伴生隔离 Chrome 锁屏/无头支持）**：`McpCompanionChromeConfig` 新增可选 `headless?: boolean`（默认 `false`，`true` 时传 `--headless=new`），启动参数补齐 `--disable-backgrounding-occluded-windows` 与 `--disable-renderer-backgrounding`，同步更新 `docs/howto/chrome-browsing-mcp.md`；`server` `typecheck` 0 错误，`tests/mcp_bridge.test.ts` **16/16 pass**，macOS 锁屏/熄屏端到端实测 `read_text`、`screenshot`（**37ms**）与自动回收均通过（`lockLeft: false`）。
-- **2026-12-30（伴看节奏调优与别名重绑修复）**：`[SILENT]` 改为 `90s → 完整冷却` 阶梯退避，`relayGridFrames` 默认升至 `12`（含设置弹窗提示）并补 `< 90s && < 15 句` 防碎片化门禁；修复 `cast/import` 与 `engine.importCharacters` 误劫持无关活跃剧名，补齐 `cinema.ts` 传递改写、占位标题过滤与 `bindDramaAlias` 边界；`server` `typecheck` 0 错误，三组测试 **63/63 pass**，`cinema_section.dart` `flutter analyze` 0 问题。

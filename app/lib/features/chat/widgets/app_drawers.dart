@@ -13,6 +13,7 @@ import '../../activities/cinema_character_proposals.dart';
 import '../../hub/book_reader_page.dart';
 import '../../hub/hub_models.dart';
 import '../../hub/living_space_pages.dart';
+import '../../hub/openlist_library_sheet.dart';
 import '../../settings/settings_panel.dart';
 import '../../space/desk_page.dart';
 import 'dual_status_card.dart';
@@ -696,7 +697,7 @@ Future<void> showCinemaWindowPicker(
 class _ActivityCardBodyState extends State<ActivityCardBody> {
   bool _busy = false;
   String? _error;
-  HubItemSummary? _recentWatchableScreen;
+  List<HubItemSummary> _watchableScreens = const <HubItemSummary>[];
   Timer? _hubRefreshTimer;
   bool _loadingRecentScreen = false;
   bool _pendingRecentReload = false;
@@ -734,14 +735,10 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
     try {
       final list = await widget.controller.listHubItems(kind: 'screen', status: 'doing');
       if (!mounted) return;
-      HubItemSummary? hit;
-      for (final item in list) {
-        if (item.item.watchSource?.canLaunch == true) {
-          hit = item;
-          break;
-        }
-      }
-      setState(() => _recentWatchableScreen = hit);
+      final hits = list
+          .where((item) => item.item.watchSource?.canLaunch == true)
+          .toList(growable: false);
+      setState(() => _watchableScreens = hits);
     } catch (_) {
       // 忽略次级推荐加载失败
     } finally {
@@ -753,13 +750,158 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
     }
   }
 
-  Future<void> _launchRecentWatchSource(HubItemSummary summary) async {
+  HubItemSummary? _resolveFeaturedScreen({
+    required bool isActive,
+    String? activeTitle,
+    String? detectedTitle,
+  }) {
+    if (_watchableScreens.isEmpty) return null;
+    if (!isActive) return _watchableScreens.first;
+    final candidates = <String>[
+      if (activeTitle != null && activeTitle.trim().isNotEmpty) activeTitle.trim().toLowerCase(),
+      if (detectedTitle != null && detectedTitle.trim().isNotEmpty)
+        detectedTitle.trim().toLowerCase(),
+    ];
+    if (candidates.isEmpty) return null;
+    for (final s in _watchableScreens) {
+      final itemTitle = s.item.title.trim().toLowerCase();
+      if (itemTitle.isEmpty) continue;
+      if (candidates.contains(itemTitle)) {
+        return s;
+      }
+    }
+    HubItemSummary? bestFuzzy;
+    var bestLen = -1;
+    for (final c in candidates) {
+      if (c.length < 2) continue;
+      for (final s in _watchableScreens) {
+        final itemTitle = s.item.title.trim().toLowerCase();
+        if (itemTitle.length < 2) continue;
+        if (c.contains(itemTitle) || itemTitle.contains(c)) {
+          // 同为子串命中时优先最长剧名，避免短名剧截胡长名剧（如《爱情》抢配《爱情公寓》）
+          if (itemTitle.length > bestLen) {
+            bestLen = itemTitle.length;
+            bestFuzzy = s;
+          }
+        }
+      }
+      if (bestFuzzy != null) return bestFuzzy;
+    }
+    return null;
+  }
+
+  String? _formatEpisodeHint(HubItemSummary summary) {
+    final progress = summary.userParticipant?.progressLabel?.trim();
+    if (progress != null && progress.isNotEmpty) return progress;
+    final lastFile = summary.item.watchSource?.openlistLastFile?.trim();
+    if (lastFile == null || lastFile.isEmpty) return null;
+    final slashIdx = lastFile.lastIndexOf('/');
+    final base = slashIdx >= 0 ? lastFile.substring(slashIdx + 1) : lastFile;
+    final noExt = base.replaceFirst(RegExp(r'\.[A-Za-z0-9]{2,5}$'), '');
+    final epMatch = RegExp(r'(S\d+E\d+|E\d+|第\s*\d+\s*[集话期])', caseSensitive: false)
+        .firstMatch(noExt);
+    if (epMatch != null) return epMatch.group(1);
+    return noExt.isEmpty ? null : noExt;
+  }
+
+  Future<void> _launchQuickWatch(HubItemSummary summary, {required String mode}) async {
+    if (_busy) return;
     final ws = summary.item.watchSource;
     if (ws == null || !ws.canLaunch) return;
-    final res = await widget.controller.launchHubWatchSource(summary.item);
-    if (!mounted) return;
-    if (!res.ok && res.message != null && res.message!.isNotEmpty) {
-      setState(() => _error = res.message);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final res = await widget.controller.launchHubWatchSource(
+        summary.item,
+        startCinemaMode: mode,
+      );
+      if (!mounted) return;
+      final warning = res.warning?.trim() ?? '';
+      if (res.ok) {
+        if (warning.isNotEmpty) {
+          // 播放器已拉起但开启伴看模式失败时保留抽屉并展示警告，避免静默吞错
+          setState(() => _error = warning);
+        } else {
+          widget.onAfterEnd();
+        }
+      } else if (res.message != null && res.message!.isNotEmpty) {
+        setState(() => _error = res.message);
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = '启动观看失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _playNextEpisode(HubItemSummary summary, {required String mode}) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final playback = await widget.controller.resolveHubOpenListPlayback(
+        itemId: summary.item.id,
+        recordLastFile: false,
+      );
+      if (!mounted) return;
+      final episodes = playback?.episodes ?? const <HubOpenListEpisode>[];
+      if (episodes.isEmpty) {
+        setState(() => _error = '未找到可播放剧集，可点「选集」查看');
+        return;
+      }
+      final currentPath = (playback?.filePath.trim().isNotEmpty == true)
+          ? playback!.filePath.trim()
+          : (summary.item.watchSource?.openlistLastFile?.trim() ?? '');
+      final currentIdx = currentPath.isEmpty
+          ? -1
+          : episodes.indexWhere((ep) => ep.path.trim() == currentPath);
+      if (currentPath.isNotEmpty && currentIdx < 0) {
+        setState(() => _error = '未定位到当前集数，请点「选集」确认');
+        return;
+      }
+      if (currentIdx >= 0 && currentIdx + 1 >= episodes.length) {
+        setState(() => _error = '已经是最后一集了');
+        return;
+      }
+      final nextEp = currentIdx >= 0 ? episodes[currentIdx + 1] : episodes.first;
+      final res = await widget.controller.launchHubWatchSource(
+        summary.item,
+        episodePath: nextEp.path,
+        startCinemaMode: mode,
+      );
+      if (!mounted) return;
+      if (!res.ok) {
+        setState(() => _error = res.message ?? '切换下一集失败');
+      } else {
+        final warning = res.warning?.trim() ?? '';
+        if (warning.isNotEmpty) {
+          setState(() => _error = warning);
+        }
+        unawaited(_loadRecentWatchableScreen());
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = '切换下一集失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _openEpisodePicker(
+    HubItemSummary summary, {
+    required String initialLaunchMode,
+  }) async {
+    await showOpenListEpisodePickerDialog(
+      context,
+      widget.controller,
+      summary.item,
+      initialLaunchMode: initialLaunchMode,
+    );
+    if (mounted) {
+      unawaited(_loadRecentWatchableScreen());
     }
   }
 
@@ -879,44 +1021,31 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
     }
   }
 
-  Future<void> _toggleAudioRewind(bool next) async {
+  Future<void> _setCinemaMode(String next) async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await widget.controller.patchSettings(<String, dynamic>{
-        'cinema': <String, dynamic>{'audioRewindEnabled': next},
-      });
-      await widget.controller.refreshCinemaBridgeStatus();
+      await widget.controller.setCinemaMode(next);
     } catch (e) {
-      if (mounted) {
-        setState(() => _error = '更新伴看音频回溯开关失败：$e');
-      }
+      if (mounted) setState(() => _error = '切换模式失败：$e');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
-  Future<void> _toggleProactiveComment(bool next) async {
-    if (_busy) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await widget.controller.patchSettings(<String, dynamic>{
-        'cinema': <String, dynamic>{'proactiveCommentEnabled': next},
-      });
-      await widget.controller.refreshCinemaBridgeStatus();
-    } catch (e) {
-      if (mounted) {
-        setState(() => _error = '更新设置失败：$e');
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+  void _openCinemaSettings() {
+    final rootNavigator = Navigator.of(context, rootNavigator: true);
+    widget.onAfterEnd();
+    unawaited(
+      showSettingsDialog(
+        rootNavigator.context,
+        controller: widget.controller,
+        initialSection: SettingsSection.toolsDevices,
+      ),
+    );
   }
 
   @override
@@ -937,9 +1066,6 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                 final bridgeReachable = bridge?.reachable == true;
                 final canAutoStart = bridge?.canAutoStart == true;
                 final bridgeError = (bridge?.error ?? '').trim();
-                final proactiveEnabled = settings?.cinema.proactiveCommentEnabled ??
-                    bridge?.proactiveCommentEnabled ??
-                    false;
                 final metaHasRelay =
                     activity != null && activity.metadata.containsKey('relaySegmentsCount');
                 final relaySegmentsCount = metaHasRelay
@@ -967,6 +1093,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                     ? null
                     : (nonPlaceholder(bridge?.activeDrama) ??
                         nonPlaceholder(bridge?.episodeTitle));
+                final activeCleanTitle = isActive ? nonPlaceholder(activity.title) : null;
                 final String? statusBadge = isSolo
                     ? '独看记录中'
                     : isTogether
@@ -984,11 +1111,21 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                 final modeOverride = (rawOverride == 'drama' || rawOverride == 'variety')
                     ? rawOverride
                     : 'auto';
-                final modeButtonLabel = switch (modeOverride) {
-                  'variety' => '综艺模式',
-                  'drama' => '影视模式',
-                  _ => mode == 'variety' ? '自动·综艺' : '自动·影视',
-                };
+                final showInlinePickWindow = (isActive &&
+                        bridgeReachable &&
+                        activity.metadata['hasWindow'] == false) ||
+                    (!isActive && bridgeReachable && bridgeHasWindow == false);
+
+                final featuredScreen = _resolveFeaturedScreen(
+                  isActive: isActive,
+                  activeTitle: activeCleanTitle,
+                  detectedTitle: detectedTitle,
+                );
+                final featuredWs = featuredScreen?.item.watchSource;
+                final featuredIsOpenListSeries =
+                    featuredWs != null && featuredWs.isOpenList && featuredWs.openlistIsDir;
+                final showQuickWatchCard = featuredScreen != null &&
+                    (!isActive || featuredIsOpenListSeries);
 
                 String? subtitle;
                 if (isActive) {
@@ -1060,6 +1197,109 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                                 ),
                               ),
                             ),
+                          const SizedBox(width: 2),
+                          PopupMenuButton<String>(
+                            key: const Key('cinema_card_more_menu_button'),
+                            enabled: !_busy,
+                            tooltip: '更多伴看操作与设置',
+                            padding: EdgeInsets.zero,
+                            icon: Icon(
+                              PhosphorIconsLight.dotsThree,
+                              size: 18,
+                              color: colors.inkQuiet,
+                            ),
+                            iconSize: 18,
+                            constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                            onSelected: (action) {
+                              if (action == 'pick_window') {
+                                unawaited(_showWindowPicker());
+                              } else if (action == 'mode_auto') {
+                                unawaited(_setCinemaMode('auto'));
+                              } else if (action == 'mode_drama') {
+                                unawaited(_setCinemaMode('drama'));
+                              } else if (action == 'mode_variety') {
+                                unawaited(_setCinemaMode('variety'));
+                              } else if (action == 'open_settings') {
+                                _openCinemaSettings();
+                              }
+                            },
+                            itemBuilder: (_) => <PopupMenuEntry<String>>[
+                              if (bridgeReachable || isActive)
+                                const PopupMenuItem<String>(
+                                  value: 'pick_window',
+                                  child: Row(
+                                    children: [
+                                      Icon(PhosphorIconsLight.appWindow, size: 15),
+                                      SizedBox(width: 8),
+                                      Text('选择视频窗口', style: TextStyle(fontSize: 13)),
+                                    ],
+                                  ),
+                                ),
+                              if (isActive) ...[
+                                const PopupMenuDivider(height: 8),
+                                PopupMenuItem<String>(
+                                  value: 'mode_auto',
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        modeOverride == 'auto'
+                                            ? PhosphorIconsLight.check
+                                            : PhosphorIconsLight.magicWand,
+                                        size: 15,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        '自动识别（当前：${mode == 'variety' ? '综艺' : '影视'}）',
+                                        style: const TextStyle(fontSize: 13),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                PopupMenuItem<String>(
+                                  value: 'mode_drama',
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        modeOverride == 'drama'
+                                            ? PhosphorIconsLight.check
+                                            : PhosphorIconsLight.filmStrip,
+                                        size: 15,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      const Text('锁定影视模式', style: TextStyle(fontSize: 13)),
+                                    ],
+                                  ),
+                                ),
+                                PopupMenuItem<String>(
+                                  value: 'mode_variety',
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        modeOverride == 'variety'
+                                            ? PhosphorIconsLight.check
+                                            : PhosphorIconsLight.sparkle,
+                                        size: 15,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      const Text('锁定综艺模式', style: TextStyle(fontSize: 13)),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                              if (bridgeReachable || isActive)
+                                const PopupMenuDivider(height: 8),
+                              const PopupMenuItem<String>(
+                                value: 'open_settings',
+                                child: Row(
+                                  children: [
+                                    Icon(PhosphorIconsLight.gearSix, size: 15),
+                                    SizedBox(width: 8),
+                                    Text('更多伴看设置…', style: TextStyle(fontSize: 13)),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
                         ],
                       ),
                       if (subtitle != null) ...[
@@ -1096,36 +1336,8 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
                         ),
                       ],
-                      if (!isSolo) ...[
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '看剧时允许主动搭话',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: colors.inkDeep,
-                                ),
-                              ),
-                            ),
-                            SizedBox(
-                              height: 26,
-                              child: Transform.scale(
-                                scale: 0.78,
-                                alignment: Alignment.centerRight,
-                                child: Switch.adaptive(
-                                  key: const Key('cinema_card_proactive_switch'),
-                                  value: proactiveEnabled,
-                                  onChanged: _busy ? null : _toggleProactiveComment,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
                       if (isTogether && widget.controller.cinemaOverlay.isSupported) ...[
-                        const SizedBox(height: 6),
+                        const SizedBox(height: 8),
                         ValueListenableBuilder<bool>(
                           valueListenable: widget.controller.cinemaOverlay.activeNotifier,
                           builder: (context, overlayOn, _) => ValueListenableBuilder<String>(
@@ -1177,71 +1389,211 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           ),
                         ),
                       ],
-                      if (!isSolo) ...[
-                        const SizedBox(height: 6),
-                        ValueListenableBuilder<SettingsSnapshot?>(
-                          valueListenable: widget.controller.settingsNotifier,
-                          builder: (context, settingsSnap, _) {
-                            final audioRewindOn =
-                                activity?.metadata['audioRewindEnabled'] is bool
-                                    ? activity!.metadata['audioRewindEnabled'] == true
-                                    : (settingsSnap?.cinema.audioRewindEnabled ?? true);
-                            return Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                              decoration: BoxDecoration(
-                                color: colors.letterSurface,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: colors.hairline),
-                              ),
-                              child: Row(
+                      if (showQuickWatchCard) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          key: const Key('recent_screen_quick_watch'),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: colors.letterSurface,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: colors.hairline),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
                                 children: [
                                   Icon(
-                                    PhosphorIconsLight.waveform,
-                                    size: 14,
-                                    color: audioRewindOn ? colors.accent : colors.inkQuiet,
+                                    PhosphorIconsLight.playCircle,
+                                    size: 16,
+                                    color: colors.accent,
                                   ),
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Text(
-                                          '伴看音频回溯',
+                                          isActive
+                                              ? '《${featuredScreen.item.title}》'
+                                              : '继续观看《${featuredScreen.item.title}》',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w500,
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
                                             color: colors.inkDeep,
                                           ),
                                         ),
-                                        Text(
-                                          '仅内存保留 60 秒，结束即清空',
-                                          style: TextStyle(
-                                            fontSize: 10.5,
-                                            color: colors.inkQuiet,
-                                          ),
+                                        Builder(
+                                          builder: (_) {
+                                            final epHint = _formatEpisodeHint(featuredScreen);
+                                            final sourceLabel = featuredWs?.displayLabel ?? '';
+                                            final meta = <String>[
+                                              if (epHint != null && epHint.isNotEmpty) epHint,
+                                              if (sourceLabel.isNotEmpty) sourceLabel,
+                                            ].join(' · ');
+                                            if (meta.isEmpty) return const SizedBox.shrink();
+                                            return Text(
+                                              meta,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: colors.inkQuiet,
+                                                fontFeatures: PsyberTheme.tabularFigures,
+                                              ),
+                                            );
+                                          },
                                         ),
                                       ],
                                     ),
                                   ),
-                                  SizedBox(
-                                    height: 26,
-                                    child: Transform.scale(
-                                      scale: 0.78,
-                                      alignment: Alignment.centerRight,
-                                      child: Switch.adaptive(
-                                        key: const Key('cinema_card_audio_rewind_switch'),
-                                        value: audioRewindOn,
-                                        onChanged: _busy
-                                            ? null
-                                            : (v) => unawaited(_toggleAudioRewind(v)),
-                                      ),
-                                    ),
-                                  ),
                                 ],
                               ),
-                            );
-                          },
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  if (!isActive) ...[
+                                    FilledButton(
+                                      key: const Key('recent_screen_watch_together_button'),
+                                      onPressed: _busy
+                                          ? null
+                                          : () => unawaited(
+                                                _launchQuickWatch(
+                                                  featuredScreen,
+                                                  mode: 'together',
+                                                ),
+                                              ),
+                                      style: FilledButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 5,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      child: const Text(
+                                        '一起看',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                    OutlinedButton(
+                                      key: const Key('recent_screen_watch_solo_button'),
+                                      onPressed: _busy
+                                          ? null
+                                          : () => unawaited(
+                                                _launchQuickWatch(
+                                                  featuredScreen,
+                                                  mode: 'solo',
+                                                ),
+                                              ),
+                                      style: OutlinedButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 5,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      child: const Text(
+                                        '独看',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                    if (featuredIsOpenListSeries)
+                                      OutlinedButton.icon(
+                                        key: const Key('recent_screen_episodes_button'),
+                                        onPressed: _busy
+                                            ? null
+                                            : () => unawaited(
+                                                  _openEpisodePicker(
+                                                    featuredScreen,
+                                                    initialLaunchMode: 'together',
+                                                  ),
+                                                ),
+                                        icon: const Icon(
+                                          PhosphorIconsLight.playlist,
+                                          size: 13,
+                                        ),
+                                        label: const Text(
+                                          '选集',
+                                          style: TextStyle(fontSize: 11.5),
+                                        ),
+                                        style: OutlinedButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 5,
+                                          ),
+                                          minimumSize: Size.zero,
+                                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                        ),
+                                      ),
+                                  ] else ...[
+                                    FilledButton.tonalIcon(
+                                      key: const Key('recent_screen_next_episode_button'),
+                                      onPressed: _busy
+                                          ? null
+                                          : () => unawaited(
+                                                _playNextEpisode(
+                                                  featuredScreen,
+                                                  mode: isSolo ? 'solo' : 'together',
+                                                ),
+                                              ),
+                                      icon: const Icon(
+                                        PhosphorIconsLight.skipForward,
+                                        size: 13,
+                                      ),
+                                      label: const Text(
+                                        '下一集',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                      style: FilledButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 9,
+                                          vertical: 5,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                    ),
+                                    OutlinedButton.icon(
+                                      key: const Key('recent_screen_episodes_button'),
+                                      onPressed: _busy
+                                          ? null
+                                          : () => unawaited(
+                                                _openEpisodePicker(
+                                                  featuredScreen,
+                                                  initialLaunchMode:
+                                                      isSolo ? 'solo' : 'together',
+                                                ),
+                                              ),
+                                      icon: const Icon(
+                                        PhosphorIconsLight.playlist,
+                                        size: 13,
+                                      ),
+                                      label: const Text(
+                                        '选集',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                      style: OutlinedButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 5,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ],
                       const SizedBox(height: 8),
@@ -1253,121 +1605,20 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           spacing: 4,
                           runSpacing: 6,
                           children: [
-                            if (bridgeReachable || isActive)
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  TextButton.icon(
-                                    onPressed: _busy ? null : _showWindowPicker,
-                                    icon: const Icon(PhosphorIconsLight.appWindow, size: 14),
-                                    label: const Text('选窗口', style: TextStyle(fontSize: 12)),
-                                    style: TextButton.styleFrom(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 6,
-                                        vertical: 4,
-                                      ),
-                                      minimumSize: Size.zero,
-                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                    ),
+                            if (showInlinePickWindow)
+                              TextButton.icon(
+                                key: const Key('cinema_card_anomaly_pick_window_button'),
+                                onPressed: _busy ? null : _showWindowPicker,
+                                icon: const Icon(PhosphorIconsLight.appWindow, size: 14),
+                                label: const Text('选窗口', style: TextStyle(fontSize: 12)),
+                                style: TextButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 4,
                                   ),
-                                  if (isActive) ...[
-                                    const SizedBox(width: 2),
-                                    PopupMenuButton<String>(
-                                      key: const Key('cinema_mode_menu_button'),
-                                      enabled: !_busy,
-                                      tooltip: '切换内容识别模式（自动 / 影视 / 综艺）',
-                                      padding: EdgeInsets.zero,
-                                      onSelected: (next) async {
-                                        setState(() {
-                                          _busy = true;
-                                          _error = null;
-                                        });
-                                        try {
-                                          await widget.controller.setCinemaMode(next);
-                                        } catch (e) {
-                                          if (mounted) setState(() => _error = '切换模式失败：$e');
-                                        } finally {
-                                          if (mounted) setState(() => _busy = false);
-                                        }
-                                      },
-                                      itemBuilder: (_) => <PopupMenuEntry<String>>[
-                                        PopupMenuItem<String>(
-                                          value: 'auto',
-                                          child: Row(
-                                            children: [
-                                              Icon(
-                                                modeOverride == 'auto'
-                                                    ? PhosphorIconsLight.check
-                                                    : PhosphorIconsLight.magicWand,
-                                                size: 15,
-                                              ),
-                                              const SizedBox(width: 8),
-                                              Text(
-                                                '自动识别（当前：${mode == 'variety' ? '综艺' : '影视'}）',
-                                                style: const TextStyle(fontSize: 13),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        PopupMenuItem<String>(
-                                          value: 'drama',
-                                          child: Row(
-                                            children: [
-                                              Icon(
-                                                modeOverride == 'drama'
-                                                    ? PhosphorIconsLight.check
-                                                    : PhosphorIconsLight.filmStrip,
-                                                size: 15,
-                                              ),
-                                              const SizedBox(width: 8),
-                                              const Text('锁定影视模式', style: TextStyle(fontSize: 13)),
-                                            ],
-                                          ),
-                                        ),
-                                        PopupMenuItem<String>(
-                                          value: 'variety',
-                                          child: Row(
-                                            children: [
-                                              Icon(
-                                                modeOverride == 'variety'
-                                                    ? PhosphorIconsLight.check
-                                                    : PhosphorIconsLight.sparkle,
-                                                size: 15,
-                                              ),
-                                              const SizedBox(width: 8),
-                                              const Text('锁定综艺模式', style: TextStyle(fontSize: 13)),
-                                            ],
-                                          ),
-                                        ),
-                                      ],
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 5,
-                                          vertical: 4,
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Text(
-                                              modeButtonLabel,
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                color: _busy ? colors.inkFaint : colors.accent,
-                                                fontWeight: FontWeight.w500,
-                                              ),
-                                            ),
-                                            const SizedBox(width: 2),
-                                            Icon(
-                                              PhosphorIconsLight.caretDown,
-                                              size: 12,
-                                              color: _busy ? colors.inkFaint : colors.accent,
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ],
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
                               )
                             else
                               const SizedBox.shrink(),
@@ -1482,96 +1733,49 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                                     ),
                                   ),
                                   const SizedBox(width: 6),
-                                  FilledButton(
-                                    key: const Key('start_activity_button'),
-                                    onPressed: _busy
-                                        ? null
-                                        : () => unawaited(_handleStart(mode: 'together')),
-                                    style: FilledButton.styleFrom(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 6,
+                                  if (showQuickWatchCard)
+                                    OutlinedButton(
+                                      key: const Key('start_activity_button'),
+                                      onPressed: _busy
+                                          ? null
+                                          : () => unawaited(_handleStart(mode: 'together')),
+                                      style: OutlinedButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                       ),
-                                      minimumSize: Size.zero,
-                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      child: Text(
+                                        _busy ? '开启中…' : '开始一起看',
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    )
+                                  else
+                                    FilledButton(
+                                      key: const Key('start_activity_button'),
+                                      onPressed: _busy
+                                          ? null
+                                          : () => unawaited(_handleStart(mode: 'together')),
+                                      style: FilledButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      child: Text(
+                                        _busy ? '开启中…' : '开始一起看',
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
                                     ),
-                                    child: Text(
-                                      _busy ? '开启中…' : '开始一起看',
-                                      style: const TextStyle(fontSize: 12),
-                                    ),
-                                  ),
                                 ],
                               ),
                           ],
                         ),
                       ),
-                      if (!isActive && _recentWatchableScreen != null) ...[
-                        const SizedBox(height: 10),
-                        Divider(height: 1, color: colors.hairline),
-                        const SizedBox(height: 8),
-                        InkWell(
-                          key: const Key('recent_screen_quick_watch'),
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: () => unawaited(
-                            _launchRecentWatchSource(_recentWatchableScreen!),
-                          ),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: colors.letterSurface,
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: colors.hairline),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  PhosphorIconsLight.playCircle,
-                                  size: 16,
-                                  color: colors.accent,
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        '继续观看《${_recentWatchableScreen!.item.title}》',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w500,
-                                          color: colors.inkDeep,
-                                        ),
-                                      ),
-                                      if (_recentWatchableScreen!
-                                          .item.watchSource!.displayLabel.isNotEmpty)
-                                        Text(
-                                          _recentWatchableScreen!
-                                              .item.watchSource!.displayLabel,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: colors.inkQuiet,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                                Icon(
-                                  PhosphorIconsLight.arrowSquareOut,
-                                  size: 14,
-                                  color: colors.inkFaint,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
                       if (!isSolo)
                         ValueListenableBuilder<List<CinemaCharacterProposal>>(
                         valueListenable: widget.controller.cinemaProposalsNotifier,
