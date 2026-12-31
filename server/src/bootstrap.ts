@@ -890,6 +890,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     media,
     getChatCapabilities: resolveChatCapsForTools,
     getSyncProxyCapabilities: resolveSyncProxyCapsForTools,
+    getMaxInlineVideoDurationSec: () => config.llm?.maxInlineVideoDurationSec,
     mediaDigestClient,
     supportsAudioInput: () => Boolean(chatModel.supportsAudioInput),
     audioDigestClient,

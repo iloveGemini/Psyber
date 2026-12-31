@@ -530,11 +530,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         return;
       }
       const maxRawVideoBytes = 20 * 1024 * 1024;
+      const inlineDirectVideoBytes = 14 * 1024 * 1024;
       const targetCompressedBytes = 13 * 1024 * 1024;
-      const maxRawVideoDurationSec = 90.0;
+      final maxRawVideoDurationSec =
+          widget.controller.settingsNotifier.value?.effectiveMaxInlineVideoDurationSec ?? 90.0;
       String? rawMediaHash;
       String? rawMimeType;
       var rawVideoTooLarge = false;
+      var rawVideoNeedsServerCompress = false;
       var rawVideoTooLong = false;
       String? compressedTempPath;
       try {
@@ -612,6 +615,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   if (uploadedRaw != null && uploadedRaw.hash.isNotEmpty) {
                     rawMediaHash = uploadedRaw.hash;
                     rawMimeType = uploadedRaw.mimeType;
+                    rawVideoNeedsServerCompress = uploadSize > inlineDirectVideoBytes;
                   }
                 }
               }
@@ -649,9 +653,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           ScaffoldMessenger.of(context)
             ..hideCurrentSnackBar()
             ..showSnackBar(
-              const SnackBar(
-                content: Text('视频超过 90 秒，已按关键帧模式附上'),
-                duration: Duration(seconds: 3),
+              SnackBar(
+                content: Text(
+                  '视频超过 ${maxRawVideoDurationSec.round()} 秒，已按关键帧模式附上',
+                ),
+                duration: const Duration(seconds: 3),
               ),
             );
         } else if (rawVideoTooLarge && mounted) {
@@ -660,6 +666,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             ..showSnackBar(
               const SnackBar(
                 content: Text('视频超过 20 MB，已按关键帧模式附上'),
+                duration: Duration(seconds: 3),
+              ),
+            );
+        } else if (rawVideoNeedsServerCompress && mounted) {
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              const SnackBar(
+                content: Text('视频超过 14 MiB，发送给模型时会自动尝试临时压缩（失败则改用关键帧）'),
                 duration: Duration(seconds: 3),
               ),
             );

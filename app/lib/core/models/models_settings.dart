@@ -1206,6 +1206,7 @@ class SettingsSnapshot {
     this.thinkingLevel = 'medium',
     this.chatContextLimit,
     this.soloContextLimit,
+    this.maxInlineVideoDurationSec,
     this.userAvatarUrl,
     this.residentAvatarUrl,
     this.residentStatus,
@@ -1262,6 +1263,11 @@ class SettingsSnapshot {
   final String thinkingLevel;
   final int? chatContextLimit;
   final int? soloContextLimit;
+  /// 原生视频直传软时长上限（秒，范围 1..600；缺省回落 90）
+  final int? maxInlineVideoDurationSec;
+
+  double get effectiveMaxInlineVideoDurationSec =>
+      (maxInlineVideoDurationSec ?? 90).clamp(1, 600).toDouble();
   final String? userAvatarUrl;
   final String? residentAvatarUrl;
   final ResidentStatus? residentStatus;
@@ -1325,6 +1331,7 @@ class SettingsSnapshot {
       thinkingLevel: thinkingLevel,
       chatContextLimit: chatContextLimit,
       soloContextLimit: soloContextLimit,
+      maxInlineVideoDurationSec: maxInlineVideoDurationSec,
       userAvatarUrl: userAvatarUrl ?? this.userAvatarUrl,
       residentAvatarUrl: residentAvatarUrl ?? this.residentAvatarUrl,
       residentStatus: residentStatus,
@@ -1426,6 +1433,11 @@ class SettingsSnapshot {
     final rawLimits = llm['contextLimits'] is Map<String, dynamic>
         ? llm['contextLimits'] as Map<String, dynamic>
         : const <String, dynamic>{};
+    final rawMaxVideoSec = llm['maxInlineVideoDurationSec'];
+    final maxInlineVideoDurationSec =
+        rawMaxVideoSec is num && rawMaxVideoSec.isFinite && rawMaxVideoSec >= 1 && rawMaxVideoSec <= 600
+            ? rawMaxVideoSec.toInt()
+            : null;
     final rawAvatars = json['avatars'] is Map<String, dynamic>
         ? json['avatars'] as Map<String, dynamic>
         : const <String, dynamic>{};
@@ -1481,6 +1493,7 @@ class SettingsSnapshot {
       thinkingLevel: thinkingLevel,
       chatContextLimit: (rawLimits['chat'] as num?)?.toInt(),
       soloContextLimit: (rawLimits['solo'] as num?)?.toInt(),
+      maxInlineVideoDurationSec: maxInlineVideoDurationSec,
       userAvatarUrl: rawAvatars['userUrl'] as String?,
       residentAvatarUrl: rawAvatars['residentUrl'] as String?,
       residentStatus: json['residentStatus'] is Map<String, dynamic>

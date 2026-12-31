@@ -417,6 +417,9 @@ export class OAuthSessionManager {
       slots: cfg.llm?.slots ?? {},
       thinking: cfg.llm?.thinking ?? { enabled: true },
       ...(cfg.llm?.contextLimits ? { contextLimits: cfg.llm.contextLimits } : {}),
+      ...(cfg.llm?.maxInlineVideoDurationSec !== undefined
+        ? { maxInlineVideoDurationSec: cfg.llm.maxInlineVideoDurationSec }
+        : {}),
     };
     await saveConfig(this.deps.dataDir, cfg);
     this.deps.onSettingsUpdated?.();

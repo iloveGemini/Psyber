@@ -335,6 +335,22 @@ void main() {
       expect(find.byKey(const Key('cinema_card_switch_watch_mode_button')), findsOneWidget);
     });
 
+    test('SettingsSnapshot 解析并钳制 llm.maxInlineVideoDurationSec', () {
+      final snap = SettingsSnapshot.fromJson(<String, dynamic>{
+        'llm': <String, dynamic>{'maxInlineVideoDurationSec': 120},
+      });
+      expect(snap.maxInlineVideoDurationSec, 120);
+      expect(snap.effectiveMaxInlineVideoDurationSec, 120.0);
+
+      final outOfRange = SettingsSnapshot.fromJson(<String, dynamic>{
+        'llm': <String, dynamic>{'maxInlineVideoDurationSec': 9999},
+      });
+      expect(outOfRange.maxInlineVideoDurationSec, isNull);
+      expect(outOfRange.effectiveMaxInlineVideoDurationSec, 90.0);
+
+      expect(snap.copyWith(recallEvalMode: true).maxInlineVideoDurationSec, 120);
+    });
+
     testWidgets('影视详情页展示观看来源并支持补充/编辑移动端链接', (tester) async {
       final api = FakePsyberApiClient();
       const item = HubItemRecord(

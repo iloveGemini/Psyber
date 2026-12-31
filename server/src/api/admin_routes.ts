@@ -19,6 +19,8 @@ import {
   DEFAULT_CIRCADIAN_CONFIG,
   DEFAULT_NOTIFICATIONS_CONFIG,
   DEFAULT_RECALL_CONFIG,
+  MAX_INLINE_VIDEO_DURATION_LIMIT_SEC,
+  MIN_INLINE_VIDEO_DURATION_SEC,
   isNeteaseAudioQuality,
   NETEASE_AUDIO_QUALITIES,
   mergeBackupConfig,
@@ -197,6 +199,9 @@ function sanitizeSettings(
           : {}),
       },
       ...(cfg.llm?.contextLimits ? { contextLimits: cfg.llm.contextLimits } : {}),
+      ...(cfg.llm?.maxInlineVideoDurationSec !== undefined
+        ? { maxInlineVideoDurationSec: cfg.llm.maxInlineVideoDurationSec }
+        : {}),
     },
     avatars: {
       ...(cfg.avatars?.userHash ? { userUrl: `/api/v1/media/${cfg.avatars.userHash}` } : {}),
@@ -1224,6 +1229,10 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         providers: { ...(cfg.llm?.providers ?? {}), ...(body.llm.providers ?? {}) },
         slots: { ...(cfg.llm?.slots ?? {}), ...(body.llm.slots ?? {}) },
         thinking: { ...(cfg.llm?.thinking ?? { enabled: true }), ...(body.llm.thinking ?? {}) },
+        ...(cfg.llm?.contextLimits ? { contextLimits: cfg.llm.contextLimits } : {}),
+        ...(cfg.llm?.maxInlineVideoDurationSec !== undefined
+          ? { maxInlineVideoDurationSec: cfg.llm.maxInlineVideoDurationSec }
+          : {}),
       };
     }
     cfg.genesisCompleted = true;
@@ -1373,8 +1382,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       mediaCleanup?: Partial<MediaCleanupConfig>;
       backup?: Partial<BackupConfig>;
       backupSecrets?: { passphrase?: string | null };
-      llm?: Omit<Partial<LlmConfig>, "contextLimits"> & {
+      llm?: Omit<Partial<LlmConfig>, "contextLimits" | "maxInlineVideoDurationSec"> & {
         contextLimits?: { chat?: number | null; solo?: number | null } | null;
+        maxInlineVideoDurationSec?: number | null;
         deleteProviderIds?: string[];
         apiKeys?: Record<string, string>;
       };
@@ -2005,11 +2015,39 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         }
         nextSlots.chatCandidates = cleaned;
       }
+      let mergedMaxVideoSec: LlmConfig["maxInlineVideoDurationSec"] =
+        cfg.llm?.maxInlineVideoDurationSec;
+      if (body.llm.maxInlineVideoDurationSec === null) {
+        mergedMaxVideoSec = undefined;
+      } else if (body.llm.maxInlineVideoDurationSec !== undefined) {
+        const rawSec = body.llm.maxInlineVideoDurationSec;
+        if (
+          typeof rawSec === "number" &&
+          Number.isFinite(rawSec) &&
+          rawSec >= MIN_INLINE_VIDEO_DURATION_SEC &&
+          rawSec <= MAX_INLINE_VIDEO_DURATION_LIMIT_SEC
+        ) {
+          mergedMaxVideoSec = Math.floor(rawSec);
+        } else {
+          return c.json(
+            {
+              error: {
+                code: "INVALID_SETTINGS",
+                message: `llm.maxInlineVideoDurationSec 须为 ${MIN_INLINE_VIDEO_DURATION_SEC}–${MAX_INLINE_VIDEO_DURATION_LIMIT_SEC} 之间的数字或 null`,
+              },
+            },
+            400,
+          );
+        }
+      }
       cfg.llm = {
         providers: nextProviders,
         slots: nextSlots as LlmConfig["slots"],
         thinking: mergedThinking,
         ...(mergedLimits ? { contextLimits: mergedLimits } : {}),
+        ...(mergedMaxVideoSec !== undefined
+          ? { maxInlineVideoDurationSec: mergedMaxVideoSec }
+          : {}),
       };
     }
     if (validatedMcpServers !== null) {

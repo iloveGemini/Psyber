@@ -1106,6 +1106,12 @@ export interface LlmProviderConfig {
   modelOverrides?: Record<string, ModelMetadataOverride>;
 }
 
+/** 原生视频内联直传的默认软时长上限（单位：秒）；体积仍受协议硬上限（如 Google 14 MiB 原始字节）约束 */
+export const DEFAULT_MAX_INLINE_VIDEO_DURATION_SEC = 90;
+/** 原生视频内联直传软时长上限的可配置范围（单位：秒） */
+export const MIN_INLINE_VIDEO_DURATION_SEC = 1;
+export const MAX_INLINE_VIDEO_DURATION_LIMIT_SEC = 600;
+
 export interface LlmConfig {
   providers: Record<string, LlmProviderConfig>;
   slots: {
@@ -1128,6 +1134,12 @@ export interface LlmConfig {
     budgetTokens?: number;
   };
   contextLimits?: ContextLimitsConfig;
+  /**
+   * 原生视频内联直传的软时长上限（单位：秒，默认 90，范围 1..600）。
+   * 大小仍受协议硬上限（如 Google 14 MiB 原始字节）约束；超过该时长降级为抽帧分解路线。
+   * 调大可让更长视频保留连贯画面与原声但更费 Token（Gemini 约 290–300 Token/秒）；调小更省额度但更易退回关键帧。
+   */
+  maxInlineVideoDurationSec?: number;
 }
 
 export interface AvatarsConfig {

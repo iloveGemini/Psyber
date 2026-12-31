@@ -32,6 +32,8 @@ export interface RegisterViewMediaToolDeps {
   getChatCapabilities?: () => ResolvedModelCapabilities | null;
   /** 动态读取前台同步代理解析槽位的能力视图（digest -> 显式 memory_task） */
   getSyncProxyCapabilities?: (modality: MediaModality) => ResolvedModelCapabilities | null;
+  /** 动态读取原生视频内联直传软时长上限（秒，默认 90） */
+  getMaxInlineVideoDurationSec?: () => number | undefined;
   /** 统一多模态摘要客户端（优先使用） */
   mediaDigestClient?: MediaDigestClient;
   /** 向下兼容：动态判断当前主对话模型是否支持直接聆听音频原声 */
@@ -164,6 +166,7 @@ export function registerViewMediaTool(
         {
           chatCapabilities: chatCaps,
           syncProxyCapabilities: syncProxyCaps,
+          maxInlineVideoDurationSec: deps.getMaxInlineVideoDurationSec?.(),
           summaryHandlers: {
             summarizeImage: deps.mediaDigestClient
               ? (req) => deps.mediaDigestClient!.summarizeImage(req, "foreground")

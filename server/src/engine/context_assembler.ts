@@ -1351,6 +1351,7 @@ export class DirectContextAssembler {
             chatCapabilities: chatCaps,
             syncProxyCapabilities: videoSyncProxyCaps,
             explicitDigestCapabilities: explicitDigestCaps,
+            maxInlineVideoDurationSec: cfg.llm?.maxInlineVideoDurationSec,
             summaryHandlers: {
               summarizeImage: async (req) => {
                 if (isPureVideoTurn) {

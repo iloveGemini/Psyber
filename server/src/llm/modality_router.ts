@@ -4,6 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import {
+  DEFAULT_MAX_INLINE_VIDEO_DURATION_SEC,
+  MAX_INLINE_VIDEO_DURATION_LIMIT_SEC,
+  MIN_INLINE_VIDEO_DURATION_SEC,
+} from "../core/config.ts";
 import { prepareImageForLlm } from "../core/image_compress.ts";
 import {
   getCodeRouteMaxInlineBytes,
@@ -82,6 +87,8 @@ export interface PlanModalityRouteInput {
   mimeType: string;
   byteLength?: number;
   durationSec?: number;
+  /** 可选覆盖原生内联视频软时长上限（秒，默认取 config.llm.maxInlineVideoDurationSec / 90） */
+  maxInlineVideoDurationSec?: number;
   hasPayload?: boolean;
   hasKeyframes?: boolean;
   hasAudioTrack?: boolean;
@@ -98,8 +105,18 @@ export interface ModalityRoutePlan {
   reason: string;
 }
 
-/** 原生内联视频（Route A）建议时长上限（秒），超限自动走 decompose 抽帧+音轨路线 */
-export const MAX_INLINE_VIDEO_DURATION_SEC = 30;
+/** 原生内联视频（Route A）默认软时长上限（秒），可通过 config.json `llm.maxInlineVideoDurationSec` 调整 */
+export const MAX_INLINE_VIDEO_DURATION_SEC = DEFAULT_MAX_INLINE_VIDEO_DURATION_SEC;
+
+export function resolveMaxInlineVideoDurationSec(raw?: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return MAX_INLINE_VIDEO_DURATION_SEC;
+  }
+  return Math.max(
+    MIN_INLINE_VIDEO_DURATION_SEC,
+    Math.min(MAX_INLINE_VIDEO_DURATION_LIMIT_SEC, Math.floor(raw)),
+  );
+}
 
 const DEFAULT_UNKNOWN_IMAGE_STATE: ModalityCapabilityState = {
   status: "unknown",
@@ -178,11 +195,12 @@ export function planModalityRoute(input: PlanModalityRouteInput): ModalityRouteP
     }
   }
 
+  const effectiveMaxVideoSec = resolveMaxInlineVideoDurationSec(input.maxInlineVideoDurationSec);
   if (
     directEligible &&
     modality === "video" &&
     typeof input.durationSec === "number" &&
-    input.durationSec > MAX_INLINE_VIDEO_DURATION_SEC
+    input.durationSec > effectiveMaxVideoSec
   ) {
     directEligible = false;
   }
@@ -354,6 +372,290 @@ async function defaultCompressImage(opts: {
   return { bytes: prepared.bytes, mimeType: prepared.mimeType };
 }
 
+export type VideoCompressFn = (opts: {
+  bytes: Uint8Array;
+  mimeType: string;
+  maxBytes: number;
+  durationSec?: number;
+  maxDurationSec?: number;
+  totalTimeoutMs?: number;
+  signal?: AbortSignal;
+}) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+
+export type VideoDurationProbeFn = (opts: {
+  bytes: Uint8Array;
+  mimeType: string;
+  signal?: AbortSignal;
+}) => Promise<number | undefined>;
+
+export interface VideoCompressPassSpec {
+  name: string;
+  vf: string;
+  videoArgs: string[];
+  audioSampleRate: string;
+  audioBitrate: string;
+  videoBps?: number;
+  audioBps: number;
+}
+
+const DEFAULT_VIDEO_COMPRESS_TOTAL_TIMEOUT_MS = 30_000;
+const MIN_VIDEO_COMPRESS_REMAINING_MS = 1_500;
+const DURATION_RE = /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/;
+
+/** 从 `ffmpeg -i` stderr 中解析容器时长（秒）。 */
+export function parseFfmpegDurationSec(stderr: string): number | undefined {
+  const m = DURATION_RE.exec(stderr);
+  if (!m) return undefined;
+  const hours = Number(m[1]);
+  const minutes = Number(m[2]);
+  const seconds = Number(m[3]);
+  const total = hours * 3600 + minutes * 60 + seconds;
+  if (!Number.isFinite(total) || total <= 0) return undefined;
+  return total;
+}
+
+function isExecTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { killed?: unknown; code?: unknown; signal?: unknown };
+  return (
+    rec.killed === true ||
+    rec.code === "ETIMEDOUT" ||
+    rec.signal === "SIGTERM" ||
+    rec.signal === "SIGKILL"
+  );
+}
+
+/** 按目标字节上限与视频时长动态计算两档压缩参数，保证长视频（如 600s）也满足预算。 */
+export function computeVideoCompressPasses(opts: {
+  maxBytes: number;
+  durationSec?: number;
+}): VideoCompressPassSpec[] {
+  const hasDuration =
+    typeof opts.durationSec === "number" &&
+    Number.isFinite(opts.durationSec) &&
+    opts.durationSec > 0;
+  // 留 10% 容器封装与 VBR 波动余量，降低二次重压概率
+  const targetBytes = Math.floor(opts.maxBytes * 0.9);
+  const totalBps = hasDuration ? (targetBytes * 8) / Math.max(1, opts.durationSec!) : undefined;
+
+  const pass1AudioBps = totalBps
+    ? Math.min(48_000, Math.max(16_000, Math.floor(totalBps * 0.25)))
+    : 48_000;
+  const pass1VideoBps = totalBps
+    ? Math.max(24_000, Math.min(1_500_000, Math.floor(totalBps * 0.8) - pass1AudioBps))
+    : undefined;
+
+  const pass2AudioBps = totalBps
+    ? Math.min(32_000, Math.max(16_000, Math.floor(totalBps * 0.25)))
+    : 32_000;
+  const pass2VideoBps =
+    totalBps && pass1VideoBps
+      ? Math.max(
+          16_000,
+          Math.min(
+            700_000,
+            Math.floor(Math.min(pass1VideoBps * 0.55, totalBps * 0.7 - pass2AudioBps)),
+          ),
+        )
+      : undefined;
+
+  return [
+    {
+      name: "pass1.mp4",
+      vf: "scale='min(854,iw)':-2,fps=10",
+      videoArgs: pass1VideoBps
+        ? [
+            "-b:v",
+            `${Math.round(pass1VideoBps / 1000)}k`,
+            "-maxrate",
+            `${Math.round((pass1VideoBps * 1.2) / 1000)}k`,
+            "-bufsize",
+            `${Math.round((pass1VideoBps * 2) / 1000)}k`,
+          ]
+        : ["-crf", "32"],
+      audioSampleRate: "24000",
+      audioBitrate: `${Math.round(pass1AudioBps / 1000)}k`,
+      videoBps: pass1VideoBps,
+      audioBps: pass1AudioBps,
+    },
+    {
+      name: "pass2.mp4",
+      vf: "scale='min(640,iw)':-2,fps=4",
+      videoArgs: pass2VideoBps
+        ? [
+            "-b:v",
+            `${Math.round(pass2VideoBps / 1000)}k`,
+            "-maxrate",
+            `${Math.round((pass2VideoBps * 1.2) / 1000)}k`,
+            "-bufsize",
+            `${Math.round((pass2VideoBps * 2) / 1000)}k`,
+          ]
+        : ["-crf", "38"],
+      audioSampleRate: "16000",
+      audioBitrate: `${Math.round(pass2AudioBps / 1000)}k`,
+      videoBps: pass2VideoBps,
+      audioBps: pass2AudioBps,
+    },
+  ];
+}
+
+async function probeVideoDurationFromFile(
+  ffmpeg: string,
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<number | undefined> {
+  try {
+    await execFileAsync(ffmpeg, ["-hide_banner", "-i", filePath], {
+      timeout: 5_000,
+      signal,
+    });
+  } catch (err) {
+    // `ffmpeg -i <file>` 未指定输出时会以非零码退出，但 stderr 中仍含完整容器时长
+    if (signal?.aborted) return undefined;
+    const stderr =
+      err && typeof err === "object" && "stderr" in err
+        ? String((err as { stderr?: unknown }).stderr ?? "")
+        : "";
+    return parseFfmpegDurationSec(stderr);
+  }
+  return undefined;
+}
+
+export async function defaultProbeVideoDuration(opts: {
+  bytes: Uint8Array;
+  mimeType: string;
+  signal?: AbortSignal;
+}): Promise<number | undefined> {
+  if (opts.bytes.byteLength === 0) return undefined;
+  const ffmpeg = await findFfmpegBinary();
+  if (!ffmpeg) return undefined;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-video-probe-"));
+  const inPath = path.join(tmpDir, `in.${videoMimeToExt(opts.mimeType)}`);
+  try {
+    await fs.writeFile(inPath, opts.bytes);
+    return await probeVideoDurationFromFile(ffmpeg, inPath, opts.signal);
+  } catch {
+    return undefined;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function videoMimeToExt(mimeType: string): string {
+  const norm = normalizeVideoMimeType(mimeType);
+  if (norm === "video/quicktime") return "mov";
+  if (norm === "video/webm") return "webm";
+  if (norm === "video/x-matroska") return "mkv";
+  return "mp4";
+}
+
+/**
+ * 仅在原生视频超过协议内联硬上限（如 Google 14 MiB）且时长未超软上限时，
+ * 使用本机 ffmpeg 生成临时低体积 H.264 MP4 副本（保音轨、绝不覆盖磁盘原片）。
+ * 无 ffmpeg、超时或压缩后仍超 maxBytes 时返回 null，由上层平滑降级到抽帧分解路线。
+ */
+export async function defaultCompressVideo(opts: {
+  bytes: Uint8Array;
+  mimeType: string;
+  maxBytes: number;
+  durationSec?: number;
+  maxDurationSec?: number;
+  totalTimeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+  if (opts.bytes.byteLength === 0 || opts.maxBytes <= 0) return null;
+  const ffmpeg = await findFfmpegBinary();
+  if (!ffmpeg) return null;
+
+  const deadlineMs = Date.now() + (opts.totalTimeoutMs ?? DEFAULT_VIDEO_COMPRESS_TOTAL_TIMEOUT_MS);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-video-cmp-"));
+  const inPath = path.join(tmpDir, `in.${videoMimeToExt(opts.mimeType)}`);
+
+  try {
+    await fs.writeFile(inPath, opts.bytes);
+    let effectiveDurationSec =
+      typeof opts.durationSec === "number" &&
+      Number.isFinite(opts.durationSec) &&
+      opts.durationSec > 0
+        ? opts.durationSec
+        : undefined;
+    if (effectiveDurationSec === undefined) {
+      effectiveDurationSec = await probeVideoDurationFromFile(ffmpeg, inPath, opts.signal);
+    }
+    if (
+      typeof opts.maxDurationSec === "number" &&
+      Number.isFinite(opts.maxDurationSec) &&
+      typeof effectiveDurationSec === "number" &&
+      effectiveDurationSec > opts.maxDurationSec
+    ) {
+      return null;
+    }
+
+    const passes = computeVideoCompressPasses({
+      maxBytes: opts.maxBytes,
+      durationSec: effectiveDurationSec,
+    });
+    for (const pass of passes) {
+      const remainingMs = deadlineMs - Date.now();
+      if (opts.signal?.aborted || remainingMs < MIN_VIDEO_COMPRESS_REMAINING_MS) return null;
+      const outPath = path.join(tmpDir, pass.name);
+      const args = [
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        inPath,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        pass.vf,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        ...pass.videoArgs,
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ac",
+        "1",
+        "-ar",
+        pass.audioSampleRate,
+        "-b:a",
+        pass.audioBitrate,
+        "-movflags",
+        "+faststart",
+        outPath,
+      ];
+      try {
+        await execFileAsync(ffmpeg, args, {
+          timeout: remainingMs,
+          signal: opts.signal,
+        });
+        const outBytes = new Uint8Array(await fs.readFile(outPath));
+        if (outBytes.byteLength > 0 && outBytes.byteLength <= opts.maxBytes) {
+          return { bytes: outBytes, mimeType: "video/mp4" };
+        }
+      } catch (err) {
+        // 取消或超时直接放弃，绝不让 pass1 + pass2 叠加双倍等待
+        if (
+          opts.signal?.aborted ||
+          isExecTimeoutError(err) ||
+          deadlineMs - Date.now() < MIN_VIDEO_COMPRESS_REMAINING_MS
+        ) {
+          return null;
+        }
+      }
+    }
+    return null;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export interface ExecuteModalityRouteOptions {
   chatCapabilities?: ResolvedModelCapabilities | null;
   syncProxyCapabilities?: ResolvedModelCapabilities | null;
@@ -361,6 +663,10 @@ export interface ExecuteModalityRouteOptions {
   summaryHandlers?: ModalitySummaryHandlers;
   transcodeAudio?: AudioTranscodeFn;
   compressImage?: ImageCompressFn;
+  compressVideo?: VideoCompressFn;
+  probeVideoDuration?: VideoDurationProbeFn;
+  /** 可显式覆盖原生内联视频软时长上限（秒，默认取 config.llm.maxInlineVideoDurationSec / 90） */
+  maxInlineVideoDurationSec?: number;
   /** 可显式覆盖 ffmpeg 可用性探测结果（便于单测） */
   canTranscodeAudio?: boolean;
   promptsDir?: string;
@@ -504,21 +810,77 @@ export async function executeModalityRoute(
       ? effectiveImages.length > 0
       : Boolean(item.base64?.trim() || (item.bytes && item.bytes.byteLength > 0));
 
-  const byteLength =
+  let effectiveVideoBase64 = item.modality === "video" ? resolveBase64(item) : "";
+  let effectiveVideoMimeType =
+    item.modality === "video" ? normalizeVideoMimeType(item.mimeType) : item.mimeType;
+
+  let byteLength =
     item.modality === "image"
       ? effectiveImages.length > 0
         ? Math.max(...effectiveImages.map((img) => estimateBase64RawBytes(img.data) ?? 0))
         : undefined
       : (item.bytes?.byteLength ?? estimateBase64RawBytes(item.base64));
 
+  const effectiveMaxVideoSec = resolveMaxInlineVideoDurationSec(opts.maxInlineVideoDurationSec);
+  let effectiveDurationSec = item.durationSec;
+
+  // 视频超内联体积硬上限但时长未超时：仅临时压缩一份推理副本给模型看，绝不改写磁盘原片；
+  // 若调用方（如 view_media）未提供 durationSec，先轻量探测容器时长以免盲压超长视频绕过软上限。
+  if (
+    item.modality === "video" &&
+    hasPayload &&
+    opts.chatCapabilities &&
+    isModalityDirectAllowed("video", getChatModalityState(opts.chatCapabilities, "video")) &&
+    !(typeof effectiveDurationSec === "number" && effectiveDurationSec > effectiveMaxVideoSec)
+  ) {
+    const maxInline = getCodeRouteMaxInlineBytes(opts.chatCapabilities.api, "video");
+    if (typeof maxInline === "number" && typeof byteLength === "number" && byteLength > maxInline) {
+      const rawVideoBytes = resolveBytes(item);
+      if (
+        effectiveDurationSec === undefined &&
+        (opts.probeVideoDuration !== undefined || opts.compressVideo === undefined)
+      ) {
+        const probeFn = opts.probeVideoDuration ?? defaultProbeVideoDuration;
+        effectiveDurationSec = await probeFn({
+          bytes: rawVideoBytes,
+          mimeType: effectiveVideoMimeType,
+          signal: opts.signal,
+        }).catch(() => undefined);
+      }
+      if (
+        !(typeof effectiveDurationSec === "number" && effectiveDurationSec > effectiveMaxVideoSec)
+      ) {
+        const compressVideoFn = opts.compressVideo ?? defaultCompressVideo;
+        const compressed = await compressVideoFn({
+          bytes: rawVideoBytes,
+          mimeType: effectiveVideoMimeType,
+          maxBytes: maxInline,
+          durationSec: effectiveDurationSec,
+          maxDurationSec: effectiveMaxVideoSec,
+          signal: opts.signal,
+        }).catch(() => null);
+        if (
+          compressed &&
+          compressed.bytes.byteLength > 0 &&
+          compressed.bytes.byteLength <= maxInline
+        ) {
+          effectiveVideoBase64 = Buffer.from(compressed.bytes).toString("base64");
+          effectiveVideoMimeType = normalizeVideoMimeType(compressed.mimeType);
+          byteLength = compressed.bytes.byteLength;
+        }
+      }
+    }
+  }
+
   const hasKeyframes = Boolean(item.keyframes && item.keyframes.length > 0);
   const hasAudioTrack = Boolean(item.audioTrack && (item.audioTrack.base64 || item.audioTrack.bytes));
 
   const plan = planModalityRoute({
     modality: item.modality,
-    mimeType: item.mimeType,
+    mimeType: item.modality === "video" ? effectiveVideoMimeType : item.mimeType,
     byteLength,
-    durationSec: item.durationSec,
+    durationSec: effectiveDurationSec,
+    maxInlineVideoDurationSec: effectiveMaxVideoSec,
     hasPayload,
     hasKeyframes,
     hasAudioTrack,
@@ -580,8 +942,8 @@ export async function executeModalityRoute(
     }
 
     // video direct (Route A)
-    const data = resolveBase64(item);
-    const mimeType = normalizeVideoMimeType(item.mimeType);
+    const data = effectiveVideoBase64 || resolveBase64(item);
+    const mimeType = effectiveVideoMimeType;
     const ref = item.mediaHash ? formatMediaRef(item.mediaHash) : "";
     return {
       mode: "direct",

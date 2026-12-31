@@ -338,8 +338,10 @@ export interface ModalityResolution {
 
 | 路线 | 适用条件 | 传输方式 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Route A · 原生视频直传** | `google-generative-ai` / `google-vertex`（或实测通过的网关），且单段未超 `maxInlineBytes`（原始字节口径，见 §2.1 注）/ ≤ 30s | `inlineData: { mimeType: "video/mp4", data: base64 }`（更大片段后续按需扩展 Gemini Files API） | 模型同时感知画面动作、时间连贯性与原声 |
-| **Route B · 抽帧 + 音轨分解（通用降级）** | 所有不支持原生视频的模型/中转站，或超体积长视频 | 客户端/桥接抽关键帧（走 `image`）+ 分离音轨（走 `audio`） | 无缝复用现有图片 + 音频直传与摘要管线，任何带视觉的模型都能“看懂”视频 |
+| **Route A · 原生视频直传** | `google-generative-ai` / `google-vertex`（或实测通过的网关），且单段未超 `maxInlineBytes`（原始字节口径，见 §2.1 注）/ ≤ `maxInlineVideoDurationSec`（默认 `90` 秒） | `inlineData: { mimeType: "video/mp4", data: base64 }`；原片超 `maxInlineBytes` 但时长未超限时，若本机可用 `ffmpeg`，仅临时压缩推理副本（保音轨、不覆盖磁盘原片），失败或仍超限再降级 Route B（更大长片段后续按需扩展 Gemini Files API） | 模型同时感知画面动作、时间连贯性与原声 |
+| **Route B · 抽帧 + 音轨分解（通用降级）** | 所有不支持原生视频的模型/中转站，或超时长/超体积长视频（压缩后仍超 `maxInlineBytes` 或无 `ffmpeg`） | 客户端/桥接抽关键帧（走 `image`）+ 分离音轨（走 `audio`） | 无缝复用现有图片 + 音频直传与摘要管线，任何带视觉的模型都能“看懂”视频 |
+
+> **视频参数分工**：`maxInlineBytes`（如 Google `14 MiB` 原始字节）是协议硬上限（base64 膨胀约 4/3，超出可能请求失败）；`llm.maxInlineVideoDurationSec`（`config.json`，单位：秒，默认 `90`，范围 `1..600`）是成本软上限（Gemini 原生视频含音轨约 290–300 Token/秒，30s ≈ 9k、90s ≈ 27k Token；调大可保留更长连贯视频但更费额度，调小更省额度但更易退回关键帧）。
 
 ---
 

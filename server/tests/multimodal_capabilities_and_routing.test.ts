@@ -24,8 +24,12 @@ import {
 } from "../src/llm/media_wire.ts";
 import { DynamicMediaDigestClient } from "../src/llm/media_digest.ts";
 import {
+  computeVideoCompressPasses,
   executeModalityRoute,
+  MAX_INLINE_VIDEO_DURATION_SEC,
+  parseFfmpegDurationSec,
   planModalityRoute,
+  resolveMaxInlineVideoDurationSec,
 } from "../src/llm/modality_router.ts";
 import {
   evaluateAudioProbe,
@@ -1307,5 +1311,294 @@ describe("Spec 11 · 多模态三层能力模型、分级探针、统一分流�
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("12) 视频直传默认 90s 软上限、可配置覆盖与超 14 MiB 临时压缩推理副本", async () => {
+    const catalog = new ModelCatalogService();
+    const geminiChat = resolveModelCapabilities({
+      providerId: "g",
+      kind: "google",
+      modelId: "gemini-2.5-flash",
+      catalog,
+    });
+
+    // (a) 默认 90s：39.5s / 5.88 MB 走 direct；91s 走 decompose
+    expect(MAX_INLINE_VIDEO_DURATION_SEC).toBe(90);
+    expect(resolveMaxInlineVideoDurationSec(undefined)).toBe(90);
+    expect(resolveMaxInlineVideoDurationSec(0)).toBe(1);
+    expect(resolveMaxInlineVideoDurationSec(9999)).toBe(600);
+
+    expect(
+      planModalityRoute({
+        modality: "video",
+        mimeType: "video/mp4",
+        byteLength: Math.round(5.88 * 1024 * 1024),
+        durationSec: 39.54,
+        hasKeyframes: true,
+        chatCapabilities: geminiChat,
+      }).mode,
+    ).toBe("direct");
+
+    expect(
+      planModalityRoute({
+        modality: "video",
+        mimeType: "video/mp4",
+        byteLength: Math.round(5.88 * 1024 * 1024),
+        durationSec: 91,
+        hasKeyframes: true,
+        chatCapabilities: geminiChat,
+      }).mode,
+    ).toBe("decompose");
+
+    // (b) 显式覆盖时长上限（如收紧到 30s 或放宽到 120s）
+    expect(
+      planModalityRoute({
+        modality: "video",
+        mimeType: "video/mp4",
+        byteLength: 5 * 1024 * 1024,
+        durationSec: 39.54,
+        maxInlineVideoDurationSec: 30,
+        hasKeyframes: true,
+        chatCapabilities: geminiChat,
+      }).mode,
+    ).toBe("decompose");
+    expect(
+      planModalityRoute({
+        modality: "video",
+        mimeType: "video/mp4",
+        byteLength: 5 * 1024 * 1024,
+        durationSec: 95,
+        maxInlineVideoDurationSec: 120,
+        hasKeyframes: true,
+        chatCapabilities: geminiChat,
+      }).mode,
+    ).toBe("direct");
+
+    // (c) 超 14 MiB 且时长 <= 90s：压缩成功走 direct 并保留原 media:<hash>；压缩失败退回 decompose；超时长跳过压缩
+    const oversizeBytes = new Uint8Array(GOOGLE_MAX_INLINE_RAW_BYTES + 1024);
+    const tinyCompressed = new Uint8Array([1, 2, 3, 4, 5]);
+    const vidHash = "e".repeat(64);
+    let compressCalls = 0;
+
+    const compressedDirect = await executeModalityRoute(
+      {
+        modality: "video",
+        mediaHash: vidHash,
+        mimeType: "video/quicktime",
+        bytes: oversizeBytes,
+        durationSec: 45,
+        keyframes: [{ mimeType: "image/jpeg", base64: "ZmFrZQ==" }],
+      },
+      {
+        chatCapabilities: geminiChat,
+        compressVideo: async (req) => {
+          compressCalls += 1;
+          expect(req.maxBytes).toBe(GOOGLE_MAX_INLINE_RAW_BYTES);
+          expect(req.durationSec).toBe(45);
+          return { bytes: tinyCompressed, mimeType: "video/mp4" };
+        },
+        promptsDir: PROMPTS_DIR,
+      },
+    );
+    expect(compressCalls).toBe(1);
+    expect(compressedDirect.mode).toBe("direct");
+    expect(compressedDirect.videos).toHaveLength(1);
+    expect(compressedDirect.videos[0]!.mimeType).toBe("video/mp4");
+    expect(compressedDirect.videos[0]!.data).toBe(Buffer.from(tinyCompressed).toString("base64"));
+    expect(compressedDirect.injectedText).toContain(`media:${vidHash}`);
+
+    const compressFailed = await executeModalityRoute(
+      {
+        modality: "video",
+        mediaHash: vidHash,
+        mimeType: "video/mp4",
+        bytes: oversizeBytes,
+        durationSec: 45,
+        keyframes: [{ mimeType: "image/jpeg", base64: "ZmFrZQ==" }],
+      },
+      {
+        chatCapabilities: geminiChat,
+        compressVideo: async () => null,
+        promptsDir: PROMPTS_DIR,
+      },
+    );
+    expect(compressFailed.mode).toBe("decompose");
+    expect(compressFailed.videos).toHaveLength(0);
+    expect(compressFailed.images).toHaveLength(1);
+
+    let skippedCalls = 0;
+    const tooLongSkipped = await executeModalityRoute(
+      {
+        modality: "video",
+        mediaHash: vidHash,
+        mimeType: "video/mp4",
+        bytes: oversizeBytes,
+        durationSec: 120,
+        keyframes: [{ mimeType: "image/jpeg", base64: "ZmFrZQ==" }],
+      },
+      {
+        chatCapabilities: geminiChat,
+        compressVideo: async () => {
+          skippedCalls += 1;
+          return { bytes: tinyCompressed, mimeType: "video/mp4" };
+        },
+        promptsDir: PROMPTS_DIR,
+      },
+    );
+    expect(skippedCalls).toBe(0);
+    expect(tooLongSkipped.mode).toBe("decompose");
+
+    // (d) PATCH /api/v1/settings 校验与持久化 llm.maxInlineVideoDurationSec
+    const dir = await makeTempDir("psyber-video-cfg-");
+    try {
+      const clock = new VirtualClock(Date.UTC(2026, 11, 31, 12, 0, 0));
+      const token = "video-cfg-token";
+      const cfg: PsyberConfig = {
+        ...makeBaseConfig(),
+        auth: {
+          devices: [
+            {
+              deviceId: "dev-video-cfg",
+              tokenHash: hashBearerToken(token),
+              deviceName: "Test",
+              platform: "macos",
+              createdAt: clock.now(),
+              lastSeenAt: clock.now(),
+            },
+          ],
+        },
+        llm: {
+          providers: {
+            g: { kind: "google", authMode: "api_key", models: ["gemini-2.5-flash"] },
+          },
+          slots: { chat: { provider: "g", model: "gemini-2.5-flash" } },
+          thinking: { enabled: false, level: "off" },
+        },
+      };
+      await fs.writeFile(path.join(dir, "config.json"), JSON.stringify(cfg, null, 2));
+      const rt = await bootPsyberRuntime({
+        dataDir: dir,
+        promptsDir: PROMPTS_DIR,
+        clock,
+        chatModel: new MockChatModel(),
+        cinemaAllowAutoSpawn: false,
+        writeLocalPairFile: false,
+        startHeartbeatTimer: false,
+        fetchImpl: (async () => new Response("{}", { status: 404 })) as unknown as typeof fetch,
+      });
+      try {
+        const headers = {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        };
+        const badRes = await rt.app.request("/api/v1/settings", {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ llm: { maxInlineVideoDurationSec: 0 } }),
+        });
+        expect(badRes.status).toBe(400);
+
+        const overRes = await rt.app.request("/api/v1/settings", {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ llm: { maxInlineVideoDurationSec: 601 } }),
+        });
+        expect(overRes.status).toBe(400);
+
+        const nanRes = await rt.app.request("/api/v1/settings", {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ llm: { maxInlineVideoDurationSec: "120" } }),
+        });
+        expect(nanRes.status).toBe(400);
+
+        const okRes = await rt.app.request("/api/v1/settings", {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ llm: { maxInlineVideoDurationSec: 120 } }),
+        });
+        expect(okRes.status).toBe(200);
+        const okJson = (await okRes.json()) as {
+          ok?: boolean;
+          settings?: { llm?: { maxInlineVideoDurationSec?: number } };
+        };
+        expect(okJson.ok).toBe(true);
+        expect(okJson.settings?.llm?.maxInlineVideoDurationSec).toBe(120);
+
+        const getRes = await rt.app.request("/api/v1/settings", { headers });
+        const getJson = (await getRes.json()) as { llm?: { maxInlineVideoDurationSec?: number } };
+        expect(getJson.llm?.maxInlineVideoDurationSec).toBe(120);
+
+        const resetRes = await rt.app.request("/api/v1/settings", {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ llm: { maxInlineVideoDurationSec: null } }),
+        });
+        expect(resetRes.status).toBe(200);
+        const resetJson = (await resetRes.json()) as {
+          ok?: boolean;
+          settings?: { llm?: { maxInlineVideoDurationSec?: number } };
+        };
+        expect(resetJson.ok).toBe(true);
+        expect(resetJson.settings?.llm?.maxInlineVideoDurationSec).toBeUndefined();
+      } finally {
+        await rt.stop();
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("13) 视频审查回归：缺失 durationSec 先探测时长防盲压、长时长码率预算收敛", async () => {
+    // (a) ffmpeg stderr 时长解析
+    expect(parseFfmpegDurationSec("  Duration: 00:02:15.50, start: 0.000000")).toBeCloseTo(135.5, 2);
+    expect(parseFfmpegDurationSec("Duration: N/A")).toBeUndefined();
+
+    // (b) 600s 长视频两档码率均收敛在 14 MiB 目标预算内（留余量）
+    const passes600 = computeVideoCompressPasses({
+      maxBytes: GOOGLE_MAX_INLINE_RAW_BYTES,
+      durationSec: 600,
+    });
+    expect(passes600).toHaveLength(2);
+    expect(passes600[0]!.videoBps).toBeDefined();
+    expect(((passes600[0]!.videoBps! + passes600[0]!.audioBps) * 600) / 8).toBeLessThan(
+      GOOGLE_MAX_INLINE_RAW_BYTES,
+    );
+    expect(((passes600[1]!.videoBps! + passes600[1]!.audioBps) * 600) / 8).toBeLessThan(
+      ((passes600[0]!.videoBps! + passes600[0]!.audioBps) * 600) / 8,
+    );
+
+    // (c) view_media 场景（未传 durationSec）：探测到 150s > 90s 时直接跳过压缩走 decompose
+    const catalog = new ModelCatalogService();
+    const geminiChat = resolveModelCapabilities({
+      providerId: "g",
+      kind: "google",
+      modelId: "gemini-2.5-flash",
+      catalog,
+    });
+    const oversizeBytes = new Uint8Array(GOOGLE_MAX_INLINE_RAW_BYTES + 1024);
+    let compressCalls = 0;
+    const probedTooLong = await executeModalityRoute(
+      {
+        modality: "video",
+        mediaHash: "f".repeat(64),
+        mimeType: "video/mp4",
+        bytes: oversizeBytes,
+        keyframes: [{ mimeType: "image/jpeg", base64: "ZmFrZQ==" }],
+      },
+      {
+        chatCapabilities: geminiChat,
+        probeVideoDuration: async () => 150,
+        compressVideo: async () => {
+          compressCalls += 1;
+          return { bytes: new Uint8Array([1, 2, 3]), mimeType: "video/mp4" };
+        },
+        promptsDir: PROMPTS_DIR,
+      },
+    );
+    expect(compressCalls).toBe(0);
+    expect(probedTooLong.mode).toBe("decompose");
+    expect(probedTooLong.videos).toHaveLength(0);
+    expect(probedTooLong.images).toHaveLength(1);
   });
 });

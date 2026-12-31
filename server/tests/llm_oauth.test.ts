@@ -429,4 +429,48 @@ describe("官方白名单 OAuth 授权与自动续期（llm/oauth.ts + admin_rou
     expect(aborted).toBe(true);
     expect(manager.getSession(session.sessionId)?.status).toBe("cancelled");
   });
+
+  test("OAuth 写回 provider 配置时保留 contextLimits 与 maxInlineVideoDurationSec", async () => {
+    const dataDir = await makeTempDir();
+    const cfg = makeConfig("fixture-auth");
+    cfg.llm = {
+      providers: {},
+      slots: {},
+      thinking: { enabled: true },
+      contextLimits: { chat: 64_000 },
+      maxInlineVideoDurationSec: 120,
+    };
+    const manager = new OAuthSessionManager({
+      dataDir,
+      getConfig: () => cfg,
+      oauthResolver: () => ({
+        name: "OpenRouter OAuth",
+        async login() {
+          return {
+            type: "oauth",
+            access: "fixture-token",
+            refresh: "",
+            expires: Date.now() + 60_000,
+          };
+        },
+        async refresh(c) {
+          return c;
+        },
+        async toAuth(c) {
+          return { apiKey: c.access };
+        },
+      }),
+    });
+
+    const started = await manager.start({ kind: "openrouter" });
+    // 等待异步 login + persistProvider 完成
+    for (let i = 0; i < 50; i += 1) {
+      const snap = manager.getSession(started.sessionId);
+      if (snap?.status === "succeeded" || snap?.status === "failed") break;
+      await Bun.sleep(10);
+    }
+    expect(manager.getSession(started.sessionId)?.status).toBe("succeeded");
+    expect(cfg.llm?.contextLimits?.chat).toBe(64_000);
+    expect(cfg.llm?.maxInlineVideoDurationSec).toBe(120);
+  });
 });
