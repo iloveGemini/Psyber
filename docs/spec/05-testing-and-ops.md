@@ -1,5 +1,6 @@
 # Spec 05 · 测试矩阵、虚拟时钟、SQLite 灾备与运维编排规程
 
+> **状态**：现行活契约
 > **版本**：v0.8（2026-12-16，同步引用感知 `media/` 分级清理回归，全量测试基线 60 文件 / 339 项后端 + 133 项 Flutter + 5 项 `epub-clean`）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3 · [`02-memory-execution.md`](02-memory-execution.md) v0.9 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) v0.6 · [`04-api-and-flutter.md`](04-api-and-flutter.md) v0.6
 > **负责模块**：`server/src/core/`（`clock.ts`, `backup.ts`）、`server/src/index.ts`、`server/tests/`、`server/scripts/`

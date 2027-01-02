@@ -1,5 +1,6 @@
 # Spec 07 · 双人活动中心与沉浸体验规程（Activity Hub）
 
+> **状态**：现行活契约（Phase 1a/1b、书房 2a/2b 已落地；后续分期含书房 2c 等）
 > **版本**：v0.4（2026-12-16 拍板 Phase 2 书房 2a + 2b：开放「书」`book` 品类、零重依赖 EPUB/TXT/MD 确定性章节引擎、上下滚动暖纸阅读器与「一起读」实时伴读上下文，并将 `hub.upsert_music` 通用化为全品类 `hub.upsert`，见 §7.3）
 > **地位**：Ring 2 独立扩展规划文档，先推演全局自洽、再按切片落地，绝不破坏既有陪伴主链路。
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C1.5, C2.2–C2.3, C3.1–C3.3, C4.1, C6.1–C6.2, NG-1–NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2–§4 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) §4/§6.3 · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md)

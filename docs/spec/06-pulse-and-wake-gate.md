@@ -1,5 +1,6 @@
 # Spec 06 · 周期脉冲唤醒门控与 Psyber 自主决策规程（Pulse & Wake Gate）
 
+> **状态**：现行活契约
 > **版本**：v0.2（2026-12-17，同步实机校准修复、双轨独处脉冲 `worth_solo_action`、临时增量闹钟 `schedule.addAlarm` 与 `core/open.md` 升级）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C4.1–C4.3, C5.1–C5.2, NG-1, NG-2, NG-4）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2/§6.2 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) §3/§6.2
 > **负责模块**：`server/src/mood/pulse.ts`、`prompts/wake-gate.md`、`server/src/extensions/schedule.ts`、`server/src/mood/schedule.ts`、`server/src/index.ts`

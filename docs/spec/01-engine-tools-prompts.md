@@ -1,5 +1,6 @@
 # Spec 01 · 引擎、模型路由、三层工具与第一人称 Prompt 规程
 
+> **状态**：现行活契约
 > **版本**：v1.3（2026-11-30，同步 MEMORY v1.0 / ARCHITECTURE v0.9：补全 `openrouter`/`models`/`modelOverrides`/`decision`/`image_gen` 与 `thinking.level: "auto"`、正式 OAuth 路由 `/api/v1/llm/oauth/*`、Tier 1 功能分组排序、Static Prefix 内嵌 `<self>`/`<user>`/`<user_prompt>` 与 `<core>` 结构、Dynamic Tail 全量标签、8,000 字四层 `<continuity>`、两步式 `bedtime` + 独立纯净 `gist_pass`、无 `escalateToConfirm` 签名及最新 Prompt 版本表）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9
 > **负责模块**：`server/src/llm/`、`server/src/engine/`、`server/src/tools/`

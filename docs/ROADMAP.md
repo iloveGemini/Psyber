@@ -13,7 +13,7 @@
 - [x] `docs/MEMORY.md`（v1.1）— 双层真相切分、九大目录（`core`/`episodes`/`gists`/`reflections`/`threads`/`lessons`/`entities`/`favorite`/`sensitive`）、原生 5 工具 + `write_episodes`、独立 `gist_pass`、冷热（`warmth`）与有效性（`status`）解耦、Markdown 分块检索、双轨召回与评测闭环
 - [x] `docs/API.md` — 全量 REST + SSE + `/activities/cinema/*` + `/hub/*` + `/music/*` + `/mcp` 契约
 
-### P1 · 执行细节落地规程（`docs/spec/01`–`14`）
+### P1 · 执行细节落地规程（`docs/spec/01`–`15`）
 - [x] `docs/spec/01-engine-tools-prompts.md` — `pi-ai` OAuth/BYOK、三明治上下文、`tidy` + `gist_pass`、三层工具与审批流、Prompt 协议
 - [x] `docs/spec/02-memory-execution.md` — 纯 `memory/` 5 工具沙箱与 `gist` 硬门禁、`REGISTRY.yaml` 校验、SQLite 核心 DDL、冷热/分块与双轨召回
 - [x] `docs/spec/03-boundaries-expression-activities.md` — 门/对称抽屉/分享卡、具身表达、离线通知、`circadian`、`cinema` 伴看（进程内 `cowatch` 自控采样与双层接力）、外部 MCP 与感知账本
@@ -23,11 +23,12 @@
 - [ ] `docs/spec/07-activity-hub.md`（Phase 1a 影视 + Phase 1b 音乐 + Phase 2a/2b 书房已落地）— 双人活动中心与沉浸体验规程（后续分期：书房 Phase 2c 独处翻书 / 本地放映厅 / 轻游戏桌）
 - [x] `docs/spec/08-client-perception-and-music.md`（Slice 1–3 & 5 已落地；Slice 4 `EventKit` 日程忙闲暂缓）— 远程部署客户端感知下沉（桌面本地采样/音乐两态/通话占用 + iOS 语义地理围栏/时区/在场感/原生 `AppIntent`）与音乐感知底座
 - [x] `docs/spec/09-desk-and-drawer.md`（Phase 1–3 全栈已落地，含时间胶囊火漆拆封与笔记插图渲染）— 共享书桌（复用 `desk/` + 直出 `DeskCard` + `<desk>` 运行时动态注入）与双向对称抽屉（我的抽屉随手记/私藏匣 + TA 的抽屉取消强拆改为双向查阅请求 + 统一复用 `fs_*` `space` 参数取代专用抽屉工具）
-- [x] `docs/spec/10-ui-room-shell.md`（Phase 1–3 已全量落地，含星图插槽与宽屏 Master-Detail 分栏）— 「静室」空间壳（对话 / 空间 / 架子）、材质分层与 `/ command` 交互规范
+- [x] `docs/spec/archive/10-ui-room-shell.md`（已归档；Phase 1–3 全量落地，空间壳由 Spec 12/13 演进覆盖，`/ command` 并入 Spec 04）— 「静室」空间壳（对话 / 空间 / 架子）、材质分层与 `/ command` 交互规范
 - [x] `docs/spec/11-multimodal-capabilities-and-routing.md`（Phase 1–4 全栈已落地）— 多模态能力三层分层、分级探针、统一 `ModalityRouter` 分流与原生视频双路线
 - [x] `docs/spec/12-living-spaces-and-activity-flow.md`（主体已落地，Phase 3 实机观察收尾）— 生活化空间重构（对话/书桌/书架/唱片机/影院）、根级全局双浮层、OpenList 片库与独看/伴看热切换
 - [ ] `docs/spec/13-turntable-player-redesign.md`（Phase 1–2 已落地，Phase 3 播客转写待本机核验 `apple_speech_helper.swift` 后接入）— 唱片机播放器化升级：网易云统一音源、双人数据解耦、评论与播客、系统原生控播
 - [x] `docs/spec/14-contextual-lessons-and-routine.md`（Slice 1–3 已落地，已切 `hybrid` + 9 项白名单；待存量补齐槽位后跑 `eval:lesson-ab` 验收）— 情境化经验召回、节假日预告与用户作息基线（`habit_profile`）
+- [ ] `docs/spec/15-runtime-logging-and-diagnostics.md`（规程已定稿，待按 Slice 1–4 实施）— 统一运行日志（`logs/system.jsonl`）、全场景观测统计（DB `v22`）、健康评级与设置页「运行诊断」
 
 ---
 

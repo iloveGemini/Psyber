@@ -1,6 +1,6 @@
 # Spec 10 · 「静室」空间壳（RoomShell）、材质分层与 `/ command` 交互规范
 
-> **状态**：Phase 1–3 已全量落地（v0.5，2026-12-21 · 含宽屏 `DeskPage`/`DrawerPage` Master-Detail 分栏与星图插槽；移动端已移除底部切换胶囊，统一通过左抽屉切换空间）
+> **状态**：已归档（2027-01-01，Phase 1–3 已全量落地；空间架构已由 [`../12-living-spaces-and-activity-flow.md`](../12-living-spaces-and-activity-flow.md) 与 [`../13-turntable-player-redesign.md`](../13-turntable-player-redesign.md) 演进覆盖，材质规范沉淀于 [`DESIGN.md`](../../../DESIGN.md)，`/ command` 交互规范已并入 [`../04-api-and-flutter.md`](../04-api-and-flutter.md) §5.4，本文仅作历史设计决议备查）
 > **目标**：将 Flutter 客户端从「以聊天为唯一根页、其他功能藏在侧栏二级跳转」演进为「**对话 / 空间 / 架子**」三足鼎立的静室空间壳，确立「纸做内容底、玻璃做浮层器皿」的材质分层，并将低频对话动作统一收拢进 `/ command`，同时为后续「记忆星图」预留沉浸画布插槽。
 
 ---

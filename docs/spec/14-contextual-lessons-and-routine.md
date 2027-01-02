@@ -1,5 +1,6 @@
 # Spec 14 · 情境化经验召回、节假日预告与用户作息基线（Contextual Lessons, Holidays & User Routine）
 
+> **状态**：演进中（Slice 1–3 已落地，待存量补齐槽位并完成 `eval:lesson-ab` 验收后归档）
 > **版本**：v0.4（2026-12-27，吸收轻量评估与进化机制：补齐 `reflect.md` 存量修订护栏与 `radar.ts` 触发撞车 0-token 体检，Slice 2 接入 `recall_traces`/`recall_feedback` 行为信号 E0/E1/E2 分级巡检，Slice 3 明确路由评测与正文抽测解耦；新增 `lessons/` 可选枚举槽位 `when_mood` / `when_situation`（§3.3），由 Slice 3 门控判定后精确对接）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C4.1–C4.3, C5.1–C5.2, NG-1, NG-2, NG-4, NG-6）· [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) §2（三明治上下文）· [`02-memory-execution.md`](02-memory-execution.md) · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md) · [`08-client-perception-and-music.md`](08-client-perception-and-music.md)
 > **涉及模块**：`server/src/perception/ambient.ts`、`server/src/perception/hub.ts`、`server/src/perception/habit_profile.ts`（新增）、`server/src/mood/schedule.ts`、`server/src/mood/pulse.ts`、`server/src/core/db.ts`（迁移 `v19`）、`server/src/memory/frontmatter.ts`、`server/src/memory/index.ts`、`server/src/memory/recall.ts`、`server/src/memory/radar.ts`、`server/src/engine/direct.ts`、`server/src/engine/tool_result_folding.ts`、`prompts/reflect.md`、`prompts/_memory-schema.md`、`prompts/recall-gate.md`、`prompts/main.md`、Flutter 感知账本 UI

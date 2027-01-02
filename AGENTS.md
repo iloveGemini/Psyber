@@ -5,7 +5,7 @@
 ## 工作流程
 
 1. **开发前先读** [`STATE.md`](STATE.md)，再按 [`README.md`](README.md)「文档阅读顺序」读到和这次改动有关的设计（[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md)、[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/MEMORY.md`](docs/MEMORY.md) 或 `docs/spec/` 中的规程与契约；**涉及客户端 UI 改动前同时必读 [`DESIGN.md`](DESIGN.md)**），确认当前阶段与改动入口。加新功能先对照总纲 §1 能力支柱与 §2 明确不做（Non-Goals，如 NG-1 好感度数值、NG-2 独立后台记忆官、NG-4 上帝视角监控等），按 §3 牵连面分层判断归属（Ring 0 全局地基 / Ring 1 首批闭环 / Ring 2 独立扩展插槽），严格遵守服务端单向依赖，绝不外圈反向污染内圈。
-2. **契约先行与文档分工**：改接口/架构先改对应文档再改代码，并严守长期分工——**顶层契约**（`docs/CAPABILITIES.md`、`docs/ARCHITECTURE.md`、`docs/MEMORY.md`、`docs/API.md`、`docs/ROADMAP.md`）只守「架构不变量」（原则、真相源、单向依赖、Non-Goals 与核心接口边界），不逐条抄写细枝末节的参数变化；单期功能流程与参数细节归口 `docs/spec/`；`STATE.md` 仅留 ≤ 30 行当前快照。**只要改动Psyber的提示词或上下文拼装（`prompts/*.md`、`docs/spec/01-engine-tools-prompts.md`、`server/src/engine/`），动笔前必须先读 [`prompts/README.md`](prompts/README.md)「编写铁律与提示词规范」与 Spec 01**。改提示词先改根目录 `prompts/`，再同步 spec 引用。
+2. **契约先行与文档分工**：改接口/架构先改对应文档再改代码，并严守长期分工——**顶层契约**（`docs/CAPABILITIES.md`、`docs/ARCHITECTURE.md`、`docs/MEMORY.md`、`docs/API.md`、`docs/ROADMAP.md`）只守「架构不变量」（原则、真相源、单向依赖、Non-Goals 与核心接口边界），不逐条抄写细枝末节的参数变化；单期功能流程与参数细节归口 `docs/spec/`（每份 spec 文件头维护 `> **状态**：现行活契约 | 演进中 | 已归档`，单期改造收尾时必须明确转正、条款并入或移入 `docs/spec/archive/`）；`STATE.md` 仅留 ≤ 30 行当前快照。**只要改动Psyber的提示词或上下文拼装（`prompts/*.md`、`docs/spec/01-engine-tools-prompts.md`、`server/src/engine/`），动笔前必须先读 [`prompts/README.md`](prompts/README.md)「编写铁律与提示词规范」与 Spec 01**。改提示词先改根目录 `prompts/`，再同步 spec 引用。
 3. **最小方案与可验证**：用最小方案做出一个可观察的行为；改完跑相关检查（后端 `cd server && bun test`、`bun run typecheck`，客户端 `cd app && flutter test`、`flutter analyze`），非平凡逻辑至少留一个可运行的验证。
 4. **开发后必须写回** [`STATE.md`](STATE.md)（≤ 30 行：当前阶段、活跃待办/阻塞、关键文档指针、最新验证状态与日期）。
 5. **提交规范**：一轮功能测过再提交一次；不碎提交，也不在工作区堆积未测试代码。
@@ -77,7 +77,10 @@
   - `api/`：Hono HTTP + SSE 路由、Token 鉴权、静态媒体流
 - **客户端（`app/lib/`，Flutter / Dart）**：按 `core/`（网络与选路）、`expression/`（具身渲染）、`features/`（业务页面）、`shared/`（通用组件与主题）分层，不放服务端核心逻辑。
 
-发现无用代码优先删除，不留注释掉的僵尸代码。刻意接受的简化用注释写明当前上限和未来升级条件（如对应的 Ring 2 扩展点）。
+**防膨胀护栏**：
+- **单文件膨胀刹车线**：改动涉及的文件若已超过约 **1,200 行**，新增独立功能区块或子域时禁止继续原地追加，必须先按职责拆出独立子模块 / 子组件再接入。
+- **过渡兼容层带“保质期”**：发现无用代码优先删除，不留注释掉的僵尸代码；凡新增旧格式兼容、旧别名或新旧双轨开关，必须写明退役条件（如 `// TODO(retire): <条件>`），条件满足后的下一次相关改动或收口直接清掉；刻意接受的简化同样用注释写明当前上限与未来升级条件（如对应的 Ring 2 扩展点）。
+- **生产目录纯净**：`server/src/` 与 `app/lib/` 仅放运行时生产代码；离线评测、回放、批量迁移与一次性工具一律放 `server/scripts/`，严禁混入生产源码目录。
 
 ## 状态交接要求
 

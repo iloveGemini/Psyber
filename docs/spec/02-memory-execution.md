@@ -1,5 +1,6 @@
 # Spec 02 · 记忆底座、沙箱工具、C2.7 对账复核与双轨召回执行规程
 
+> **状态**：现行活契约
 > **版本**：v0.9（2026-11-30，同步 MEMORY v1.0 / ARCHITECTURE v0.9：更新 2 层自定义子目录、`lessons/REGISTRY.yaml`、`gists/` 四层分形与硬字数/格式门禁、`episodes/YYYY/MM/DD/ep-*.md` 路径规则、`pinned`/`felt`/`source_seq`/`covered_until` 字段、SQLite 内联迁移与 `event_fts`、两步式 `bedtime` + `gist_pass`、简化召回口径与 `eval:recall-replay`）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3
 > **负责模块**：`server/src/memory/`、`server/src/store/`、`server/src/core/media.ts`

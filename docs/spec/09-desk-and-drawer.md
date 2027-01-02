@@ -1,5 +1,6 @@
 # Spec 09 · 共享书桌（Desk）与双向对称抽屉（Drawer）规程
 
+> **状态**：现行活契约
 > **版本**：v0.2（2026-12-09 补全 Phase 3 契约：时间胶囊 `unlock_at`/`unsealed_at` 三态火漆封存与拆封端点、不剧透护栏、以及书桌/抽屉/分享卡/私藏匣图片附件渲染；延续四空间模型、共享书桌归属与共创守卫、双向对称抽屉与统一 `fs_*`）
 > **地位**：Ring 2 独立扩展与主体性边界升级规程（先落契约，按切片落地，绝不破坏既有陪伴与记忆主链路）。
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C1.5, C1.6, C3.6, C3.7, C6.2, C6.3, NG-1–NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2/§4/§5/§7 · [`API.md`](../API.md) · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) · [`02-memory-execution.md`](02-memory-execution.md) · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md)

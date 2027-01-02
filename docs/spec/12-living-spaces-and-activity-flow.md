@@ -1,9 +1,10 @@
 # Spec 12 · 生活化空间重构、直达消费流与全局悬浮对话气泡
 
+> **状态**：演进中（主体已落地，待 Phase 3 实机观察收尾后评估归档或转正）
 > **版本**：v0.2（2026-12-19 修订拍板）
 > **地位**：客户端空间架构与跨媒介消费体验升级规程。在**零新增核心数据库表、零破坏既有记忆与伴看主链路**的前提下，重构空间导航、压缩内容消费路径、解耦「独看记录」与「一起看」，并确立根级全局双浮层器皿。
 > **上游与修订关系**：
-> - 演进 [`10-ui-room-shell.md`](10-ui-room-shell.md)（一级导航由「对话 / 书桌 / 抽屉 / 星图 / 架子」升级为「对话 / 书桌 / 书架 / 唱片机 / 影院」，并将全局双浮层提升至 App 根级壳层）；
+> - 演进 [`archive/10-ui-room-shell.md`](archive/10-ui-room-shell.md)（已归档；一级导航由「对话 / 书桌 / 抽屉 / 星图 / 架子」升级为「对话 / 书桌 / 书架 / 唱片机 / 影院」，并将根级浮层提升至 App 根级壳层；其中 `MusicMiniCapsule` 已于 [`13-turntable-player-redesign.md`](13-turntable-player-redesign.md) 移除并由系统原生播控承接）；
 > - 演进 [`09-desk-and-drawer.md`](09-desk-and-drawer.md)（前端将「书桌」与「抽屉」及「星图」合并归拢至「书桌」一级空间，底层磁盘隔离与双向权限守卫 100% 保持不变）；
 > - 演进 [`07-activity-hub.md`](07-activity-hub.md)（拆出书架 / 唱片机 / 影院三个生活空间，翻转点击即消费的交互默认，新增影视 `watchSource` 与「独看记录」模式）；
 > - 演进 [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md)（明确独看进度与剧情落盘不触发 Pulse 唤醒信号，气泡场景感知复用 `presence.activity`）；
@@ -20,7 +21,7 @@
 1. **空间即生活隐喻**：取消抽象的「架子」，拆分为可走动的真实房间部件——**书桌、书架、唱片机、影院**，与**对话**并列为一级空间；物理上本就位于桌下的「抽屉」以及「星图」收拢进**书桌**。
 2. **点击即消费，详情退居次级**：有正文内容的书点击直进阅读器，单曲点击直播，手账/简介/批注退居卡片辅助动作与消费视图内部抽屉。
 3. **采集与陪伴彻底解耦**：观影支持**独看记录（Solo Watch）**与**一起看（Co-watch）**双模式并可热切换；用户独自看完的剧安静沉淀进度、来源与分集剧情，供 Psyber 事后翻阅，但绝不打扰主对话或触发主动唤醒。
-4. **双浮层根级伴随，不破坏主线程**：**迷你唱片胶囊**与**悬浮对话气泡**统一托管于 App 最外层（`MaterialApp.builder` 根级浮层），跨路由与阅读器不遮挡、随手开关；对话气泡直接读写主对话流、复用现有 `presence.activity` 感知，绝不另造第二条上下文通道。
+4. **根级浮层伴随，不破坏主线程**：**悬浮对话气泡**统一托管于 App 最外层（`MaterialApp.builder` 根级浮层；原并列托管的迷你唱片胶囊已于 [`13-turntable-player-redesign.md`](13-turntable-player-redesign.md) 移除并改由系统原生播控承接），跨路由与阅读器不遮挡、随手开关；对话气泡直接读写主对话流、复用现有 `presence.activity` 感知，绝不另造第二条上下文通道。
 
 ---
 
@@ -77,7 +78,7 @@
 - **卡片直达交互**：
   - **单曲（`track`）**：点击卡片主体直接播放，右侧轻量小图标（或长按）进乐评与歌词摘录详情页。
   - **专辑 / 歌单（`album` / `playlist`）**：点击卡片主体进详情看曲目表；点封面或右侧播放按钮一键整张送入队列播放。
-- **迷你唱片胶囊（`MusicMiniCapsule`）**：统一提升至根级全局浮层，点击**仍弹出轻量唱片抽屉**（`MusicDrawerSheet`），不强制跳转离开当前页面；抽屉顶部提供「打开唱片机」快捷入口直达完整一级页。
+- **全局播控演进（Spec 13）**：原根级迷你唱片胶囊（`MusicMiniCapsule`）与轻量唱片抽屉（`MusicDrawerSheet`）已于 [`13-turntable-player-redesign.md`](13-turntable-player-redesign.md) 移除，改由 macOS/iOS 系统原生播控（控制中心 / 锁屏 / 灵动岛）+ 左侧栏播放指示点 + `⇧⌘M` 快捷键直达唱片机承接。
 - **音源范围（本期约束）**：继续沿用现成网易云音乐主源，**本期不接入 Spotify**；数据模型中保留后续扩展多音源插件化的兼容空间。
 
 ### 3.3 影院（`CinemaPage`）
@@ -152,13 +153,12 @@
 
 ## 5. 根级全局双浮层器皿与右抽屉「最近活动」
 
-### 5.1 根级全局双浮层（`MaterialApp.builder` 顶层壳统一托管）
+### 5.1 根级全局浮层（`MaterialApp.builder` 顶层壳统一托管）
 
-因 `BookReaderPage`、`ShelfDetailPage` 等页面通过根 `Navigator.push` 打开，会完全覆盖 `RoomShell` 的 `Stack`。为确保在阅读器及任意二级页内都能随手控播与拉开对话，**两个全局轻玻璃器皿统一提升至 App 最外层（`MaterialApp.builder` 顶层 `Stack` / 根级 `Overlay`）**：
+因 `BookReaderPage`、`ShelfDetailPage` 等页面通过根 `Navigator.push` 打开，会完全覆盖 `RoomShell` 的 `Stack`。为确保在阅读器及任意二级页内都能随手拉开对话，**全局轻玻璃浮层统一提升至 App 最外层（`MaterialApp.builder` 顶层 `Stack` / 根级 `Overlay`）**：
 
-1. **迷你唱片胶囊（`MusicMiniCapsule`）**：
-   - 统一由根级浮层托管，同步移除 `BookReaderPage` 中单独重复挂载的局部唱片胶囊；
-   - 点击仍弹出轻量唱片抽屉（`MusicDrawerSheet`），不打断当前阅读或写作。
+1. **迷你唱片胶囊（`MusicMiniCapsule` · 已由 Spec 13 移除）**：
+   - 原 Phase 2 曾与对话气泡并列托管于根级浮层（并移除 `BookReaderPage` 局部重复挂载）；现已由 [`13-turntable-player-redesign.md`](13-turntable-player-redesign.md) 彻底移除应用内悬浮胶囊与 `MusicDrawerSheet`，改为系统原生播控，根级浮层宿主 `PsyberRootOverlayHost` 当前仅托管 `ChatFloatBubble`。
 2. **悬浮对话气泡（`ChatFloatBubble` · 新增）**：
    - **显隐规则（由统一全局状态驱动）**：
      - 在 `书桌 / 书架 / 唱片机 / 影院` 及二级页（含 `BookReaderPage`、`ShelfDetailPage`）中**默认可见**；
@@ -203,8 +203,8 @@
 - **macOS 原生拉起桥接**：
   - `app/macos/Runner/` 新增轻量 `MethodChannel` 方法，调用 `NSWorkspace.shared.urlForApplication(withBundleIdentifier:)` + `openApplication(at:configuration:)` 拉起外部视频 App。
 - **根级双浮层与壳层**：
-  - `main.dart`（`MaterialApp.builder`）：挂载统一根级浮层宿主（托管 `MusicMiniCapsule` 与 `ChatFloatBubble`），由集中显隐控制器感知当前空间、路由及宽屏阅读器侧栏展开态；
-  - `features/hub/book_reader_page.dart`：移除局部重复挂载的 `MusicMiniCapsule`，顶栏/菜单增加直达 `ShelfDetailPage`（书籍手账与批注）的入口，并向外同步右侧分栏展开态供气泡互斥隐藏；
+  - `main.dart`（`MaterialApp.builder`）：挂载统一根级浮层宿主（当前托管 `ChatFloatBubble`；原 `MusicMiniCapsule` 已于 Spec 13 移除），由集中显隐控制器感知当前空间、路由及宽屏阅读器侧栏展开态；
+  - `features/hub/book_reader_page.dart`：已移除原局部唱片胶囊，顶栏/菜单增加直达 `ShelfDetailPage`（书籍手账与批注）的入口，并向外同步右侧分栏展开态供气泡互斥隐藏；
   - `features/shell/room_shell.dart`：`IndexedStack` 挂载 5 个一级空间（`对话 / 书桌 / 书架 / 唱片机 / 影院`）；移动端移除底部悬浮胶囊 `_SolitudeBottomSwitcher`，统一走 `LeftArchiveDrawer` 切换；
   - `features/chat/widgets/app_drawers.dart`：`RoomNavDestination` 更新为 5 项；`RightActivityDrawer` & `ActivityPopoverCard` 升级为「最近活动」（新增「最近在读」卡片与「独看记录」入口）；
   - 新增 `features/chat/widgets/chat_float_bubble.dart`：根级悬浮对话气泡与轻玻璃迷你对话窗（直连主 `AppController` 对话流，不修改用户消息内容）。
@@ -224,7 +224,7 @@
 | 阶段 | 范围 | 完成后可直观验证的体验 |
 | :--- | :--- | :--- |
 | **Phase 1 · 五空间导航 + 直达消费 + 最近活动** | · 一级导航切换为 `对话 / 书桌 / 书架 / 唱片机 / 影院`（书桌合并抽屉与星图）<br>· 书架有正文书点一下直进阅读器 + 阅读器内补手账入口<br>· 右抽屉 & Popover 升级为「最近活动」（含最近在读直进阅读器） | 打开 App 到进书正文从 5 步压到 **1–2 步**；空间命名与心理模型完全生活化 |
-| **Phase 2 · 根级双浮层（对话气泡 + 唱片胶囊）+ 唱片机完整整合** | · 将 `MusicMiniCapsule` 与新增 `ChatFloatBubble` 统一托管至 `MaterialApp.builder` 根级浮层（阅读器/详情页不被盖住，宽屏阅读器分栏展开时自动互斥隐藏，复用 `presence.activity` 不污染消息）<br>· 唱片机一级页整合播放台/歌词/白噪音 + 曲库，单曲点击即播，胶囊仍弹轻量抽屉 | 看书、写书桌、选歌时随时右下角拉开气泡跟 TA 聊两句再收起，不跳页不丢进度 |
+| **Phase 2 · 根级浮层（对话气泡）+ 唱片机完整整合** | · 将新增 `ChatFloatBubble` 统一托管至 `MaterialApp.builder` 根级浮层（阅读器/详情页不被盖住，宽屏阅读器分栏展开时自动互斥隐藏，复用 `presence.activity` 不污染消息；原并列托管的 `MusicMiniCapsule` 已于 Spec 13 移除）<br>· 唱片机一级页整合播放台/歌词/白噪音 + 曲库，单曲点击即播 | 看书、写书桌、选歌时随时右下角拉开气泡跟 TA 聊两句再收起，不跳页不丢进度 |
 | **Phase 3 · 影院独看记录 + 客户端原生拉起视频 App** | · 服务端 + `cowatch_helper.swift` 采集 `bundle_id` 写入 `watchSource`<br>· 解耦 `watchMode: "solo" \| "together"` 并落全 6 条隔离与 Pulse 不唤醒护栏，支持热切换<br>· macOS 原生 `NSWorkspace` 通道 + 影院控制台 + 卡片/最近活动一键拉起视频 App | 自己静静追剧自动记进度与剧情供 Psyber 事后翻阅且绝不打扰；点一下直接拉起视频 App 续看 |
 
 ### 验证基线

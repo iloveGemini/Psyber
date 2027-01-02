@@ -1,5 +1,6 @@
 # Spec 13 · 唱片机播放器化升级：网易云统一音源、双人数据解耦、评论与播客
 
+> **状态**：演进中（Phase 1–2 已落地，待 Phase 3 播客转写收尾后拟转正为音乐模块唯一活契约）
 > **版本**：v0.3（2026-12-25 审阅定稿：去掉悬浮迷你唱片胶囊 `MusicMiniCapsule` 与独立抽屉 `MusicDrawerSheet`，改由 macOS/iOS 原生控制中心/锁屏组件 + `MPMediaItemPropertyArtwork` 封面统一控播，左侧导航栏「唱片机」保留在播微点与 `⇧⌘M` 直达；区分播客频道 `netease_dj_radio:` 与单集 `netease_dj:` 前缀并补 `dj_program_detail` 兜底与 `dj_sub` 用户订阅；保留旧版双人唱片架浏览入口；`music_play` 保留暂停/切歌/白噪音兼容并理清 `music_listen` 与 Hub 边界；Phase 3 转写补单飞锁与异步状态机）
 > **地位**：唱片机（Turntable）空间与音乐模块的一体化播放器升级规程。围绕「统一网易云主音源、各听各的且彼此可见、补齐评论与播客、前端真正播放器化」落地端到端设计。
 > **上游与修订关系**：

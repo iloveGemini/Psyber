@@ -1,5 +1,6 @@
 # Spec 03 · 主体性边界、具身表达、离线通知、`ActivityPlugin`（观影）与外部 MCP 规程
 
+> **状态**：现行活契约
 > **版本**：v0.6（2026-11-30，同步最新实现：更新 `notifications` 扁平配置与 macOS 客户端原生通知、`core/db.ts` 内联迁移、`circadian.ts` 夜间宽容期与 `dailyWakeBudget`、明确 `/cinema/frame` 由 `cowatch` 自控采样间隔与 `cinema.bookmark` 规划状态、标注已落地的 `bash` 与余光感知）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3 · [`02-memory-execution.md`](02-memory-execution.md) v0.9
 > **负责模块**：`server/src/expression/`、`server/src/notifications/`、`server/src/mood/`、`server/src/extensions/`
@@ -301,7 +302,7 @@ export interface McpServerConfig {
    > 远程部署下的客户端采样下沉、同机防重仲裁、iOS 内置地理围栏与原生 `AppIntent`、新增低隐私感知域（`music`/`routine`/`ambient`/`presence`/`calendar_busy`）以及双轨听歌规程，详见 [`08-client-perception-and-music.md`](08-client-perception-and-music.md)。
 
 ### 6.3 音乐伴听与 RP 同窗舞台
-- **音乐（`music`）**：遵循两态边沿感知，客户端提供可自由拖拽定位的迷你悬浮唱片/氛围白噪音胶囊（内置雨声/咖啡馆/微风等白噪音与同步歌词）。
+- **音乐（`music`）**：遵循两态边沿感知，客户端已演进为一体化「唱片机」空间 + macOS/iOS 系统原生播控（原应用内迷你悬浮唱片胶囊已移除，详见 [`13-turntable-player-redesign.md`](13-turntable-player-redesign.md)）。
 - **角色扮演（`rp`）**：两个玩家（用户与Psyber）+ 独立叙述者；幕后只追加账本物理隔离在 `<dataDir>/rp/runs/`（守卫拦截Psyber `read`/`bash` 读取防剧透）；输入支持双括号 `(( ))` 戏外悄悄话（叙述者不可见，仅彼此可见）；双人面对面日常交互时通过轻量门控让叙述者自动让开直接对戏；客户端开戏时**同窗平滑覆盖主聊天区**（共用暖纸阅读字体，顶栏一键「回到聊天」，普通聊天流里折为一行 `在《剧名》里 ›`）。
 
 ---

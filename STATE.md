@@ -1,14 +1,14 @@
 # Psyber 当前状态
 
 > 快速交接入口，仅记当前快照与决策指针（≤ 30 行，过程见 `git log`，设计见 `docs/`）。
-> 最后更新：2026-12-31
+> 最后更新：2027-01-02
 
 ## 1. 当前阶段
 - **功能主线**：硬功能基本封板（Spec 01–14 主体已落地，最近完成 `<aside>` 心里话隐身念头、伴看动态多格分镜与接力升级、书房双游标防重锁 `v21`）。
-- **当前重心**：历史包袱清理与架构整理（[`docs/CLEANUP-AND-REFACTOR-PLAN.md`](docs/CLEANUP-AND-REFACTOR-PLAN.md) Phase 1–5 全部完成）已全量收口，正式转入 **UI 美化与交互打磨**（参照 [`DESIGN.md`](DESIGN.md)）。
-- **清理进度**：Phase 1（T1.1–T1.5）、Phase 2（T2.1–T2.6）、Phase 3（T3.1–T3.4）、Phase 4（T4.1–T4.5）与 Phase 5（T5.1–T5.2）全部完成。
+- **当前重心**：历史包袱清理与架构整理（Phase 1–5）已全量收口，转入 **UI 美化与交互打磨**（参照 [`DESIGN.md`](DESIGN.md)）及 **Spec 15 运行日志与诊断**（规程已定稿，待按 Slice 1–4 落地）。
 
 ## 2. 活跃待办与阻塞
+- **Spec 15 运行日志与诊断**：[`docs/spec/15-runtime-logging-and-diagnostics.md`](docs/spec/15-runtime-logging-and-diagnostics.md) 已落盘，待按 Slice 1（统一 `system.jsonl`）→ Slice 2（DB `v22` 统计埋点）→ Slice 3（诊断 API/CLI）→ Slice 4（Flutter 诊断页）推进。
 - **下一重心**：参照 [`DESIGN.md`](DESIGN.md) 推进 UI 美化与交互体验打磨。
 - **Spec 14 Slice 3 验收**：已切 `hybrid` + 9 项白名单（排除 `situation:venting`）；待存量 `lessons/` 补齐槽位后跑 `eval:lesson-ab` 与对照回放。
 - **Spec 13 Phase 3**：本机验证 `apple_speech_helper.swift` 后接入网易云播客订阅/分集/转写。
@@ -16,7 +16,7 @@
 
 ## 3. 关键文档指针
 - 北极星与架构：[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MEMORY.md`](docs/MEMORY.md) · [`docs/API.md`](docs/API.md)
-- 视觉与交互：[`DESIGN.md`](DESIGN.md) · 执行规程：[`docs/spec/`](docs/spec/) · 整理方案：[`docs/CLEANUP-AND-REFACTOR-PLAN.md`](docs/CLEANUP-AND-REFACTOR-PLAN.md)
+- 视觉与交互：[`DESIGN.md`](DESIGN.md) · 执行规程：[`docs/spec/`](docs/spec/)
 
 ## 4. 最新验证状态
 - **2026-12-31（伴看快捷入口精简重构 + 审查修复）**：`app_drawers.dart` / `living_space_pages.dart` 收拢低频开关至「更多」菜单，补齐 OpenList 续看/选集/下一集快捷动作（`openlist_library_sheet.dart` 默认联动）；修复 `res.warning` 静默吞错、路径未命中误回第 1 集与子串匹配短名截胡；`flutter analyze --no-pub` 0 error/warning（仅 94 条既有弃用 info），两套测试 **107/107 pass**。

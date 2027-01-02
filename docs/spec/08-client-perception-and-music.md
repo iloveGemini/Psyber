@@ -1,5 +1,6 @@
 # Spec 08 · 客户端感知下沉、iOS 边界分工与双轨听歌规程（Client Perception & Music）
 
+> **状态**：现行活契约（Slice 1–3 & 5 已落地；Slice 4 `EventKit` 日程忙闲暂缓）
 > **版本**：v0.2（2026-12-17，同步实机校准修复：桌面分类扩展与 `appName` 透出、天气双语地名回退重试、等价时区防抖，以及 `presence` 端内活动 `reading`/`listening`/`writing` 全链路埋点）
 > **地位**：Ring 2 伴生感知演进与双轨听歌执行规程，直接承接 [Spec 03 §6.2/§6.3](03-boundaries-expression-activities.md) 与 [Spec 07 §4.3 唱片角](07-activity-hub.md)。
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C3.3, C5.1–C5.2, C6.1, NG-1, NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §1–§2 · [`API.md`](../API.md) §2.6 · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md)

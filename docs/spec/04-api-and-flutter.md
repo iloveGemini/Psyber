@@ -1,5 +1,6 @@
 # Spec 04 · REST/SSE 精确契约、多端同步、消息版本状态机与 Flutter 客户端架构规程
 
+> **状态**：现行活契约
 > **版本**：v0.7（2026-12-16，同步 API v1.1：补齐 `sse.ts` 已落地的 7 个扩展 SSE 事件、更新 §2.3 标题与 Spec 09 旧强拆接口退役说明）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3 · [`02-memory-execution.md`](02-memory-execution.md) v0.9 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) v0.6
 > **负责模块**：`server/src/api/`、`server/src/store/`、`app/lib/`
@@ -352,12 +353,16 @@ export interface SanitizedSettings {
    - **折叠分享卡（`ShareCard`）**：默认只展标题与「点开看」，首次点开上报 `/shares/:id/open` 拆阅回执。
 3. **输入台手感与多模态体验（Ring 1.5）**：
    - 本地草稿自动持久化；桌面端支持 `⌘V` 剪贴板粘图、文件拖拽、`Enter` 发送 / `Shift+Enter` 换行 / `⌘+Enter` 必发；移动端虚拟键盘 `Enter` 永远换行、按钮发送；
-   - 贴纸选择后暂存输入台预览胶囊，支持继续配文/配图一并发送；随手发送短视频时支持原生压缩上传原片（或温和回落前端抽帧），时间线渲染原生 AVKit 播放（或 4 帧轮播回退）的 `VideoTile`；输入框 `/` 命令面板（`/wrap`）提供轻量化上下文水位与手动「存记忆换段」入口。
+   - 贴纸选择后暂存输入台预览胶囊，支持继续配文/配图一并发送；随手发送短视频时支持原生压缩上传原片（或温和回落前端抽帧），时间线渲染原生 AVKit 播放（或 4 帧轮播回退）的 `VideoTile`；
+   - **`/ command` 命令体系**（自原 Spec 10 迁入）：输入框首位键入 `/` 或中文全角 `／` 自动在上方弹出命令浮层，支持方向键 / Tab / 回车选中及中英文模糊过滤；输入框左侧 / `+` 菜单提供快捷入口照顾移动端单手点选；关门或休息时移除常驻操作条，placeholder 提示 `门关着，发出去会变成门缝纸条 · 输入 / 可用紧急通道`：
+     - `/wrap`（中文别名 `/换段` `/存记忆`，**立即执行**）：调用 `wrapUpMemorySession()`，命令项右侧实时显示本段上下文水位（如 `42%`），完全替代 `_ContextSessionFooter`；
+     - `/note`（中文别名 `/纸条` `/留纸条`，**消息修饰胶囊**）：在输入框生成可取消的 `[纸条 ×]` 胶囊，发送后自动复位，支持文字/图片/语音，不打扰对方即时回复（`POST /api/v1/chat/messages` 携带 `doorNote: true`，门开着时也可主动留纸条）；
+     - `/urgent`（中文别名 `/紧急` `/有急事`，**消息修饰胶囊**）：生成琥珀色 `[紧急 ×]` 胶囊（关门态保留轻量二次确认），发送后自动复位，兼容文字/图片/语音条。
 4. **可开关召回评测浮条（默认关闭 · NG-4）**：
    - 仅当用户在设置页开启「召回评测模式」（`recallEvalMode` 持久化于服务端 `PATCH /api/v1/settings`）后，在 `recallCount > 0` 的助手气泡下方渲染单行折叠胶囊；点击才懒加载 `GET /api/v1/turns/:turnId/recall`，展示门控与候选摘要、轨道标签、可读标题、召回摘要与脱敏全文/上下文弹窗，支持单点标 `准 / 噪声` 及补充 `漏召` 备注（设置页可选开启“评测检视对Psyber透明告知”）。
 5. **审批卡、异步申请卡与活动伴看槽（Ring 1.5 / Ring 2）**：
    - 观影伴看（`cinema`）：门楣下方窄横幅 + 时间线可折叠 `CoWatchCard`（支持 2×2 四宫格分镜预览与「角色定妆小抄」防脸盲标签）+ 可选侧边分屏网页栏（桌面左右拖宽、手机上下堆叠）；
-   - RP 舞台（`rp` · Ring 2）：开戏时同窗平滑覆盖主聊天区（顶栏一键「回到聊天」，普通流内折为一行），支持 `(( ))` 双括号戏外吐槽；音乐模块提供可拖拽迷你唱片/氛围白噪音悬浮胶囊；
+   - RP 舞台（`rp` · Ring 2）：开戏时同窗平滑覆盖主聊天区（顶栏一键「回到聊天」，普通流内折为一行），支持 `(( ))` 双括号戏外吐槽；音乐模块已演进为一体化「唱片机」空间 + macOS/iOS 系统原生播控（原应用内迷你悬浮唱片胶囊已移除，详见 [`13-turntable-player-redesign.md`](13-turntable-player-redesign.md)）；
    - 高风险同步审批卡（120s 倒计时，多端同步销除）与异步健康/目录申请卡（「同意 / 今天都允许 / 不了」）。
 6. **设置中心、个性化与性能红线**：
    - 外观支持 **2 套暖纸日夜双态色板**（暖纸白 `warmPaper`、曜夜暖黑 `obsidianNight` + 跟随系统，均配极克制无字纯纸微颗粒 `PaperGrainOverlay`，详见 `DESIGN.md`）与**双人头像本地上传**；桌面端远期提供可选极窄轻量浮窗模式（Float）；

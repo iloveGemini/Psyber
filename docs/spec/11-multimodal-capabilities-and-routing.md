@@ -1,6 +1,6 @@
 # Spec 11 · 多模态能力分层、实测探针与统一分流架构
 
-> **状态**：已落地（v1.0，2026-12-15；Phase 1 能力分层与分级探针、Phase 2a 统一 `ModalityRouter` 与四处分流收口、Phase 2b `media_wire` + `MediaDigestClient` 收口、Phase 3 设置页三层能力徽章与探针交互、Phase 4 Google/Vertex 原生视频双路线已全量落地并通过全量回归验证）
+> **状态**：现行活契约（v1.0，2026-12-15 全量落地：Phase 1 能力分层与分级探针、Phase 2a 统一 `ModalityRouter` 与四处分流收口、Phase 2b `media_wire` + `MediaDigestClient` 收口、Phase 3 设置页三层能力徽章与探针交互、Phase 4 Google/Vertex 原生视频双路线）
 > **目标**：把「模型自身能力 / 中转站与协议能力 / Psyber 代码路线能力」三层正交维度彻底拆清；通过按需触发的分级实测探针（Probe）替代脆弱的静态猜测；用统一的 `ModalityRouter` 与底层编码层收口 `chat` / `digest` / 扩展工具四处重复的模态分流与降级逻辑，为即将接入的**视频模态**铺平无痛扩展底座。
 
 ---
