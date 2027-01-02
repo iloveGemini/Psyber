@@ -508,6 +508,7 @@ export function createDigestPlotSynthesizer(
       try {
         let text = "";
         for await (const chunk of digestModel.stream({
+          purpose: "plot_synth",
           systemPrompt,
           messages: [
             {

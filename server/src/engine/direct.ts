@@ -1,8 +1,10 @@
 import type { TurnEnvelope } from "../core/clock.ts";
 import { buildTurnEnvelope } from "../core/clock.ts";
 import { commitMemoryPaths } from "../core/git.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import { AsyncMutex } from "../core/mutex.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
+import type { PrefixCacheTraceMeta, PrefixResetReason } from "../core/telemetry.ts";
 import { ulid } from "../core/ulid.ts";
 import type { AudioDigestClient } from "../llm/audio_digest.ts";
 import type {
@@ -66,10 +68,12 @@ import {
   getEventEnvelopePrefix,
   isSilentWakeModelOutput,
   MAX_TOOL_STEPS,
+  resolveTurnLlmPurpose,
   ROLLOVER_RATIO,
   sanitizeCheckpointMessage,
   sleepWithAbort,
   stripTurnEnvelopeForRecall,
+  TurnTimingAccumulator,
   type ActiveTurnJournalStepSnapshot,
   type ActiveTurnSnapshot,
   type ContextUsageSnapshot,
@@ -128,7 +132,7 @@ export class DirectEngine {
   private readonly digestInFlight = new Set<string>();
   private readonly attachmentDigestJobs = new Map<string, Promise<string | null>>();
   private readonly pendingDigests = new Set<Promise<unknown>>();
-  private readonly turnMutex = new AsyncMutex();
+  private readonly turnMutex: AsyncMutex;
   private needsLegacyContinuity = false;
   private rolloverInProgress = false;
   private lastUsedTokens = 0;
@@ -142,6 +146,17 @@ export class DirectEngine {
   private readonly rollover: RolloverCoordinator;
 
   constructor(private readonly deps: DirectEngineDeps) {
+    this.turnMutex = new AsyncMutex({
+      now: () => this.deps.clock.now(),
+      getSlowWaitMs: () => this.deps.getConfig().diagnostics?.slowLockMs ?? 2_000,
+      onSlowWait: (waitMs) => {
+        (this.deps.logger ?? noopLogger).warn("engine", "lock.slow_wait", "对话互斥锁等待时间过长", {
+          durationMs: waitMs,
+          code: "SLOW_LOCK_WAIT",
+          meta: { lock: "turnMutex" },
+        });
+      },
+    });
     const init = initActiveSessionState(deps);
     this.activeState = init.activeState;
     this.lastUsedTokens = init.lastUsedTokens;
@@ -260,9 +275,9 @@ export class DirectEngine {
     return this.turnMutex.runExclusive(async () => {});
   }
 
-  /** 主动失效当前会话静态前缀缓存（用于关闭记忆 MCP 出差模式后重新读入最新记忆） */
-  invalidateStaticPrefix(): Promise<void> {
-    return this.rollover.invalidateStaticPrefix();
+  /** 主动失效当前会话静态前缀缓存（用于关闭记忆 MCP 出差模式或配置变更后重新读入最新记忆） */
+  invalidateStaticPrefix(reason: PrefixResetReason = "config_change"): Promise<void> {
+    return this.rollover.invalidateStaticPrefix(reason);
   }
 
   private computeEffectiveRolloverLimit(mode: "chat" | "wake" = "chat"): number {
@@ -408,6 +423,7 @@ export class DirectEngine {
     try {
       let text = "";
       for await (const chunk of this.deps.digestModel.stream({
+        purpose: "digest",
         systemPrompt: "请用中文客观简洁概括图片内容（1-3句，不超过200字），不要角色扮演或使用第一人称。",
         messages: [
           {
@@ -686,8 +702,9 @@ export class DirectEngine {
         this.yieldableTidyAbort.abort();
       }
     }
+    const enqueueAtMs = this.deps.clock.now();
     return this.turnMutex
-      .runExclusive(() => this.executeTurn(opts))
+      .runExclusive(() => this.executeTurn(opts, enqueueAtMs))
       .finally(() => {
         if (queuedUserId) {
           this.queuedUserEventIds.delete(queuedUserId);
@@ -698,26 +715,34 @@ export class DirectEngine {
       });
   }
 
-  private async executeTurn(opts: {
-    mode: "chat" | "wake";
-    userText?: string;
-    userEventId?: string;
-    stickerId?: string;
-    attachments?: string[];
-    videoClip?: VideoClipDigestInput;
-    voiceClip?: VoiceClipDigestInput;
-    urgent?: boolean;
-    wakeReason?: string;
-    activityHint?: string;
-    turnId?: string;
-    groupId?: string;
-    version?: number;
-    historyBeforeSeq?: number;
-    resumeCheckpoint?: TurnCheckpoint;
-    signal?: AbortSignal;
-    callbacks?: TurnStreamCallbacks;
-  }): Promise<RunTurnResult> {
-    const turnId = opts.turnId ?? ulid(this.deps.clock.now());
+  private async executeTurn(
+    opts: {
+      mode: "chat" | "wake";
+      userText?: string;
+      userEventId?: string;
+      stickerId?: string;
+      attachments?: string[];
+      videoClip?: VideoClipDigestInput;
+      voiceClip?: VoiceClipDigestInput;
+      urgent?: boolean;
+      wakeReason?: string;
+      activityHint?: string;
+      turnId?: string;
+      groupId?: string;
+      version?: number;
+      historyBeforeSeq?: number;
+      resumeCheckpoint?: TurnCheckpoint;
+      signal?: AbortSignal;
+      callbacks?: TurnStreamCallbacks;
+    },
+    enqueueAtMs: number = this.deps.clock.now(),
+  ): Promise<RunTurnResult> {
+    const turnStartMs = this.deps.clock.now();
+    const timing = new TurnTimingAccumulator();
+    timing.lockWaitMs = Math.max(0, turnStartMs - enqueueAtMs);
+    const turnPurpose = resolveTurnLlmPurpose(opts.mode, opts.wakeReason);
+    let turnStatus: "ok" | "failed" = "ok";
+    const turnId = opts.turnId ?? ulid(turnStartMs);
 
     // 停机或上游已取消时直接短路返回，避免在 DB 即将关闭前仍触发查库或拼接提示词
     if (opts.signal?.aborted) {
@@ -819,6 +844,9 @@ export class DirectEngine {
     }> = [];
     let deliveredDueKeys: string[] = [];
     let recallCount: number;
+    let historyChars = 0;
+    let runtimeChars = 0;
+    let recallChars = 0;
     let wakeCinemaSnapshot: Record<string, unknown> | undefined = cp?.wakeCinemaSnapshot;
     let wakeTimeHint: string | null = cp?.wakeTimeHint ?? null;
     let wakeTurnEnvelope: TurnEnvelope | null = cp?.wakeTurnEnvelope ?? null;
@@ -860,6 +888,7 @@ export class DirectEngine {
         cloneTurnRecallTraces(this.deps.db, cp.turnId, turnId, this.deps.clock.now());
       }
     } else {
+      const assembleStartMs = this.deps.clock.now();
       await this.rollover.ensureContinuityFrozen();
       systemPrompt = await this.contextAssembler.getOrBuildStaticPrefix();
       const history = this.contextAssembler.buildHistoryMessages(
@@ -868,6 +897,16 @@ export class DirectEngine {
         opts.historyBeforeSeq,
       );
       initialHistoryCount = history.length;
+      historyChars = history.reduce(
+        (acc, m) =>
+          acc +
+          (typeof m.content === "string"
+            ? m.content.length
+            : Array.isArray(m.content)
+              ? m.content.reduce((s, p) => s + (p.type === "text" ? p.text.length : 0), 0)
+              : 0),
+        0,
+      );
       const recentTurns = history
         .filter(
           (m): m is { role: "user" | "assistant"; content: string; timestamp: number } =>
@@ -1060,6 +1099,11 @@ export class DirectEngine {
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;
       deliveredDueKeys = dynamic.deliveredDueKeys;
       recallCount = dynamic.recallCount;
+      recallChars = dynamic.recallChars;
+      runtimeChars = dynamic.runtimeChars;
+      timing.recallMs = dynamic.recallMs;
+      timing.mediaPrepMs = dynamic.mediaPrepMs;
+      timing.assembleMs = Math.max(0, this.deps.clock.now() - assembleStartMs - timing.recallMs - timing.mediaPrepMs);
       pendingLessonPins = dynamic.lessonPins.map((p) => ({
         path: p.path,
         title: p.title,
@@ -1070,6 +1114,10 @@ export class DirectEngine {
         ...history,
         { role: "user", content: dynamic.content, timestamp: this.deps.clock.now() },
       ];
+    }
+    const assembleEndMs = this.deps.clock.now();
+    if (!cp && timing.assembleMs === 0) {
+      timing.assembleMs = Math.max(0, assembleEndMs - turnStartMs);
     }
 
     const toolCtx: ToolExecutionContext = {
@@ -1439,6 +1487,28 @@ export class DirectEngine {
       estimatedCostUsd?: number;
     } | undefined;
     let lastError: { code: LlmErrorCode; message: string; retryable: boolean } | undefined;
+    const chatSlotRef = cfgForTurn.llm?.slots?.chat;
+    const chatProviderId = chatSlotRef?.provider?.trim() || this.deps.chatModel.providerId;
+    const chatModelId = chatSlotRef?.model?.trim() || this.deps.chatModel.modelId;
+    const chatProviderKind = chatProviderId
+      ? cfgForTurn.llm?.providers?.[chatProviderId]?.kind
+      : undefined;
+    let step0PrefixMeta: PrefixCacheTraceMeta | undefined =
+      !cp
+        ? this.contextAssembler.buildTurnPrefixMeta({
+            sessionId: turnSessionId,
+            systemPrompt,
+            continuityChars: this.activeState.continuity?.length ?? 0,
+            historyChars,
+            runtimeChars,
+            recallChars,
+            provider: chatProviderId,
+            model: chatModelId,
+            providerKind: chatProviderKind,
+            nowMs: this.deps.clock.now(),
+          })
+        : undefined;
+    let prefixSentCommitted = false;
 
     const buildCheckpoint = (): TurnCheckpoint | undefined => {
       if (completedToolSteps <= 0 || overflowCheckpointDisabled) return undefined;
@@ -1596,7 +1666,10 @@ export class DirectEngine {
           stepThinkingAcc.reset();
           stepStopReason = undefined;
 
+          const llmStepStartMs = this.deps.clock.now();
+          const attachPrefixMeta = step === 0 && !prefixSentCommitted && step0PrefixMeta;
           for await (const chunk of this.deps.chatModel.stream({
+            purpose: turnPurpose,
             systemPrompt,
             messages,
             tools: isWrapUpStep ? [] : tier1Tools,
@@ -1604,10 +1677,22 @@ export class DirectEngine {
             thinkingLevel: effectiveThinkingLevel,
             thinkingBudgetTokens: effectiveThinkingBudget,
             signal: opts.signal,
+            trace: {
+              turnId,
+              sessionId: turnSessionId,
+              slot: "chat",
+              ...(attachPrefixMeta ? { prefixMeta: step0PrefixMeta } : {}),
+            },
           })) {
             if (opts.signal?.aborted) {
               aborted = true;
               break;
+            }
+            if (
+              timing.ttftMs === null &&
+              (chunk.type === "thinking_delta" || chunk.type === "text_delta" || chunk.type === "tool_call")
+            ) {
+              timing.ttftMs = Math.max(0, this.deps.clock.now() - llmStepStartMs);
             }
             const latestModelId = this.deps.chatModel.modelId;
             const latestProviderId = this.deps.chatModel.providerId;
@@ -1726,6 +1811,17 @@ export class DirectEngine {
               }
               break;
             }
+          }
+          timing.llmTotalMs += Math.max(0, this.deps.clock.now() - llmStepStartMs);
+          if (attachPrefixMeta && !prefixSentCommitted && !overflowFailure && !retryableFailure) {
+            prefixSentCommitted = true;
+            this.contextAssembler.commitTurnPrefixSent({
+              sessionId: turnSessionId,
+              prefixHash: step0PrefixMeta?.prefixHash,
+              provider: activeProviderId ?? chatProviderId,
+              model: activeModelId ?? chatModelId,
+              nowMs: this.deps.clock.now(),
+            });
           }
 
           if (streamStarted && stepPendingSilentText) {
@@ -1911,6 +2007,22 @@ export class DirectEngine {
                 injectedDoorNoteMaxId = freshDynamic.injectedDoorNoteMaxId;
                 deliveredDueKeys = freshDynamic.deliveredDueKeys;
                 recallCount = freshDynamic.recallCount;
+                historyChars = 0;
+                runtimeChars = freshDynamic.runtimeChars;
+                recallChars = freshDynamic.recallChars;
+                step0PrefixMeta = this.contextAssembler.buildTurnPrefixMeta({
+                  sessionId: turnSessionId,
+                  systemPrompt,
+                  continuityChars: this.activeState.continuity?.length ?? 0,
+                  historyChars: 0,
+                  runtimeChars: freshDynamic.runtimeChars,
+                  recallChars: freshDynamic.recallChars,
+                  provider: chatProviderId,
+                  model: chatModelId,
+                  providerKind: chatProviderKind,
+                  nowMs: this.deps.clock.now(),
+                });
+                prefixSentCommitted = false;
                 messages = [
                   { role: "user", content: dynamicUserContent, timestamp: this.deps.clock.now() },
                 ];
@@ -1940,7 +2052,26 @@ export class DirectEngine {
           }
 
           if (retryableFailure) {
-            await sleepWithAbort(retryDelays[attempt], opts.signal);
+            const waitMs = retryDelays[attempt]!;
+            (this.deps.logger ?? noopLogger).warn(
+              "engine",
+              "llm.retry",
+              "对话模型遇到可重试错误，准备退避重试",
+              {
+                turnId,
+                sessionId: this.activeState.sessionId,
+                code: retryableFailure.code,
+                meta: {
+                  mode: opts.mode,
+                  step: step + 1,
+                  attempt: attempt + 1,
+                  maxAttempts: retryDelays.length,
+                  waitMs,
+                  error: sanitizeLogError(retryableFailure.message, this.deps.dataDir),
+                },
+              },
+            );
+            await sleepWithAbort(waitMs, opts.signal);
             continue;
           }
           break;
@@ -1977,6 +2108,22 @@ export class DirectEngine {
             toolCtx.expressions.length === 0 &&
             (toolCtx.shares?.length ?? 0) === 0;
           const emptyPostToolStep = completedToolSteps > 0 && stepText.trim().length === 0;
+          (this.deps.logger ?? noopLogger).warn(
+            "engine",
+            "llm.truncated_max_tokens",
+            "对话模型输出达到 maxTokens 上限被截断",
+            {
+              turnId,
+              sessionId: this.activeState.sessionId,
+              code: "OUTPUT_TRUNCATED",
+              meta: {
+                mode: opts.mode,
+                step: step + 1,
+                emptyOutput: emptyWholeTurn || emptyPostToolStep,
+                ...(activeModelId ? { model: activeModelId } : {}),
+              },
+            },
+          );
           if (emptyWholeTurn || emptyPostToolStep) {
             lastError = {
               code: "PROVIDER_ERROR",
@@ -2089,7 +2236,10 @@ export class DirectEngine {
             }
 
             const prevDeskCardCount = toolCtx.deskCards?.length ?? 0;
+            const toolStartMs = this.deps.clock.now();
             const result = await this.deps.registry.invoke(tc.name, tc.arguments, toolCtx);
+            timing.toolsTotalMs += Math.max(0, this.deps.clock.now() - toolStartMs);
+            timing.toolCallsCount += 1;
             stepToolResults.push({ tc, ok: result.ok, output: result.output });
             recordedToolCalls.push(
               isPrivateFsOp
@@ -2454,6 +2604,7 @@ export class DirectEngine {
         if (silentSawAside) {
           silentMeta.aside = silentAsideValue.trim();
         }
+        const persistStartMs = this.deps.clock.now();
         const { event: silentEvent } = this.deps.events.append({
           sessionId: turnSessionId,
           turnId,
@@ -2463,6 +2614,8 @@ export class DirectEngine {
           thinking: fullThinking || null,
           metadata: silentMeta,
         });
+        timing.persistMs += Math.max(0, this.deps.clock.now() - persistStartMs);
+        timing.silent = true;
         opts.callbacks?.onAssistantPersisted?.(silentEvent);
         this.contextAssembler.flushPendingInitialBaseline();
         const flushedMaxSeq = flushPendingDoorUpdates();
@@ -2671,6 +2824,7 @@ export class DirectEngine {
         if (recallCount > 0) metadata.recallCount = recallCount;
         if (aborted) metadata.aborted = true;
         if (truncated) metadata.truncated = true;
+        const persistStartMs = this.deps.clock.now();
         flushTurnAuditEvents();
         const { event } = this.deps.events.append({
           sessionId: turnSessionId,
@@ -2683,6 +2837,7 @@ export class DirectEngine {
           thinking: fullThinking || null,
           metadata: Object.keys(metadata).length > 0 ? metadata : null,
         });
+        timing.persistMs += Math.max(0, this.deps.clock.now() - persistStartMs);
         persisted = event;
         opts.callbacks?.onAssistantPersisted?.(event);
         if (!aborted && deliveredDueKeys.length > 0) {
@@ -2755,6 +2910,9 @@ export class DirectEngine {
       const message = err instanceof Error ? err.message || "生成过程中发生未预期异常" : "生成过程中发生未预期异常";
       lastError = { code: "PROVIDER_ERROR", message, retryable: true };
       opts.callbacks?.onTurnError?.({ turnId, ...lastError });
+      if (lastError) {
+        turnStatus = "failed";
+      }
       return {
         turnId,
         sessionId: turnSessionId,
@@ -2770,6 +2928,37 @@ export class DirectEngine {
         checkpoint: errorCheckpoint,
       };
     } finally {
+      const totalTurnMs = Math.max(0, this.deps.clock.now() - turnStartMs);
+      const effectiveStatus = lastError ? "failed" : turnStatus;
+      this.deps.telemetry?.recordRuntimeEvent({
+        category: "turn_timing",
+        name: turnPurpose,
+        status: effectiveStatus,
+        durationMs: totalTurnMs,
+        turnId,
+        sessionId: turnSessionId,
+        code: lastError?.code ?? (aborted ? "ABORTED" : undefined),
+        metrics: timing.toMetrics(),
+      });
+      const slowTurnMs = this.deps.getConfig().diagnostics?.slowTurnMs ?? 15_000;
+      if (totalTurnMs > slowTurnMs) {
+        (this.deps.logger ?? noopLogger).warn(
+          "engine",
+          "engine.slow_turn",
+          `单轮对话耗时超过阈值（${totalTurnMs}ms > ${slowTurnMs}ms）`,
+          {
+            turnId,
+            sessionId: turnSessionId,
+            durationMs: totalTurnMs,
+            code: "SLOW_TURN",
+            meta: {
+              purpose: turnPurpose,
+              slowTurnMs,
+              ...timing.toMetrics(),
+            },
+          },
+        );
+      }
       if (this.activeTurn?.turnId === turnId) {
         this.activeTurn = null;
         this.activeTurnSnapshotProvider = null;

@@ -90,6 +90,8 @@ export interface MusicServiceDeps {
   cursors: MusicCursorStorage;
   getConfig: () => PsyberConfig;
   ncmClient?: NcmApiClient;
+  logger?: import("../../core/logger.ts").RuntimeLogger;
+  telemetry?: import("../../core/telemetry.ts").TelemetryStore;
   transcriber?: PodcastTranscriber;
   onStateBroadcast?: (
     state: MusicPlaybackState,
@@ -324,6 +326,8 @@ export class MusicService {
       dataDir: deps.dataDir,
       getMusicConfig: () => this.getMusicConfig(),
       ncmClient: deps.ncmClient,
+      logger: deps.logger,
+      telemetry: deps.telemetry,
     });
     this.resident = deps.db ? new ResidentMusicStore(deps.db, deps.clock) : null;
     this.transcriber =

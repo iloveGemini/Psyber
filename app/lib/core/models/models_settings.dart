@@ -1899,15 +1899,17 @@ class McpPresetView {
 class UsageBucket {
   const UsageBucket({
     this.turnCount = 0,
+    int? callCount,
     this.inputTokens = 0,
     this.outputTokens = 0,
     this.cacheReadTokens = 0,
     this.cacheWriteTokens = 0,
     this.cacheHitRate = 0.0,
     this.estimatedCostUsd = 0.0,
-  });
+  }) : callCount = callCount ?? turnCount;
 
   final int turnCount;
+  final int callCount;
   final int inputTokens;
   final int outputTokens;
   final int cacheReadTokens;
@@ -1916,14 +1918,36 @@ class UsageBucket {
   final double estimatedCostUsd;
 
   factory UsageBucket.fromJson(Map<String, dynamic> json) {
+    final turnCount = (json['turnCount'] as num?)?.toInt() ?? 0;
+    final callCount = (json['callCount'] as num?)?.toInt() ?? turnCount;
     return UsageBucket(
-      turnCount: (json['turnCount'] as num?)?.toInt() ?? 0,
+      turnCount: turnCount,
+      callCount: callCount,
       inputTokens: (json['inputTokens'] as num?)?.toInt() ?? 0,
       outputTokens: (json['outputTokens'] as num?)?.toInt() ?? 0,
       cacheReadTokens: (json['cacheReadTokens'] as num?)?.toInt() ?? 0,
       cacheWriteTokens: (json['cacheWriteTokens'] as num?)?.toInt() ?? 0,
       cacheHitRate: (json['cacheHitRate'] as num?)?.toDouble() ?? 0.0,
       estimatedCostUsd: (json['estimatedCostUsd'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+}
+
+@immutable
+class UsagePurposeEntry {
+  const UsagePurposeEntry({required this.purpose, required this.bucket});
+  final String purpose;
+  final UsageBucket bucket;
+
+  factory UsagePurposeEntry.fromJson(Map<String, dynamic> json) {
+    final rawBucket = json['bucket'];
+    return UsagePurposeEntry(
+      purpose: json['purpose'] as String? ?? 'unknown',
+      bucket: rawBucket is Map<String, dynamic>
+          ? UsageBucket.fromJson(rawBucket)
+          : (rawBucket is Map
+              ? UsageBucket.fromJson(Map<String, dynamic>.from(rawBucket))
+              : UsageBucket.fromJson(json)),
     );
   }
 }
@@ -1955,20 +1979,28 @@ class ModelUsageEntry {
 @immutable
 class UsageStatsSnapshot {
   const UsageStatsSnapshot({
+    this.scope = 'chat',
+    this.unit = 'turns',
+    this.coverageSince,
     this.today = const UsageBucket(),
     this.total = const UsageBucket(),
     this.range,
     this.rangeDays,
     this.daily = const <DailyUsageEntry>[],
     this.byModel = const <ModelUsageEntry>[],
+    this.byPurpose = const <UsagePurposeEntry>[],
   });
 
+  final String scope;
+  final String unit;
+  final int? coverageSince;
   final UsageBucket today;
   final UsageBucket total;
   final UsageBucket? range;
   final int? rangeDays;
   final List<DailyUsageEntry> daily;
   final List<ModelUsageEntry> byModel;
+  final List<UsagePurposeEntry> byPurpose;
 
   UsageBucket get activeBucket => range ?? total;
 
@@ -1978,7 +2010,12 @@ class UsageStatsSnapshot {
     final rawRange = json['range'];
     final rawDaily = json['daily'];
     final rawByModel = json['byModel'];
+    final rawByPurpose = json['byPurpose'];
+    final scope = json['scope'] as String? ?? 'chat';
     return UsageStatsSnapshot(
+      scope: scope,
+      unit: json['unit'] as String? ?? (scope == 'all' ? 'calls' : 'turns'),
+      coverageSince: (json['coverageSince'] as num?)?.toInt(),
       today: rawToday is Map<String, dynamic>
           ? UsageBucket.fromJson(rawToday)
           : const UsageBucket(),
@@ -2001,6 +2038,12 @@ class UsageStatsSnapshot {
               .map(ModelUsageEntry.fromJson)
               .toList(growable: false)
           : const <ModelUsageEntry>[],
+      byPurpose: rawByPurpose is List<dynamic>
+          ? rawByPurpose
+              .whereType<Map<String, dynamic>>()
+              .map(UsagePurposeEntry.fromJson)
+              .toList(growable: false)
+          : const <UsagePurposeEntry>[],
     );
   }
 }

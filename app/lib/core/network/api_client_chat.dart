@@ -66,6 +66,14 @@ mixin _HttpChatApiMixin on _HttpPsyberApiBase {
       if (res.statusCode < 200 || res.statusCode >= 300) {
         final err = map['error'];
         final errMap = err is Map<String, dynamic> ? err : const <String, dynamic>{};
+        _recordHttpEvent(
+          method: 'POST',
+          uri: uri,
+          statusCode: res.statusCode,
+          durationMs: 0,
+          event: 'http.error',
+          code: errMap['code'] as String? ?? 'HTTP_${res.statusCode}',
+        );
         throw ApiException(
           statusCode: res.statusCode,
           code: errMap['code'] as String? ?? 'HTTP_${res.statusCode}',
@@ -556,6 +564,14 @@ mixin _HttpChatApiMixin on _HttpPsyberApiBase {
           final res = await req.close();
           if (canceled) return;
           if (res.statusCode != 200) {
+            _recordHttpEvent(
+              method: 'GET',
+              uri: uri,
+              statusCode: res.statusCode,
+              durationMs: 0,
+              event: 'sse.http_error',
+              code: 'SSE_HTTP_${res.statusCode}',
+            );
             controller.addError(
               ApiException(
                 statusCode: res.statusCode,

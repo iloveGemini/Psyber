@@ -164,6 +164,10 @@ export interface PerceptionHubDeps {
   onSignals?: (signals: PerceptionSignalEvent[]) => Promise<void> | void;
   /** 当开启 perception.ambient.autoSyncTimezone 且客户端上报新 IANA 时区时触发 */
   onTimezoneChanged?: (newTimeZone: string) => Promise<void> | void;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: import("../core/logger.ts").RuntimeLogger;
+  /** 可选派生统计存储（记录 weather 等上游异常与限流） */
+  telemetry?: import("../core/telemetry.ts").TelemetryStore;
 }
 
 function normalizeSemanticPlace(raw: string, customLabel?: string): { value: string; label: string } {
@@ -1685,7 +1689,7 @@ export class PerceptionHub {
       toLogicalDayAndMin(cached.updatedAt, tz).logicalDay === todayLogicalDay;
     if (cacheFresh) return cached;
 
-    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir, this.deps.logger);
     const next = computeHabitProfile({
       db: this.deps.db,
       nowMs,
@@ -1719,7 +1723,7 @@ export class PerceptionHub {
     }
     const nowMs = this.deps.clock.now();
     const tz = this.deps.getConfig().timezone;
-    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir, this.deps.logger);
     const next = computeHabitProfile({
       db: this.deps.db,
       nowMs,
@@ -1781,7 +1785,7 @@ export class PerceptionHub {
     if (!profile) return [];
     const nowMs = this.deps.clock.now();
     const tz = this.deps.getConfig().timezone;
-    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+    const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir, this.deps.logger);
     const { signals, nextState, stateChanged } = evaluateHabitRelativeSignals({
       profile,
       state: this.habitState,
@@ -1831,6 +1835,8 @@ export class PerceptionHub {
         nowMs,
         fetchImpl: this.deps.fetchImpl,
         fetchAqi: cfg.ambient.enabled,
+        logger: this.deps.logger,
+        telemetry: this.deps.telemetry,
       });
       if (!next) return [];
       const prev = this.snapshot.weather;
@@ -1913,7 +1919,7 @@ export class PerceptionHub {
 
     if (cfg.ambient.enabled) {
       const todayStr = localDay(nowMs, tz);
-      const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+      const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir, this.deps.logger);
       const dayStatus = resolveAmbientDayStatus(todayStr, cfg.ambient.region, calendarOverrides);
       if (dayStatus) {
         parts.push(`今日：${dayStatus.label}`);
@@ -2121,7 +2127,7 @@ export class PerceptionHub {
     } else if (cfg.habit.enabled) {
       const profile = this.getHabitProfile();
       if (profile) {
-        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir, this.deps.logger);
         const dev = evaluateHabitDeviation({
           profile,
           db: this.deps.db,
@@ -2260,7 +2266,7 @@ export class PerceptionHub {
       const profile = this.getHabitProfile();
       if (profile) {
         const tz = this.deps.getConfig().timezone;
-        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir, this.deps.logger);
         const dev = evaluateHabitDeviation({
           profile,
           db: this.deps.db,

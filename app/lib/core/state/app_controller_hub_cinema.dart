@@ -591,6 +591,14 @@ extension AppControllerHubCinema on AppController {
           playback.iinaUrl,
           title: title,
         );
+        if (!launched.ok) {
+          diagnosticsBuffer.record(
+            level: 'warn',
+            category: 'cowatch',
+            event: 'iina.launch_failed',
+            msg: '未能唤起 IINA 播放器',
+          );
+        }
         return await _finishLaunchWithCinemaMode(
           launched,
           title: title,
@@ -663,6 +671,14 @@ extension AppControllerHubCinema on AppController {
         playback.iinaUrl,
         title: title ?? playback.fileName,
       );
+      if (!launched.ok) {
+        diagnosticsBuffer.record(
+          level: 'warn',
+          category: 'cowatch',
+          event: 'iina.launch_failed',
+          msg: '未能唤起 IINA 播放器',
+        );
+      }
       return await _finishLaunchWithCinemaMode(
         launched,
         title: title ?? playback.fileName,
@@ -943,11 +959,24 @@ extension AppControllerHubCinema on AppController {
       }
       return clip;
     } on ApiException catch (e) {
+      diagnosticsBuffer.record(
+        level: 'warn',
+        category: 'cowatch',
+        event: 'cinema_audio.capture_failed',
+        msg: '回溯伴看剧声失败（${e.code}）',
+        statusCode: e.statusCode,
+      );
       if (!_disposed) {
         turnErrorNotifier.value = e.message;
       }
       return null;
-    } catch (_) {
+    } catch (e) {
+      diagnosticsBuffer.record(
+        level: 'warn',
+        category: 'cowatch',
+        event: 'cinema_audio.capture_failed',
+        msg: '回溯伴看剧声失败（${e.runtimeType}）',
+      );
       if (!_disposed) {
         turnErrorNotifier.value = '回溯伴看剧声失败，请确认视频正在播放且伴看音频回溯已开启';
       }

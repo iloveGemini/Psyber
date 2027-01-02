@@ -3,6 +3,7 @@ import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Clock } from "./clock.ts";
 import { mergeMediaCleanupConfig, type PsyberConfig } from "./config.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "./logger.ts";
 import { STRUCTURAL_MEDIA_ORIGINS } from "./media.ts";
 
 export { STRUCTURAL_MEDIA_ORIGINS };
@@ -194,6 +195,7 @@ export async function runMediaCleanup(opts: {
   dataDir: string;
   clock: Clock;
   config: PsyberConfig;
+  logger?: RuntimeLogger;
 }): Promise<MediaCleanupResult> {
   const cleanupCfg = mergeMediaCleanupConfig(opts.config.mediaCleanup);
   if (!cleanupCfg.enabled) {
@@ -295,7 +297,11 @@ export async function runMediaCleanup(opts: {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "ENOENT") {
-        console.warn(`[psyber] media cleanup unlink failed (${lowerHash}):`, err);
+        const sanitized = sanitizeLogError(err, opts.dataDir);
+        (opts.logger ?? noopLogger).warn("media", "media.cleanup_unlink_failed", "清理过期媒体文件失败，已跳过该项", {
+          code: sanitized.code ?? sanitized.name,
+          meta: { hashPrefix: lowerHash.slice(0, 12), error: sanitized },
+        });
         continue;
       }
     }

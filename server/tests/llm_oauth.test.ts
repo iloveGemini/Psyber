@@ -332,7 +332,7 @@ describe("官方白名单 OAuth 授权与自动续期（llm/oauth.ts + admin_rou
       },
     });
     const chunks: ChatStreamChunk[] = [];
-    for await (const c of dynamic.stream({ systemPrompt: "sys", messages: [], tools: [] })) {
+    for await (const c of dynamic.stream({ purpose: "chat", systemPrompt: "sys", messages: [], tools: [] })) {
       chunks.push(c);
     }
     expect(seenKeys).toEqual(["fixture-fresh-1"]);

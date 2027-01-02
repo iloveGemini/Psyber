@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../core/diagnostics/client_diagnostics_buffer.dart';
+import '../../core/diagnostics/diagnostics_exporter.dart';
 import '../../core/media/image_picker.dart';
 import '../../core/models/models.dart';
 import '../../core/network/api_client.dart';
@@ -26,9 +28,10 @@ part 'sections/usage_section.dart';
 part 'sections/mcp_tools_section.dart';
 part 'sections/cinema_section.dart';
 part 'sections/perception_pulse_section.dart';
+part 'sections/diagnostics_section.dart';
 part 'sections/space_data_section.dart';
 
-/// 设置分组：服务商池与模型槽位拆分，辅以用量、作息、余光感知、外观、工具/设备、独立 MCP 扩展与关于数据。
+/// 设置分组：服务商池与模型槽位拆分，辅以用量、作息、余光感知、外观、工具/设备、独立 MCP 扩展、运行诊断与关于数据。
 enum SettingsSection {
   modelProviders,
   modelUsage,
@@ -38,6 +41,7 @@ enum SettingsSection {
   appearance,
   toolsDevices,
   mcpExtensions,
+  diagnostics,
   about,
 }
 
@@ -51,6 +55,7 @@ extension SettingsSectionMeta on SettingsSection {
         SettingsSection.appearance => '居所与外观',
         SettingsSection.toolsDevices => '工具与设备',
         SettingsSection.mcpExtensions => 'MCP 扩展',
+        SettingsSection.diagnostics => '运行诊断',
         SettingsSection.about => '关于与数据',
       };
 
@@ -63,6 +68,7 @@ extension SettingsSectionMeta on SettingsSection {
         SettingsSection.appearance => PhosphorIconsLight.palette,
         SettingsSection.toolsDevices => PhosphorIconsLight.wrench,
         SettingsSection.mcpExtensions => PhosphorIconsLight.plugsConnected,
+        SettingsSection.diagnostics => PhosphorIconsLight.heartbeat,
         SettingsSection.about => PhosphorIconsLight.info,
       };
 }
@@ -562,6 +568,8 @@ class _SettingsPageState extends State<SettingsPage> {
         final toolCount = servers.fold<int>(0, (sum, s) => sum + s.toolCount);
         final extTag = '已开启 $enabledCount / ${servers.length} 个服务 · $toolCount 个工具';
         return memTag.isNotEmpty ? '$memTag · $extTag' : extTag;
+      case SettingsSection.diagnostics:
+        return '健康、日志与耗时';
       case SettingsSection.about:
         final ver = snap?.systemInfo?.version ?? '0.1.0';
         return '版本 $ver';
@@ -2356,6 +2364,8 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
             return _buildToolsDevicesSection(context, snap);
           case SettingsSection.mcpExtensions:
             return _buildMcpSection(context, snap);
+          case SettingsSection.diagnostics:
+            return _DiagnosticsSection(controller: widget.controller);
           case SettingsSection.about:
             return _AboutDataSection(controller: widget.controller, snap: snap);
         }

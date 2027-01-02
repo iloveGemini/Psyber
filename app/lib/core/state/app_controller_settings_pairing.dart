@@ -284,10 +284,57 @@ extension AppControllerSettingsPairing on AppController {
     }
   }
 
-  Future<UsageStatsSnapshot?> loadUsageStats({int? days}) async {
+  Future<UsageStatsSnapshot?> loadUsageStats({
+    int? days,
+    String scope = 'chat',
+  }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
-    return _api.getUsageStats(profile, days: days);
+    return _api.getUsageStats(profile, days: days, scope: scope);
+  }
+
+  Future<DiagnosticsSummary?> loadDiagnosticsSummary({int days = 7}) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.fetchDiagnosticsSummary(profile, days: days);
+  }
+
+  Future<DiagnosticsLogsPage?> loadDiagnosticsLogs({
+    String level = 'warn_error',
+    String? module,
+    String? turnId,
+    String? q,
+    int? beforeTs,
+    String? beforeCursor,
+    int limit = 80,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.fetchDiagnosticsLogs(
+      profile,
+      level: level,
+      module: module,
+      turnId: turnId,
+      q: q,
+      beforeTs: beforeTs,
+      beforeCursor: beforeCursor,
+      limit: limit,
+    );
+  }
+
+  Future<DiagnosticsExportResult?> exportDiagnosticsBundle() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.exportDiagnosticsBundle(
+      profile,
+      clientLogs: diagnosticsBuffer.exportSanitizedJson(maxEntries: 200),
+    );
+  }
+
+  Future<DiagnosticsClearResult?> clearDiagnosticsStats(String scope) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.clearDiagnosticsStats(profile, scope);
   }
 
   Future<List<DiscoveredModelView>> loadLlmModels({String? provider}) async {

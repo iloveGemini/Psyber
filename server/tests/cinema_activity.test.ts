@@ -5,6 +5,7 @@ import path from "node:path";
 import { hashBearerToken } from "../src/api/app.ts";
 import { VirtualClock } from "../src/core/clock.ts";
 import { DEFAULT_CINEMA_CONFIG, loadOrCreateConfig, saveConfig } from "../src/core/config.ts";
+import { MemoryLogger } from "../src/core/logger.ts";
 import {
   generateCinemaTurnDigest,
   isCinemaDigestSlotConfigured,
@@ -1395,20 +1396,16 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       },
     };
 
+    const logger = new MemoryLogger({ clock, dataDir });
     const rt = await bootPsyberRuntime({
       dataDir,
       clock,
+      logger,
       chatModel,
       fetchImpl: mockFetch,
       cinemaInProcessBridge: createFakeInProcessBridge({ fetchImpl: mockFetch }),
       startHeartbeatTimer: false,
     });
-
-    const origLog = console.log;
-    const logs: string[] = [];
-    console.log = (...args: unknown[]) => {
-      logs.push(args.map((a) => String(a)).join(" "));
-    };
 
     try {
       const token = "cinema-race-token";
@@ -1456,7 +1453,13 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       const blocked2 = await rt.tickCinemaRelay();
       expect(blocked2.proactiveWake).toBe("blocked");
       expect(blocked2.blockReason).toBe("recent_user_message");
-      const blockLogs = logs.filter((l) => l.includes("cinema proactive wake blocked: recent_user_message"));
+      const blockLogs = logger
+        .getEntries()
+        .filter(
+          (e) =>
+            e.event === "cinema.proactive_wake_blocked" &&
+            e.code === "recent_user_message",
+        );
       expect(blockLogs).toHaveLength(1);
 
       // 3. 冷却期满后，必须能再次主动搭话，绝不误撞 unanswered_cap
@@ -1472,9 +1475,16 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       const capTick = await rt.tickCinemaRelay();
       expect(capTick.proactiveWake).toBe("blocked");
       expect(capTick.blockReason).toBe("unanswered_cap");
-      expect(logs.some((l) => l.includes("cinema proactive wake blocked: unanswered_cap"))).toBe(true);
+      expect(
+        logger
+          .getEntries()
+          .some(
+            (e) =>
+              e.event === "cinema.proactive_wake_blocked" &&
+              e.code === "unanswered_cap",
+          ),
+      ).toBe(true);
     } finally {
-      console.log = origLog;
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
     }

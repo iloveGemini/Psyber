@@ -110,6 +110,7 @@ async function runSingleProbeCall(opts: {
   let stopReason: ChatStopReason | undefined;
   try {
     for await (const chunk of opts.client.stream({
+      purpose: "probe",
       systemPrompt: "You are a concise test responder. Follow the instruction directly.",
       messages: opts.messages,
       tools: [],

@@ -12,6 +12,7 @@ import {
   type PairedDevice,
   type PsyberConfig,
 } from "./config.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "./logger.ts";
 
 const DAILY_BACKUP_RE = /^psyber-(\d{8})\.sqlite$/;
 const CLOUD_SNAPSHOT_RE = /^psyber-core-(\d{8})\.tar\.gz\.enc$/;
@@ -1109,6 +1110,7 @@ async function applyExtractedSnapshot(opts: {
   preserveExistingConfigAuth?: PairedDevice[];
   preserveExistingMemoryMcpTokens?: MemoryMcpToken[];
   nowMs?: number;
+  logger?: RuntimeLogger;
 }): Promise<RestoreSnapshotResult> {
   const { extractDir, manifest, targetDataDir } = opts;
   await fs.mkdir(targetDataDir, { recursive: true });
@@ -1296,7 +1298,16 @@ async function applyExtractedSnapshot(opts: {
         restoredAssetFiles += stats.copiedFiles;
       }
     } catch (err) {
-      console.warn("[psyber] Restore asset backfill failed (core snapshot already applied):", err);
+      const sanitized = sanitizeLogError(err, targetDataDir);
+      (opts.logger ?? noopLogger).warn(
+        "backup",
+        "backup.restore_asset_backfill_failed",
+        "恢复云端附属媒体资源失败（核心快照已成功应用）",
+        {
+          code: sanitized.code ?? sanitized.name,
+          meta: { error: sanitized },
+        },
+      );
     }
   }
 
@@ -1320,6 +1331,7 @@ export async function restoreFromEncryptedSnapshot(opts: {
   preserveExistingConfigAuth?: PairedDevice[];
   preserveExistingMemoryMcpTokens?: MemoryMcpToken[];
   nowMs?: number;
+  logger?: RuntimeLogger;
 }): Promise<RestoreSnapshotResult> {
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-restore-"));
   const extractDir = path.join(workDir, "extract");
@@ -1338,6 +1350,7 @@ export async function restoreFromEncryptedSnapshot(opts: {
       preserveExistingConfigAuth: opts.preserveExistingConfigAuth,
       preserveExistingMemoryMcpTokens: opts.preserveExistingMemoryMcpTokens,
       nowMs: opts.nowMs,
+      logger: opts.logger,
     });
   } finally {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
@@ -1439,6 +1452,7 @@ export async function getPendingRestoreInfo(dataDir: string): Promise<PendingRes
 export async function applyPendingRestore(
   dataDir: string,
   nowMs?: number,
+  logger?: RuntimeLogger,
 ): Promise<RestoreSnapshotResult | null> {
   const pendingRoot = path.join(dataDir, PENDING_RESTORE_DIR_NAME);
   const metaPath = path.join(pendingRoot, PENDING_RESTORE_META_FILE);
@@ -1471,6 +1485,7 @@ export async function applyPendingRestore(
     preserveExistingConfigAuth: devices,
     preserveExistingMemoryMcpTokens: mcpTokens,
     nowMs,
+    logger,
   });
 
   await fs.rm(pendingRoot, { recursive: true, force: true }).catch(() => {});

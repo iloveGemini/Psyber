@@ -1,5 +1,7 @@
 import type { HubConfig } from "../../core/config.ts";
+import { noopLogger, type RuntimeLogger } from "../../core/logger.ts";
 import type { MediaStore } from "../../core/media.ts";
+import type { TelemetryStore } from "../../core/telemetry.ts";
 import { normalizeMatchKey, type HubScreenMeta, type TmdbSearchCandidate } from "./types.ts";
 
 export interface TmdbRequestContext {
@@ -7,6 +9,8 @@ export interface TmdbRequestContext {
   config: HubConfig["tmdb"];
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  logger?: RuntimeLogger;
+  telemetry?: TelemetryStore;
 }
 
 export interface TmdbEnrichedDetails {
@@ -108,15 +112,38 @@ async function fetchTmdbJson(
   try {
     const resp = await doFetch(url, { method: "GET", headers, signal });
     if (!resp.ok) {
+      const logger = ctx.logger ?? noopLogger;
       if (resp.status === 429) {
         const retryRaw = resp.headers.get("retry-after")?.trim() ?? "";
         const retryAfterSec = /^\d+$/.test(retryRaw) ? Number.parseInt(retryRaw, 10) : null;
+        logger.warn("hub", "upstream.rate_limited", "TMDB 上游触发限流（HTTP 429）", {
+          code: "HTTP_429",
+          meta: { upstream: "tmdb", httpStatus: 429 },
+        });
+        ctx.telemetry?.recordRuntimeEvent({
+          category: "upstream",
+          name: "tmdb",
+          status: "rate_limited",
+          code: "HTTP_429",
+          metrics: { httpStatus: 429, retryCount: 0 },
+        });
         const msg =
           retryAfterSec && retryAfterSec > 0
             ? `TMDB HTTP 429（请求过于频繁/限流，建议 ${retryAfterSec}s 后重试）`
             : "TMDB HTTP 429（请求过于频繁/限流）";
         throw new TmdbHttpError(429, msg, retryAfterSec);
       }
+      logger.warn("hub", "upstream.error", `TMDB 上游返回 HTTP ${resp.status}`, {
+        code: `HTTP_${resp.status}`,
+        meta: { upstream: "tmdb", httpStatus: resp.status },
+      });
+      ctx.telemetry?.recordRuntimeEvent({
+        category: "upstream",
+        name: "tmdb",
+        status: "failed",
+        code: `HTTP_${resp.status}`,
+        metrics: { httpStatus: resp.status, retryCount: 0 },
+      });
       throw new TmdbHttpError(resp.status, `TMDB HTTP ${resp.status}`);
     }
     const parsed = (await resp.json()) as unknown;

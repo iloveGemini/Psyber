@@ -1,5 +1,6 @@
 import { ulid } from "../core/ulid.ts";
 import type { AsyncMutex } from "../core/mutex.ts";
+import type { PrefixResetReason } from "../core/telemetry.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
 import { buildContinuityBlock } from "../memory/gist.ts";
 import type { ActiveSessionRecord, EventStore } from "../store/events.ts";
@@ -158,7 +159,7 @@ export class RolloverCoordinator {
           sessionBaselineSnapshot: null,
         };
         this.host.setActiveState(nextState);
-        this.host.contextAssembler.resetStaticPrefixCache();
+        this.host.contextAssembler.resetStaticPrefixCache("bedtime");
         this.deps.events.setActiveSessionState(nextState);
         return true;
       }
@@ -342,7 +343,7 @@ export class RolloverCoordinator {
                 sessionBaselineSnapshot: null,
               };
               this.host.setActiveState(nextState);
-              this.host.contextAssembler.resetStaticPrefixCache();
+              this.host.contextAssembler.resetStaticPrefixCache("bedtime");
               this.deps.events.setActiveSessionState(nextState);
               rolledOver = true;
             } else {
@@ -392,14 +393,15 @@ export class RolloverCoordinator {
     };
     this.host.setActiveState(nextState);
     this.host.setNeedsLegacyContinuity(false);
+    // 保留上游 rollover/bedtime/session_start 已登记的预期重置原因，避免覆盖为无因变化
     this.host.contextAssembler.resetStaticPrefixCache();
     this.deps.events.setActiveSessionState(nextState);
   }
 
-  /** 主动失效当前会话静态前缀缓存（用于关闭记忆 MCP 出差模式后重新读入最新记忆） */
-  invalidateStaticPrefix(): Promise<void> {
+  /** 主动失效当前会话静态前缀缓存（用于配置变更、模型切换或关闭记忆 MCP 出差模式后重新读入最新记忆） */
+  invalidateStaticPrefix(reason: PrefixResetReason = "config_change"): Promise<void> {
     return this.host.turnMutex.runExclusive(async () => {
-      this.host.contextAssembler.resetStaticPrefixCache();
+      this.host.contextAssembler.resetStaticPrefixCache(reason);
       let activeState = this.host.getActiveState();
       let dirty = false;
       if (
@@ -533,13 +535,26 @@ export class RolloverCoordinator {
     };
     this.host.setActiveState(nextState);
     this.deps.events.setActiveSessionState(nextState);
-    this.host.contextAssembler.resetStaticPrefixCache();
+    this.host.contextAssembler.resetStaticPrefixCache(
+      opts.reason === "bedtime" ? "bedtime" : "rollover",
+    );
     this.host.contextAssembler.clearSessionCaches();
     this.host.setLastUsedTokens(0);
     this.host.setNeedsLegacyContinuity(false);
     this.host.setRolloverInProgress(false);
 
     this.deps.onRollover?.(oldSessionId, newSessionId);
+    this.deps.telemetry?.recordRuntimeEvent({
+      category: "job",
+      name: "rollover",
+      status: "ok",
+      sessionId: newSessionId,
+      code: opts.reason,
+      metrics: {
+        trigger: opts.reason,
+        writtenCount: 1,
+      },
+    });
     this.deps.onRolloverStatus?.({
       phase: "done",
       reason: opts.reason,

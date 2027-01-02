@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 
 import '../../features/space/space_models.dart';
 
+export 'diagnostics_models.dart';
+
 part 'models_chat.dart';
 part 'models_settings.dart';
 part 'models_cinema.dart';

@@ -11,6 +11,7 @@ import {
   listChangedMemoryPathsSince,
 } from "../core/git.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import {
   ThinkingBlockAccumulator,
   type ChatMessage,
@@ -67,6 +68,8 @@ export interface ReflectTaskDeps {
   getConfig?: () => PsyberConfig;
   /** 单步瞬时错误（503/429/网络抖动）退避延迟毫秒数组，默认 [3000, 10000, 25000] */
   retryDelaysMs?: number[];
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
 }
 
 export interface ReflectTaskOutcome {
@@ -506,6 +509,7 @@ export async function runMemoryReflectTask(
 
         try {
           for await (const chunk of chatModel.stream({
+            purpose: "reflect",
             systemPrompt,
             messages,
             tools: MEMORY_5_TOOL_DEFINITIONS,
@@ -550,8 +554,21 @@ export async function runMemoryReflectTask(
           isTransientReflectError(attemptError.code, attemptError.message, attemptError.retryable);
         if (canRetry) {
           const waitMs = retryDelays[attempt]!;
-          console.warn(
-            `[reflect] step ${step + 1} 遇到瞬时错误 (${attemptError.code}: ${attemptError.message})，${Math.round(waitMs / 1000)}s 后重试 (${attempt + 1}/${retryDelays.length})...`,
+          (deps.logger ?? noopLogger).warn(
+            "reflect",
+            "llm.retry",
+            "深度反思轮遇到瞬时错误，准备退避重试",
+            {
+              code: attemptError.code,
+              meta: {
+                scope: opts.scope,
+                step: step + 1,
+                attempt: attempt + 1,
+                maxAttempts: retryDelays.length,
+                waitMs,
+                error: sanitizeLogError(attemptError.message, deps.dataDir),
+              },
+            },
           );
           await sleepWithAbort(waitMs, opts.signal);
           continue;
@@ -681,7 +698,7 @@ export interface ReflectGateResult {
  * - 若判定需要反思（shouldReflect=true），游标留待实际写入提交成功后再推进。
  */
 export async function evaluateReflectGate(
-  deps: Pick<ReflectTaskDeps, "db" | "dataDir" | "clock" | "decisionClient">,
+  deps: Pick<ReflectTaskDeps, "db" | "dataDir" | "clock" | "decisionClient" | "logger">,
   opts: {
     scope: ReflectScope;
     targetDay?: string;
@@ -781,7 +798,16 @@ export async function evaluateReflectGate(
         ? opts.radarHint
         : opts.prepareRadarHint
           ? await opts.prepareRadarHint(substantivePaths).catch((err) => {
-              console.warn(`[psyber] reflect(${opts.scope}) radar pre-scan failed, continuing gate:`, err);
+              const s = sanitizeLogError(err, dataDir);
+              (deps.logger ?? noopLogger).warn(
+                "reflect",
+                "radar.failed_skipped",
+                "反思门控前置雷达扫描失败，继续执行门控判定",
+                {
+                  code: s.code ?? s.name,
+                  meta: { scope: opts.scope, error: s },
+                },
+              );
               return null;
             })
           : null;
@@ -818,6 +844,7 @@ export async function evaluateReflectGate(
 
     try {
       const decisionRes = await decisionClient.decide({
+        purpose: "reflect",
         input: sections.join("\n\n"),
         questions,
         signal: opts.signal,
@@ -855,7 +882,16 @@ export async function evaluateReflectGate(
         };
       }
     } catch (err) {
-      console.warn(`[psyber] reflect(${opts.scope}) decision gate failed, skipping reflect:`, err);
+      const s = sanitizeLogError(err, dataDir);
+      (deps.logger ?? noopLogger).warn(
+        "reflect",
+        "recall.decision_error",
+        "反思决策门控异常，本次跳过反思",
+        {
+          code: s.code ?? s.name,
+          meta: { scope: opts.scope, error: s },
+        },
+      );
       return {
         shouldReflect: false,
         skipReason: `decision_error: ${(err as Error).message}`,
@@ -936,6 +972,7 @@ export async function evaluateAndRunReflect(
               lessonUnreadBackoffMin: deps.getConfig?.()?.recall?.lessons?.unreadBackoffMin,
               includeOpenBoardInBlock: true,
               signal: opts.signal,
+              logger: deps.logger,
             });
             return weeklyRadarRes.reflectGateHint;
           },
@@ -984,6 +1021,7 @@ export async function evaluateAndRunReflect(
       lessonUnreadBackoffMin: deps.getConfig?.()?.recall?.lessons?.unreadBackoffMin,
       includeOpenBoardInBlock: true,
       signal: opts.signal,
+      logger: deps.logger,
     });
   }
 

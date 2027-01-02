@@ -10,6 +10,8 @@
  */
 
 import type { HubOpenListConfig } from "../../core/config.ts";
+import { noopLogger, type RuntimeLogger } from "../../core/logger.ts";
+import type { TelemetryStore } from "../../core/telemetry.ts";
 import { HubError } from "./types.ts";
 
 export interface OpenListCredentials {
@@ -22,6 +24,8 @@ export interface OpenListRequestContext {
   credentials?: OpenListCredentials;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  logger?: RuntimeLogger;
+  telemetry?: TelemetryStore;
 }
 
 export interface OpenListRawEntry {
@@ -762,6 +766,17 @@ export class OpenListClient {
           parsed?.code === 429 ||
           /rate[\s_-]*limit|too\s+many\s+requests|频繁|限流|退避|backoff/i.test(msg);
         if (isRateLimited) {
+          (ctx.logger ?? noopLogger).warn("hub", "upstream.rate_limited", "OpenList 上游触发限流（429）", {
+            code: "OPENLIST_RATE_LIMITED",
+            meta: { upstream: "openlist", httpStatus: 429 },
+          });
+          ctx.telemetry?.recordRuntimeEvent({
+            category: "upstream",
+            name: "openlist",
+            status: "rate_limited",
+            code: "OPENLIST_RATE_LIMITED",
+            metrics: { httpStatus: 429, retryCount: 0 },
+          });
           const retryRaw = resp.headers.get("retry-after")?.trim() ?? "";
           const retrySec = /^\d+$/.test(retryRaw) ? Number.parseInt(retryRaw, 10) : null;
           const hint =
@@ -778,6 +793,19 @@ export class OpenListClient {
             : parsed?.code === 404 || resp.status === 404
               ? 404
               : 502;
+        if (status >= 500 || resp.status >= 500) {
+          (ctx.logger ?? noopLogger).warn("hub", "upstream.error", `OpenList 上游返回错误（HTTP ${resp.status}）`, {
+            code: "OPENLIST_API_ERROR",
+            meta: { upstream: "openlist", httpStatus: resp.status },
+          });
+          ctx.telemetry?.recordRuntimeEvent({
+            category: "upstream",
+            name: "openlist",
+            status: "failed",
+            code: "OPENLIST_API_ERROR",
+            metrics: { httpStatus: resp.status, retryCount: 0 },
+          });
+        }
         throw new HubError("OPENLIST_API_ERROR", `OpenList 返回错误：${msg}`, status);
       }
       return { retry: false, data: parsed.data as T };

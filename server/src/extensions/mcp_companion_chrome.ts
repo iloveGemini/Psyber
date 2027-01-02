@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { McpCompanionChromeConfig } from "../core/config.ts";
+import { noopLogger, type RuntimeLogger } from "../core/logger.ts";
 
 export const DEFAULT_COMPANION_CHROME_IDLE_CLOSE_MS = 180_000;
 export const MIN_COMPANION_CHROME_IDLE_CLOSE_MS = 10_000;
@@ -44,6 +45,8 @@ export interface CompanionChromeDeps {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** 仅测试用：覆写空闲关闭毫秒数，绕过 10s 下限以加速单测 */
   idleCloseMsOverride?: number;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
 }
 
 export function clampCompanionIdleCloseMs(raw?: number): number {
@@ -354,8 +357,14 @@ export class IsolatedChromeCompanion implements CompanionChromeController {
     const executablePath = await resolveExec(this.cfg.executablePath);
     if (isStale()) return { coldStarted: false, managed: false };
     if (!executablePath) {
-      console.warn(
-        `[psyber][mcp] companion Chrome for "${this.serverId}" not found; continuing without auto-launch`,
+      (this.deps.logger ?? noopLogger).warn(
+        "mcp",
+        "mcp.degraded",
+        "未找到伴生隔离 Chrome 可执行文件，跳过自动拉起",
+        {
+          code: "COMPANION_CHROME_NOT_FOUND",
+          meta: { serverId: this.serverId },
+        },
       );
       return { coldStarted: false, managed: false };
     }

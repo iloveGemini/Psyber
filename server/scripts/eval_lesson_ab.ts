@@ -79,6 +79,7 @@ async function main() {
   const runOnce = async (userContent: string): Promise<string> => {
     let text = "";
     for await (const chunk of chatClient.stream({
+      purpose: "chat",
       systemPrompt: basePrompt.body,
       messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
       tools: [],

@@ -3,6 +3,8 @@ import {
   DEFAULT_NOTIFICATIONS_CONFIG,
   type PsyberConfig,
 } from "../core/config.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
+import type { TelemetryStore } from "../core/telemetry.ts";
 
 export interface NotificationPayload {
   kind: "wake" | "door_updated" | "approval_required" | "ask_user_required" | "hub_note" | "test";
@@ -29,6 +31,10 @@ export interface NotificationHubDeps {
   desktopSender?: (payload: NotificationPayload) => Promise<void>;
   /** 可注入 fetch 实现，测试环境 100% 离线阻断外网 */
   fetchImpl?: typeof fetch;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
+  /** 可选派生统计存储（记录 notification 投递与抑制原因） */
+  telemetry?: TelemetryStore;
 }
 
 const CHANNEL_TIMEOUT_MS = 5000;
@@ -86,12 +92,40 @@ export class NotificationHub {
     },
   ): Promise<NotificationDispatchResult> {
     const cfg = this.deps.getConfig();
+    const logger = this.deps.logger ?? noopLogger;
+    const telemetry = this.deps.telemetry;
     if (!opts?.bypassSuppression) {
       if (this.deps.hasActiveForegroundClient()) {
+        logger.info("notify", "notify.suppressed", "离线通知因前台在线被抑制", {
+          code: "foreground_active",
+          turnId: payload.turnId,
+          meta: { kind: payload.kind, suppressedReason: "foreground_active" },
+        });
+        telemetry?.recordRuntimeEvent({
+          category: "notification",
+          name: payload.kind,
+          status: "suppressed",
+          turnId: payload.turnId,
+          code: "foreground_active",
+          metrics: { sentChannels: [], failedChannels: [], suppressedReason: "foreground_active" },
+        });
         return { suppressedReason: "foreground_active", sentChannels: [], failedChannels: [] };
       }
 
       if ((payload.kind === "wake" || payload.kind === "hub_note") && cfg.userStatus?.undisturbed) {
+        logger.info("notify", "notify.suppressed", "离线通知因用户勿扰模式被抑制", {
+          code: "user_undisturbed",
+          turnId: payload.turnId,
+          meta: { kind: payload.kind, suppressedReason: "user_undisturbed" },
+        });
+        telemetry?.recordRuntimeEvent({
+          category: "notification",
+          name: payload.kind,
+          status: "suppressed",
+          turnId: payload.turnId,
+          code: "user_undisturbed",
+          metrics: { sentChannels: [], failedChannels: [], suppressedReason: "user_undisturbed" },
+        });
         return { suppressedReason: "user_undisturbed", sentChannels: [], failedChannels: [] };
       }
 
@@ -100,6 +134,19 @@ export class NotificationHub {
         !opts?.bypassSleepWindow &&
         this.deps.isInSleepWindow?.()
       ) {
+        logger.info("notify", "notify.suppressed", "离线通知因睡眠静默窗被抑制", {
+          code: "sleep_window",
+          turnId: payload.turnId,
+          meta: { kind: payload.kind, suppressedReason: "sleep_window" },
+        });
+        telemetry?.recordRuntimeEvent({
+          category: "notification",
+          name: payload.kind,
+          status: "suppressed",
+          turnId: payload.turnId,
+          code: "sleep_window",
+          metrics: { sentChannels: [], failedChannels: [], suppressedReason: "sleep_window" },
+        });
         return { suppressedReason: "sleep_window", sentChannels: [], failedChannels: [] };
       }
     }
@@ -220,21 +267,65 @@ export class NotificationHub {
           : tasks;
 
     if (filteredTasks.length === 0) {
+      logger.info("notify", "notify.suppressed", "离线通知未发送（无可用投递通道）", {
+        code: "no_channels",
+        turnId: payload.turnId,
+        meta: { kind: payload.kind, suppressedReason: "no_channels" },
+      });
+      telemetry?.recordRuntimeEvent({
+        category: "notification",
+        name: payload.kind,
+        status: "suppressed",
+        turnId: payload.turnId,
+        code: "no_channels",
+        metrics: { sentChannels: [], failedChannels: [], suppressedReason: "no_channels" },
+      });
       return { suppressedReason: "no_channels", sentChannels: [], failedChannels: [] };
     }
 
+    const dispatchStartMs = this.deps.clock.now();
     const settled = await Promise.allSettled(
       filteredTasks.map((t) => runWithTimeout(t.run, CHANNEL_TIMEOUT_MS)),
     );
 
     const sentChannels: string[] = [];
     const failedChannels: string[] = [];
+    const failedDetails: Array<{ channel: string; error: ReturnType<typeof sanitizeLogError> }> = [];
     settled.forEach((res, idx) => {
+      const ch = filteredTasks[idx]!.channel;
       if (res.status === "fulfilled") {
-        sentChannels.push(filteredTasks[idx]!.channel);
+        sentChannels.push(ch);
       } else {
-        failedChannels.push(filteredTasks[idx]!.channel);
+        failedChannels.push(ch);
+        failedDetails.push({ channel: ch, error: sanitizeLogError(res.reason) });
       }
+    });
+
+    if (failedChannels.length > 0) {
+      logger.warn("notify", "notify.failed", "部分或全部离线通知通道投递失败", {
+        code: failedDetails[0]?.error.code ?? "CHANNEL_ERROR",
+        turnId: payload.turnId,
+        meta: {
+          kind: payload.kind,
+          sentChannels,
+          failedChannels,
+          errors: failedDetails,
+        },
+      });
+    }
+
+    telemetry?.recordRuntimeEvent({
+      category: "notification",
+      name: payload.kind,
+      status: failedChannels.length > 0 ? (sentChannels.length > 0 ? "degraded" : "failed") : "ok",
+      durationMs: Math.max(0, this.deps.clock.now() - dispatchStartMs),
+      turnId: payload.turnId,
+      code: failedChannels.length > 0 ? (failedDetails[0]?.error.code ?? "CHANNEL_ERROR") : undefined,
+      metrics: {
+        sentChannels,
+        failedChannels,
+        suppressedReason: null,
+      },
     });
 
     return { sentChannels, failedChannels };

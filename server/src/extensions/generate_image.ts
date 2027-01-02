@@ -189,12 +189,14 @@ export function registerGenerateImageTool(
       let genRes;
       try {
         genRes = await imageGen.generate({
+          purpose: "image_gen",
           prompt,
           aspectRatio,
           imageSize,
           background,
           ...(referenceImages.length > 0 ? { referenceImages } : {}),
           signal: ctx.signal,
+          trace: { turnId: ctx.turnId, sessionId: ctx.sessionId },
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

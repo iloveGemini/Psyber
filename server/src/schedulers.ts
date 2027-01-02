@@ -17,9 +17,11 @@ import {
   type PsyberConfig,
 } from "./core/config.ts";
 import { loadCredentials } from "./core/credentials.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "./core/logger.ts";
 import { runMediaCleanup, type MediaCleanupResult } from "./core/media_cleanup.ts";
 import { AsyncMutex } from "./core/mutex.ts";
 import { stripFrontmatter } from "./core/prompts.ts";
+import type { TelemetryStore } from "./core/telemetry.ts";
 import { ulid } from "./core/ulid.ts";
 import type { DirectEngine, RolloverReason } from "./engine/direct.ts";
 import {
@@ -147,6 +149,10 @@ export interface RuntimeSchedulersDeps {
   isStopped: () => boolean;
   shutdownSignal: AbortSignal;
   getEngine: () => DirectEngine | null;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
+  /** 可选派生统计存储（记录后台作业与执行滚动清理） */
+  telemetry?: TelemetryStore;
 }
 
 export interface RuntimeSchedulers {
@@ -224,7 +230,10 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     isStopped,
     shutdownSignal,
     getEngine,
+    logger: injectedLogger,
+    telemetry,
   } = deps;
+  const logger: RuntimeLogger = injectedLogger ?? noopLogger;
 
   // 运行时作息与异步队列状态
   let lastBedtimeNightDate = events.getBedtimeNightDate();
@@ -398,12 +407,34 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
   const triggerBackup = async (): Promise<string | null> => {
     if (isStopped()) return null;
     let localPath: string | null = null;
+    const localStartMs = clock.now();
     try {
       localPath = await performSqliteBackup(db, dataDir, clock);
+      telemetry?.recordRuntimeEvent({
+        category: "job",
+        name: "backup_local",
+        status: localPath ? "ok" : "skipped",
+        durationMs: Math.max(0, clock.now() - localStartMs),
+        metrics: { trigger: "scheduled", writtenCount: localPath ? 1 : 0 },
+      });
     } catch (err) {
-      console.error("[psyber] SQLite VACUUM INTO backup failed:", err);
+      const s = sanitizeLogError(err, dataDir);
+      logger.error("backup", "backup.local_failed", "SQLite 本地热备（VACUUM INTO）失败", {
+        code: s.code ?? s.name,
+        meta: { error: s },
+      });
+      telemetry?.recordRuntimeEvent({
+        category: "job",
+        name: "backup_local",
+        status: "failed",
+        durationMs: Math.max(0, clock.now() - localStartMs),
+        code: s.code ?? s.name,
+        summary: s.summary,
+        metrics: { trigger: "scheduled" },
+      });
     }
     if (!isStopped() && config.backup?.cloud?.enabled) {
+      const cloudStartMs = clock.now();
       try {
         const creds = await loadCredentials(dataDir);
         const passphrase = creds.backupPassphrase ?? "";
@@ -413,7 +444,17 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
             at: clock.now(),
             error: "未配置备份加密口令，已跳过自动云端备份",
           };
-          console.warn("[psyber] Cloud backup skipped: backupPassphrase not configured");
+          logger.warn("backup", "backup.cloud_skipped", "云端备份已跳过（未配置加密口令）", {
+            code: "NO_PASSPHRASE",
+          });
+          telemetry?.recordRuntimeEvent({
+            category: "job",
+            name: "backup_cloud",
+            status: "skipped",
+            durationMs: Math.max(0, clock.now() - cloudStartMs),
+            code: "NO_PASSPHRASE",
+            metrics: { trigger: "scheduled" },
+          });
         } else {
           const cloudRes = await performCloudBackup({
             db,
@@ -430,12 +471,35 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
               snapshotBytes: cloudRes.snapshotBytes,
               copiedAssets: cloudRes.assets.copiedFiles,
             };
+            telemetry?.recordRuntimeEvent({
+              category: "job",
+              name: "backup_cloud",
+              status: cloudRes.ok ? "ok" : "failed",
+              durationMs: Math.max(0, clock.now() - cloudStartMs),
+              metrics: {
+                trigger: "scheduled",
+                writtenCount: cloudRes.assets.copiedFiles,
+              },
+            });
           }
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         lastCloudBackupRun = { ok: false, at: clock.now(), error: msg };
-        console.warn("[psyber] Cloud backup failed (local backup unaffected):", msg);
+        const s = sanitizeLogError(err, dataDir);
+        logger.warn("backup", "backup.cloud_failed", "云端备份失败（不影响本地热备）", {
+          code: s.code ?? s.name,
+          meta: { error: s },
+        });
+        telemetry?.recordRuntimeEvent({
+          category: "job",
+          name: "backup_cloud",
+          status: "failed",
+          durationMs: Math.max(0, clock.now() - cloudStartMs),
+          code: s.code ?? s.name,
+          summary: s.summary,
+          metrics: { trigger: "scheduled" },
+        });
       }
     }
     return localPath;
@@ -443,10 +507,37 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
 
   const triggerMediaCleanup = async (): Promise<MediaCleanupResult | null> => {
     if (isStopped()) return null;
+    const startMs = clock.now();
     try {
-      return await runMediaCleanup({ db, dataDir, clock, config });
+      const res = await runMediaCleanup({ db, dataDir, clock, config, logger });
+      telemetry?.recordRuntimeEvent({
+        category: "job",
+        name: "media_cleanup",
+        status: res.enabled ? "ok" : "skipped",
+        durationMs: Math.max(0, clock.now() - startMs),
+        metrics: {
+          trigger: "scheduled",
+          processedCount: res.scannedCount,
+          writtenCount: res.deletedCount,
+          skippedCount: res.skippedActiveSessionCount,
+        },
+      });
+      return res;
     } catch (err) {
-      console.warn("[psyber] media cleanup failed:", err);
+      const s = sanitizeLogError(err, dataDir);
+      logger.warn("media", "media.cleanup_failed", "媒体仓定时清理失败，已跳过本次清理", {
+        code: s.code ?? s.name,
+        meta: { error: s },
+      });
+      telemetry?.recordRuntimeEvent({
+        category: "job",
+        name: "media_cleanup",
+        status: "failed",
+        durationMs: Math.max(0, clock.now() - startMs),
+        code: s.code ?? s.name,
+        summary: s.summary,
+        metrics: { trigger: "scheduled" },
+      });
       return null;
     }
   };
@@ -466,6 +557,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     await tidyMutex.runExclusive(async () => {
       if (isStopped()) return;
       // 换段之后独立异步跑日/周反思与热备，不阻塞新段聊天也不受旧段尾部干扰
+      const reflectStartMs = clock.now();
       const reflectRes = await maybeRunReflectAfterBedtime(
         {
           db,
@@ -479,9 +571,28 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
           embedding: embeddingClient,
           getConfig: () => config,
           ...(tidyRetryDelaysMs !== undefined ? { retryDelaysMs: tidyRetryDelaysMs } : {}),
+          logger,
         },
         { targetDay: targetNight },
       );
+      const reflectOutcomes = [reflectRes.daily, ...(reflectRes.weekly ? [reflectRes.weekly] : [])];
+      const reflectDurationMs = Math.max(0, clock.now() - reflectStartMs);
+      for (const ro of reflectOutcomes) {
+        const roErr = !ro.ok ? sanitizeLogError(ro.error, dataDir) : null;
+        telemetry?.recordRuntimeEvent({
+          category: "job",
+          name: "reflect",
+          status: !ro.ok ? "failed" : ro.triggered ? "ok" : "skipped",
+          durationMs: reflectDurationMs,
+          code: ro.skipReason ?? (roErr ? (roErr.code ?? "REFLECT_ERROR") : undefined),
+          summary: roErr ? `反思任务失败（${roErr.code ?? roErr.name}）` : undefined,
+          metrics: {
+            trigger: "bedtime",
+            writtenCount: ro.touchedMemoryPaths.length,
+            skippedCount: ro.triggered ? 0 : 1,
+          },
+        });
+      }
       const reflectTouched = [
         ...reflectRes.daily.touchedMemoryPaths,
         ...(reflectRes.weekly?.touchedMemoryPaths ?? []),
@@ -493,9 +604,10 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
         const identity = await readIdentityProfile(dataDir, clock.now(), config.timezone);
         sse.emit("identity.updated", { ...identity });
       }
-      // Spec 05 §4.1：bedtime 睡前整理与反思完成后自动触发一次 VACUUM INTO 本地日原子热备与媒体仓引用感知清理
+      // Spec 05 §4.1：bedtime 睡前整理与反思完成后自动触发一次 VACUUM INTO 本地日原子热备与媒体仓引用感知清理，并执行派生统计滚动清理
       await triggerBackup();
       await triggerMediaCleanup();
+      telemetry?.pruneNow();
     });
   };
 
@@ -516,6 +628,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
       reason: ctx.reason,
       sessionId: ctx.oldSessionId,
     });
+    const wrapStartMs = clock.now();
     const outcome = await tidyMutex.runExclusive(async () => {
       if (isStopped()) return null;
       return runMemoryTidyTask(
@@ -531,6 +644,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
           ...(reviewModel ? { reviewModel } : {}),
           getConfig: () => config,
           ...(tidyRetryDelaysMs !== undefined ? { retryDelaysMs: tidyRetryDelaysMs } : {}),
+          logger,
         },
         {
           taskType: "daily_wrapup",
@@ -541,6 +655,42 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
         },
       );
     });
+    if (outcome) {
+      const outcomeErr = !outcome.ok ? sanitizeLogError(outcome.error, dataDir) : null;
+      telemetry?.recordRuntimeEvent({
+        category: "job",
+        name: "tidy",
+        status: !outcome.ok ? "failed" : outcome.deferred ? "skipped" : "ok",
+        durationMs: Math.max(0, clock.now() - wrapStartMs),
+        sessionId: ctx.oldSessionId,
+        code: outcome.deferred ? "DEFERRED" : outcomeErr ? (outcomeErr.code ?? "TIDY_ERROR") : undefined,
+        summary: outcomeErr ? `记忆整理失败（${outcomeErr.code ?? outcomeErr.name}）` : undefined,
+        metrics: {
+          trigger: ctx.reason,
+          processedCount: outcome.processedEvents,
+          writtenCount: outcome.touchedMemoryPaths.length,
+        },
+      });
+      if (outcome.review) {
+        telemetry?.recordRuntimeEvent({
+          category: "job",
+          name: "review",
+          status:
+            outcome.review.status === "skipped"
+              ? "skipped"
+              : outcome.review.status === "unparsed"
+                ? "degraded"
+                : "ok",
+          code: outcome.review.reason ?? outcome.review.status,
+          metrics: {
+            trigger: "tidy",
+            processedCount: outcome.review.rawIssuesCount,
+            writtenCount: outcome.review.fixed,
+            skippedCount: outcome.review.rejected,
+          },
+        });
+      }
+    }
     if (!outcome) {
       sse.emit("turn.tidy", {
         phase: "error",
@@ -599,6 +749,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
       let coldBedtimeDigestedEventId: string | null | undefined;
       let shouldRolloverAfterCold = false;
       let finalOutcome: TidyTaskOutcome | null = null;
+      const jobStartMs = clock.now();
 
       try {
         if (isStopped()) return null;
@@ -642,6 +793,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
                     ...(taskType === "bedtime" && embeddingClient ? { embedding: embeddingClient } : {}),
                     getConfig: () => config,
                     ...(tidyRetryDelaysMs !== undefined ? { retryDelaysMs: tidyRetryDelaysMs } : {}),
+                    logger,
                   },
                   { taskType, nightDate: resolvedLogicalNight, maxSeq, hotSession, signal },
                 );
@@ -740,6 +892,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
                 ...(taskType === "bedtime" && embeddingClient ? { embedding: embeddingClient } : {}),
                 getConfig: () => config,
                 ...(tidyRetryDelaysMs !== undefined ? { retryDelaysMs: tidyRetryDelaysMs } : {}),
+                logger,
               },
               {
                 taskType,
@@ -781,6 +934,49 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
           }
         }
       } finally {
+        if (finalOutcome) {
+          const finalErr = !finalOutcome.ok ? sanitizeLogError(finalOutcome.error, dataDir) : null;
+          telemetry?.recordRuntimeEvent({
+            category: "job",
+            name: "tidy",
+            status: !finalOutcome.ok
+              ? "failed"
+              : finalOutcome.deferred
+                ? "skipped"
+                : "ok",
+            durationMs: Math.max(0, clock.now() - jobStartMs),
+            code: finalOutcome.deferred
+              ? "DEFERRED"
+              : finalErr
+                ? (finalErr.code ?? "TIDY_ERROR")
+                : undefined,
+            summary: finalErr ? `记忆整理失败（${finalErr.code ?? finalErr.name}）` : undefined,
+            metrics: {
+              trigger: reason,
+              processedCount: finalOutcome.processedEvents,
+              writtenCount: finalOutcome.touchedMemoryPaths.length,
+            },
+          });
+          if (finalOutcome.review) {
+            telemetry?.recordRuntimeEvent({
+              category: "job",
+              name: "review",
+              status:
+                finalOutcome.review.status === "skipped"
+                  ? "skipped"
+                  : finalOutcome.review.status === "unparsed"
+                    ? "degraded"
+                    : "ok",
+              code: finalOutcome.review.reason ?? finalOutcome.review.status,
+              metrics: {
+                trigger: reason,
+                processedCount: finalOutcome.review.rawIssuesCount,
+                writtenCount: finalOutcome.review.fixed,
+                skippedCount: finalOutcome.review.rejected,
+              },
+            });
+          }
+        }
         if (taskType === "daily_wrapup") {
           dailyWrapupQueued = false;
         } else {
@@ -1031,10 +1227,11 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
         );
         onScheduleUpdated();
       } else if (notifRes.failedChannels.length > 0) {
-        console.warn(
-          "[psyber] wake notification channel(s) failed, queuing retry:",
-          notifRes.failedChannels.join(", "),
-        );
+        logger.warn("notify", "notify.failed", "主动唤醒通知部分通道投递失败，已排入重试队列", {
+          turnId: wakeRes.turnId,
+          code: "CHANNEL_ERROR",
+          meta: { failedChannels: notifRes.failedChannels },
+        });
         const queuedAt = clock.now();
         scheduleStore.enqueuePendingNotification(
           {
@@ -1271,10 +1468,10 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
             nowMs,
           );
         } else {
-          console.warn(
-            "[psyber] wake notification retry exhausted on channels:",
-            res.failedChannels.join(", "),
-          );
+          logger.warn("notify", "notify.failed", "主动唤醒通知通道重试次数已耗尽，已放弃", {
+            code: "RETRY_EXHAUSTED",
+            meta: { failedChannels: res.failedChannels },
+          });
           scheduleStore.removePendingNotification(latest.id);
         }
         mutated = true;
@@ -1626,7 +1823,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
       : [];
     const perceptionCfg = perception.getConfig();
     if (perceptionCfg.enabled && perceptionCfg.ambient.enabled) {
-      const calendarOverrides = loadCalendarOverridesSync(dataDir);
+      const calendarOverrides = loadCalendarOverridesSync(dataDir, logger);
       const ambientDates = buildAmbientPulseDates(
         params.today,
         perceptionCfg.ambient.region,
@@ -1820,6 +2017,9 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     heartbeatInFlight = true;
     alarmBackoffMinMs = 0;
     try {
+      // 24h 独立兜底清理检查（不依赖 bedtime 是否开启）
+      telemetry?.pruneIfNeeded();
+
       const nowMs = clock.now();
       await ensureCoolingOffFresh(nowMs);
       const today = localDay(nowMs, config.timezone);
@@ -2298,7 +2498,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
         }
         if (pulseCfg.mode === "shadow") {
           if (solRes.action !== "blocked") {
-            await appendPulseLog(dataDir, solRes.logEntry, pulseCfg.logEnabled);
+            await appendPulseLog(dataDir, solRes.logEntry, pulseCfg.logEnabled, logger);
           }
           return null;
         }
@@ -2322,11 +2522,12 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
             dataDir,
             { ...solRes.logEntry, outcome },
             pulseCfg.logEnabled,
+            logger,
           );
           return { action: "proactive", reason: solRes.wakeReason };
         }
         if (solRes.action !== "blocked") {
-          await appendPulseLog(dataDir, solRes.logEntry, pulseCfg.logEnabled);
+          await appendPulseLog(dataDir, solRes.logEntry, pulseCfg.logEnabled, logger);
         }
         return null;
       };
@@ -2380,10 +2581,25 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
 
       if (pulseCfg.mode === "shadow") {
         if (pulseRes.action === "fallback") {
-          console.warn("[psyber] pulse wake gate fallback (shadow):", pulseRes.fallbackReason);
+          const rawReason = pulseRes.fallbackReason ?? "";
+          const code = rawReason.startsWith("decision_unconfigured")
+            ? "DECISION_UNCONFIGURED"
+            : /timeout|abort/i.test(rawReason)
+              ? "TIMEOUT"
+              : rawReason.startsWith("decision_error")
+                ? "DECISION_ERROR"
+                : "PULSE_FALLBACK";
+          logger.warn("pulse", "pulse.gate_fallback", "脉冲唤醒门控降级（shadow 模式）", {
+            code,
+            meta: {
+              mode: "shadow",
+              reasonCode: code,
+              ...(rawReason ? { error: sanitizeLogError(rawReason, dataDir) } : {}),
+            },
+          });
         }
         if (pulseRes.action !== "blocked") {
-          await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled);
+          await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled, logger);
         }
         await trySolitudeTrack(snapshotInput);
         return await runCircadianProactiveFallback();
@@ -2408,18 +2624,34 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
           dataDir,
           { ...pulseRes.logEntry, outcome },
           pulseCfg.logEnabled,
+          logger,
         );
         return { action: "proactive", reason: pulseRes.wakeReason };
       }
 
       if (pulseRes.action === "fallback") {
-        console.warn("[psyber] pulse wake gate fallback:", pulseRes.fallbackReason);
-        await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled);
+        const rawReason = pulseRes.fallbackReason ?? "";
+        const code = rawReason.startsWith("decision_unconfigured")
+          ? "DECISION_UNCONFIGURED"
+          : /timeout|abort/i.test(rawReason)
+            ? "TIMEOUT"
+            : rawReason.startsWith("decision_error")
+              ? "DECISION_ERROR"
+              : "PULSE_FALLBACK";
+        logger.warn("pulse", "pulse.gate_fallback", "脉冲唤醒门控降级，回退作息主动判定", {
+          code,
+          meta: {
+            mode: "active",
+            reasonCode: code,
+            ...(rawReason ? { error: sanitizeLogError(rawReason, dataDir) } : {}),
+          },
+        });
+        await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled, logger);
         return await runCircadianProactiveFallback();
       }
 
       if (pulseRes.action !== "blocked") {
-        await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled);
+        await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled, logger);
       }
       const solDecision = await trySolitudeTrack(snapshotInput);
       if (solDecision) return solDecision;
@@ -2470,7 +2702,21 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     }
     cinemaRelayInFlight = true;
     try {
+      const relayStartMs = clock.now();
       const harvested = await cinema.harvestRelayIfNeeded();
+      if (harvested.action === "harvested") {
+        telemetry?.recordRuntimeEvent({
+          category: "job",
+          name: "cinema_relay",
+          status: "ok",
+          durationMs: Math.max(0, clock.now() - relayStartMs),
+          metrics: {
+            trigger: "poll",
+            processedCount: 1,
+            writtenCount: 1,
+          },
+        });
+      }
       const relayStats = cinema.getRelayStats();
       const hasPendingUnseenBacklog =
         harvested.action === "below_threshold" &&
@@ -2532,9 +2778,14 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
         const blockLogKey = `${active?.id ?? "-"}:${blockReason}:${targetWatermarkSeq}`;
         if (blockLogKey !== lastCinemaBlockLogKey) {
           lastCinemaBlockLogKey = blockLogKey;
-          console.log(
-            `[psyber] cinema proactive wake blocked: ${blockReason} (progress=${harvested.progress || "-"}, relaySegments=${relayStats.segmentsCount}, unanswered=${consecutiveUnansweredCinemaWakes})`,
-          );
+          logger.info("cinema", "cinema.proactive_wake_blocked", "观影伴看主动搭话已被拦截", {
+            code: blockReason,
+            meta: {
+              blockReason,
+              relaySegments: relayStats.segmentsCount,
+              unanswered: consecutiveUnansweredCinemaWakes,
+            },
+          });
         }
         return { relay: harvested, proactiveWake: "blocked", blockReason };
       }
@@ -2614,7 +2865,11 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     cinemaRelayTimer = setInterval(() => {
       if (!cinema.getActiveSession()) return;
       void tickCinemaRelay().catch((err) => {
-        console.error("[psyber] Cinema relay tick error:", err);
+        const s = sanitizeLogError(err, dataDir);
+        logger.error("cinema", "cinema.relay_tick_failed", "观影伴看接力巡检异常", {
+          code: s.code ?? s.name,
+          meta: { error: s },
+        });
       });
     }, intervalMs);
     cinemaRelayTimer.unref?.();
@@ -2656,7 +2911,11 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
       alarmTimer = null;
       void tickHeartbeat()
         .catch((err) => {
-          console.error("[psyber] Schedule tick error:", err);
+          const s = sanitizeLogError(err, dataDir);
+          logger.error("mood", "mood.schedule_tick_failed", "自主日程定时器执行异常", {
+            code: s.code ?? s.name,
+            meta: { error: s },
+          });
         })
         .finally(() => {
           rescheduleAlarmTimer();
@@ -2711,7 +2970,11 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     const intervalMs = Math.max(60_000, intervalMin * 60_000);
     heartbeatTimer = setInterval(() => {
       void tickHeartbeat().catch((err) => {
-        console.error("[psyber] Heartbeat tick error:", err);
+        const s = sanitizeLogError(err, dataDir);
+        logger.error("mood", "mood.heartbeat_tick_failed", "作息心跳定时器执行异常", {
+          code: s.code ?? s.name,
+          meta: { error: s },
+        });
       });
     }, intervalMs);
   };
@@ -2759,7 +3022,11 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
     if (cinema.getActiveSession()) {
       void trackBackground(
         cinema.recoverOnBoot(shutdownSignal).catch((err) => {
-          console.error("[psyber] Cinema recovery after MCP exit failed:", err);
+          const s = sanitizeLogError(err, dataDir);
+          logger.error("cinema", "cinema.recovery_failed", "退出 MCP 出差模式后恢复伴看会话失败", {
+            code: s.code ?? s.name,
+            meta: { error: s },
+          });
         }),
       );
     }
@@ -2767,13 +3034,23 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
 
   const startBootTasks = async (): Promise<void> => {
     await ensureCoolingOffFresh();
+    // 启动阶段异步检查 24h 派生统计兜底清理（不阻塞主服务就绪）
+    if (telemetry) {
+      queueMicrotask(() => {
+        if (!isStopped()) telemetry.pruneIfNeeded();
+      });
+    }
     rescheduleHeartbeatTimer();
 
     // 启动时若库里仍有未结束的活跃伴看会话，异步自动拉起/重连本地采集服务（不阻塞 HTTP 启动，出差模式与告别态跳过）
     if (!isMemoryMcpActive() && !isDeparted() && cinema.getActiveSession()) {
       void trackBackground(
         cinema.recoverOnBoot(shutdownSignal).catch((err) => {
-          console.error("[psyber] Cinema boot recovery failed:", err);
+          const s = sanitizeLogError(err, dataDir);
+          logger.error("cinema", "cinema.boot_recovery_failed", "启动恢复未结束伴看会话失败", {
+            code: s.code ?? s.name,
+            meta: { error: s },
+          });
         }),
       );
     }
@@ -2806,6 +3083,7 @@ export function createRuntimeSchedulers(deps: RuntimeSchedulersDeps): RuntimeSch
           decisionClient,
           embedding: embeddingClient,
           getConfig: () => config,
+          logger,
         },
         { scope, targetDay },
       ),

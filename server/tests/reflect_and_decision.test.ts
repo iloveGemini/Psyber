@@ -859,6 +859,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     });
 
     const res = await client.decide({
+      purpose: "reflect",
       input: "Today we discussed boundaries.",
       questions: {
         need_reflect: {
@@ -942,6 +943,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     });
 
     const nativeRes = await dynamic.decide({
+      purpose: "reflect",
       input: "sample",
       questions: { q1: { type: "noul", instructions: "yes?" } },
     });
@@ -952,6 +954,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     // 2. Fallback to chat slot when slots.decision is removed
     delete config.llm.slots.decision;
     const fallbackRes = await dynamic.decide({
+      purpose: "reflect",
       input: "sample",
       questions: { q1: { type: "noul", instructions: "yes?" } },
     });
@@ -1031,7 +1034,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
       modelId: "gemini-embedding-2",
       fetchImpl: geminiFetch,
     });
-    const qVec = await gClient.embed("测试查询", { taskType: "query" });
+    const qVec = await gClient.embed("测试查询", { purpose: "embedding", taskType: "query" });
     expect(qVec[0]).toBeCloseTo(0.6, 5);
     expect(qVec[1]).toBeCloseTo(0.8, 5);
     expect(geminiReqs[0]?.url).toBe(
@@ -1039,7 +1042,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     );
     expect(geminiReqs[0]?.body.taskType).toBe("RETRIEVAL_QUERY");
 
-    const docVecs = await gClient.embedBatch(["文档A", "文档B"], { taskType: "document" });
+    const docVecs = await gClient.embedBatch(["文档A", "文档B"], { purpose: "embedding", taskType: "document" });
     expect(docVecs.length).toBe(2);
     expect(docVecs[1][1]).toBeCloseTo(1.0, 5);
     expect(geminiReqs[1]?.url).toContain(":batchEmbedContents");
@@ -1067,12 +1070,12 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
       modelId: "Qwen/Qwen3-Embedding-8B",
       fetchImpl: openAiFetch,
     });
-    const qwenQ = await qwenClient.embed("上次说的电影", { taskType: "query" });
+    const qwenQ = await qwenClient.embed("上次说的电影", { purpose: "embedding", taskType: "query" });
     expect(qwenQ[0]).toBeCloseTo(0.6, 5);
     expect(String(openAiReqs[0]?.body.input)).toContain("Instruct:");
     expect(String(openAiReqs[0]?.body.input)).toContain("Query:上次说的电影");
 
-    const qwenDocs = await qwenClient.embedBatch(["卡片一", "卡片二"], { taskType: "document" });
+    const qwenDocs = await qwenClient.embedBatch(["卡片一", "卡片二"], { purpose: "embedding", taskType: "document" });
     expect(qwenDocs.length).toBe(2);
     expect(qwenDocs[0][0]).toBeCloseTo(0.6, 5);
     expect(qwenDocs[1][0]).toBeCloseTo(0, 5);
@@ -1136,7 +1139,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
       },
       compatFetch,
     );
-    await compatEmb.embed("hello");
+    await compatEmb.embed("hello", { purpose: "embedding" });
     expect(compatHitUrl).toBe("https://proxy.example.com/v1/embeddings");
 
     // 2. isEmbeddingModelId handles plural/unseparated names
@@ -1154,7 +1157,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     await expect(
       new GeminiEmbeddingClient({ apiKey: "k", modelId: "gemini-embedding-2", fetchImpl: countingFetch }).embed(
         "hi",
-        { signal: preAborted },
+        { purpose: "embedding", signal: preAborted },
       ),
     ).rejects.toThrow();
     await expect(
@@ -1162,10 +1165,11 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
         apiKey: "k",
         modelId: "text-embedding-3-small",
         fetchImpl: countingFetch,
-      }).embed("hi", { signal: preAborted }),
+      }).embed("hi", { purpose: "embedding", signal: preAborted }),
     ).rejects.toThrow();
     await expect(
       new GeminiDecisionClient({ apiKey: "k", fetchImpl: countingFetch }).decide({
+        purpose: "recall_decision",
         input: "hi",
         questions: { q: { type: "noul", instructions: "ok?" } },
         signal: preAborted,
@@ -1186,7 +1190,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
         });
       }) as unknown as typeof fetch,
     });
-    await captureEmbed.embed("\uD83D");
+    await captureEmbed.embed("\uD83D", { purpose: "embedding" });
     expect(sentPayload.input).toBe(" ");
     expect(() => normalizeL2([Number.NaN, 1])).toThrow();
     expect(() => normalizeL2([1e40, 1])).toThrow();
@@ -1242,7 +1246,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
         },
       };
     }
-    const decRes = await fallbackClient.decide({ input: "catalog", questions });
+    const decRes = await fallbackClient.decide({ purpose: "recall_decision", input: "catalog", questions });
     expect(seenPromptLen).toBeLessThan(3500);
     expect(seenMaxTokens).toBeGreaterThanOrEqual(1500);
     expect(decRes.answers.c59?.noul).toBeCloseTo(0.91, 2);
@@ -1289,6 +1293,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     });
 
     const res = await dynamic.decide({
+      purpose: "reflect",
       input: "weekly changes",
       questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
     });
@@ -1317,6 +1322,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
       },
     });
     const timeoutRes = await dynamicTimeout.decide({
+      purpose: "reflect",
       input: "weekly changes",
       questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
     });
@@ -1342,6 +1348,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     setTimeout(() => callerController.abort(new Error("caller timeout")), 25);
     await expect(
       slowDynamic.decide({
+        purpose: "recall_decision",
         input: "recall",
         questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
         signal: callerController.signal,
@@ -1354,6 +1361,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     fallbackCalls.length = 0;
     await expect(
       dynamic.decide({
+        purpose: "reflect",
         input: "weekly changes",
         questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
       }),
@@ -1376,6 +1384,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     });
     await expect(
       sameSlotDynamic.decide({
+        purpose: "reflect",
         input: "weekly changes",
         questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
       }),
@@ -1402,6 +1411,7 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     });
     await expect(
       strictDynamic.decide({
+        purpose: "reflect",
         input: "weekly changes",
         questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
       }),

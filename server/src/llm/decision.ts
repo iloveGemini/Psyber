@@ -1,5 +1,8 @@
+import { SystemClock, type Clock } from "../core/clock.ts";
 import type { PsyberConfig } from "../core/config.ts";
 import { loadCredentials } from "../core/credentials.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
+import type { LlmCallStatus, TelemetryStore } from "../core/telemetry.ts";
 import {
   sanitizeUnicode,
   type DecisionAnswer,
@@ -7,6 +10,7 @@ import {
   type DecisionQuestion,
   type DecisionRequest,
   type DecisionResponse,
+  type DecisionUsageSnapshot,
 } from "../core/decision.ts";
 import type { ModelCatalogService } from "./catalog.ts";
 import type { ChatModelClient } from "./client.ts";
@@ -75,6 +79,7 @@ export interface GeminiDecisionClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  logger?: RuntimeLogger;
 }
 
 /**
@@ -88,6 +93,7 @@ export class GeminiDecisionClient implements DecisionClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly logger?: RuntimeLogger;
 
   constructor(opts: GeminiDecisionClientOptions) {
     this.apiKey = opts.apiKey;
@@ -95,6 +101,7 @@ export class GeminiDecisionClient implements DecisionClient {
     this.baseUrl = (opts.baseUrl?.trim() || DEFAULT_GEMINI_DECISIONS_BASE_URL).replace(/\/+$/, "");
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS;
+    this.logger = opts.logger;
   }
 
   async decide(req: DecisionRequest): Promise<DecisionResponse> {
@@ -148,7 +155,9 @@ export class GeminiDecisionClient implements DecisionClient {
         input: sanitizeUnicode(req.input),
         questions: questionsPayload,
       };
-      debugLogDecisionPrompt({ modelId: this.modelId, url }, bodyPayload);
+      debugLogDecisionPrompt({ modelId: this.modelId, url }, bodyPayload, {
+        logger: this.logger,
+      });
 
       const res = await this.fetchImpl(url, {
         method: "POST",
@@ -195,6 +204,7 @@ export class LlmFallbackDecisionClient implements DecisionClient {
   constructor(
     private readonly chatModel: ChatModelClient,
     private readonly backendLabel = "llm-fallback",
+    private readonly clock: Clock = new SystemClock(),
   ) {}
 
   async decide(req: DecisionRequest): Promise<DecisionResponse> {
@@ -262,21 +272,46 @@ export class LlmFallbackDecisionClient implements DecisionClient {
     // 按题目数量线性放大输出上限（每题约需 ~15-20 tokens），避免目录直扫 40..250 张卡时被 512 截断 JSON
     const maxTokens = Math.max(512, Math.min(8192, entries.length * 24 + 128));
 
+    const startMs = this.clock.now();
+    let ttftMs: number | null = null;
+    let usageSnap: DecisionUsageSnapshot | undefined;
     let text = "";
     for await (const chunk of this.chatModel.stream({
+      purpose: req.purpose,
       systemPrompt,
-      messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
+      messages: [{ role: "user", content: userPrompt, timestamp: startMs }],
       tools: [],
       temperature: 0,
       maxTokens,
       thinkingLevel: "off",
       signal: req.signal,
+      trace: {
+        ...req.trace,
+        slot: req.trace?.slot ?? "decision",
+        // 统一由外层 DynamicDecisionClient 记账一次，避免降级时双倍计费/计数
+        skipTelemetry: true,
+      },
     })) {
       if (chunk.type === "error") {
         throw new Error(`Decision fallback LLM error (${chunk.code}): ${chunk.message}`);
       }
       if (chunk.type === "text_delta") {
+        if (ttftMs === null && chunk.delta.length > 0) {
+          ttftMs = Math.max(0, this.clock.now() - startMs);
+        }
         text += chunk.delta;
+      } else if (chunk.type === "usage") {
+        usageSnap = {
+          inputTokens: chunk.inputTokens,
+          outputTokens: chunk.outputTokens,
+          cacheReadTokens: chunk.cacheReadTokens ?? 0,
+          cacheWriteTokens: chunk.cacheWriteTokens ?? 0,
+          estimatedCostUsd: chunk.estimatedCostUsd ?? 0,
+          ttftMs,
+          stopReason: chunk.stopReason,
+          modelId: this.chatModel.modelId,
+          providerId: this.chatModel.providerId,
+        };
       }
     }
 
@@ -314,6 +349,7 @@ export class LlmFallbackDecisionClient implements DecisionClient {
     return {
       answers,
       backend: this.backendLabel,
+      ...(usageSnap ? { usage: usageSnap } : {}),
     };
   }
 }
@@ -328,6 +364,39 @@ export interface DynamicDecisionClientDeps {
   timeoutMs?: number;
   /** 禁用运行时向 `digest` 槽位的静默降级（供离线评测/准确率验收确保只统计真实 `decision` 槽位） */
   disableDigestFallback?: boolean;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
+  /** 可选派生统计存储（统一在 DynamicDecisionClient 记录一次） */
+  telemetry?: TelemetryStore;
+  /** 可选时钟（供耗时计算） */
+  clock?: Clock;
+}
+
+function isTimeoutSignal(signal?: AbortSignal): boolean {
+  return (signal?.reason as { name?: string } | undefined)?.name === "TimeoutError";
+}
+
+function classifyTelemetryErr(
+  err: unknown,
+  aborted: boolean,
+  timedOut = false,
+): { status: LlmCallStatus; errorCode: string } {
+  const errName = err instanceof Error ? err.name : "";
+  // AbortSignal.timeout(...) 触发时 signal.aborted 也为 true，必须优先按 TimeoutError 归类为 timeout
+  if (timedOut || errName === "TimeoutError") return { status: "timeout", errorCode: "TIMEOUT" };
+  if (aborted) return { status: "aborted", errorCode: "ABORTED" };
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const lower = msg.toLowerCase();
+  if (lower.includes("timeout") || lower.includes("timed out") || errName === "TimeoutError") {
+    return { status: "timeout", errorCode: "TIMEOUT" };
+  }
+  if (lower.includes("429") || lower.includes("rate limit") || lower.includes("too many requests")) {
+    return { status: "error", errorCode: "RATE_LIMITED" };
+  }
+  if (lower.includes("401") || lower.includes("unauthorized") || lower.includes("invalid_api_key")) {
+    return { status: "error", errorCode: "AUTH_EXPIRED" };
+  }
+  return { status: "error", errorCode: "PROVIDER_ERROR" };
 }
 
 /**
@@ -355,6 +424,7 @@ export class DynamicDecisionClient implements DecisionClient {
         baseUrl: slot.baseUrl,
         fetchImpl: this.deps.fetchImpl,
         timeoutMs,
+        logger: this.deps.logger,
       });
       return nativeClient.decide(req);
     }
@@ -362,11 +432,13 @@ export class DynamicDecisionClient implements DecisionClient {
     const { signal, cleanup } = withTimeoutSignal(req.signal, timeoutMs);
     try {
       const chatClient = (
-        this.deps.chatClientFactory ?? ((s) => buildPiAiChatClient(s, this.deps.catalog))
+        this.deps.chatClientFactory ??
+        ((s) => buildPiAiChatClient(s, this.deps.catalog, { logger: this.deps.logger }))
       )(slot);
       const fallbackClient = new LlmFallbackDecisionClient(
         chatClient,
         `${fallbackLabelPrefix}:${slot.providerId}/${slot.modelId}`,
+        this.deps.clock,
       );
       return await fallbackClient.decide({ ...req, signal });
     } finally {
@@ -379,6 +451,9 @@ export class DynamicDecisionClient implements DecisionClient {
       throw req.signal.reason instanceof Error ? req.signal.reason : new Error("Aborted");
     }
 
+    const clock = this.deps.clock ?? new SystemClock();
+    const shouldRecord = Boolean(this.deps.telemetry && !req.trace?.skipTelemetry);
+    const startMs = shouldRecord ? clock.now() : 0;
     const config = this.deps.getConfig();
     const creds = await loadCredentials(this.deps.dataDir);
     const hasExplicitDecision = Boolean(
@@ -402,34 +477,177 @@ export class DynamicDecisionClient implements DecisionClient {
       return digestResolved.slot;
     };
 
+    const recordOnce = (params: {
+      provider: string;
+      model: string;
+      status: LlmCallStatus;
+      errorCode?: string | null;
+      isFallback: boolean;
+      fallbackFrom?: string | null;
+      retryCount: number;
+      usage?: DecisionUsageSnapshot;
+    }) => {
+      if (!shouldRecord || !this.deps.telemetry) return;
+      this.deps.telemetry.recordLlmCall({
+        purpose: req.purpose,
+        turnId: req.trace?.turnId,
+        sessionId: req.trace?.sessionId,
+        jobId: req.trace?.jobId,
+        provider: params.provider,
+        model: params.model,
+        slot: req.trace?.slot ?? "decision",
+        status: params.status,
+        stopReason: params.usage?.stopReason ?? (params.status === "ok" ? "stop" : "error"),
+        errorCode: params.errorCode ?? null,
+        isFallback: params.isFallback,
+        fallbackFrom: params.fallbackFrom ?? null,
+        retryCount: params.retryCount,
+        inputTokens: params.usage?.inputTokens ?? 0,
+        outputTokens: params.usage?.outputTokens ?? 0,
+        cacheReadTokens: params.usage?.cacheReadTokens ?? 0,
+        cacheWriteTokens: params.usage?.cacheWriteTokens ?? 0,
+        estimatedCostUsd: params.usage?.estimatedCostUsd ?? 0,
+        ttftMs: params.usage?.ttftMs ?? null,
+        durationMs: Math.max(0, clock.now() - startMs),
+      });
+    };
+
     const resolved = resolveByokSlot(config, creds, "decision");
     if (!resolved.ok) {
       const digestSlot = resolveDigestFallback();
       if (digestSlot) {
-        console.warn(
-          `[psyber] decision slot unavailable (${resolved.reason}), falling back to digest (${digestSlot.providerId}/${digestSlot.modelId})`,
+        (this.deps.logger ?? noopLogger).warn(
+          "llm",
+          "llm.fallback",
+          "决策模型槽位不可用，已降级至摘要槽位",
+          {
+            code: "DECISION_UNAVAILABLE",
+            meta: {
+              slot: "decision",
+              fallbackTo: `${digestSlot.providerId}/${digestSlot.modelId}`,
+            },
+          },
         );
-        return this.runOnSlot(digestSlot, req, "digest-fallback");
+        try {
+          const res = await this.runOnSlot(digestSlot, req, "digest-fallback");
+          recordOnce({
+            provider: digestSlot.providerId,
+            model: digestSlot.modelId,
+            status: "ok",
+            isFallback: true,
+            fallbackFrom: "decision:unconfigured",
+            retryCount: 0,
+            usage: res.usage,
+          });
+          return res;
+        } catch (fbErr) {
+          const cls = classifyTelemetryErr(fbErr, Boolean(req.signal?.aborted));
+          recordOnce({
+            provider: digestSlot.providerId,
+            model: digestSlot.modelId,
+            status: cls.status,
+            errorCode: cls.errorCode,
+            isFallback: true,
+            fallbackFrom: "decision:unconfigured",
+            retryCount: 0,
+          });
+          throw fbErr;
+        }
       }
+      recordOnce({
+        provider: "unconfigured",
+        model: "unconfigured",
+        status: "error",
+        errorCode: "DECISION_UNAVAILABLE",
+        isFallback: false,
+        retryCount: 0,
+      });
       throw new Error(resolved.reason);
     }
 
     try {
-      return await this.runOnSlot(resolved.slot, req, "llm-fallback");
+      const res = await this.runOnSlot(resolved.slot, req, "llm-fallback");
+      recordOnce({
+        provider: resolved.slot.providerId,
+        model: resolved.slot.modelId,
+        status: "ok",
+        isFallback: false,
+        retryCount: 0,
+        usage: res.usage,
+      });
+      return res;
     } catch (primaryErr) {
       // 调用方自身信号已中止（如 recall 3s 门控超时或停机）时立即尊重中止，不再追加兜底请求
       if (req.signal?.aborted) {
+        const cls = classifyTelemetryErr(primaryErr, true, isTimeoutSignal(req.signal));
+        recordOnce({
+          provider: resolved.slot.providerId,
+          model: resolved.slot.modelId,
+          status: cls.status,
+          errorCode: cls.errorCode,
+          isFallback: false,
+          retryCount: 0,
+        });
         throw primaryErr;
       }
       const digestSlot = resolveDigestFallback(resolved.slot);
       if (!digestSlot) {
+        const cls = classifyTelemetryErr(primaryErr, false);
+        recordOnce({
+          provider: resolved.slot.providerId,
+          model: resolved.slot.modelId,
+          status: cls.status,
+          errorCode: cls.errorCode,
+          isFallback: false,
+          retryCount: 0,
+        });
         throw primaryErr;
       }
-      const errMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-      console.warn(
-        `[psyber] decision slot (${resolved.slot.providerId}/${resolved.slot.modelId}) failed, falling back to digest (${digestSlot.providerId}/${digestSlot.modelId}): ${errMsg}`,
+      const fromLabel = `${resolved.slot.providerId}/${resolved.slot.modelId}`;
+      const sanitized = sanitizeLogError(primaryErr, this.deps.dataDir);
+      (this.deps.logger ?? noopLogger).warn(
+        "llm",
+        "llm.fallback",
+        "决策模型主槽位调用失败，已降级至摘要槽位",
+        {
+          code: sanitized.code ?? "DIGEST_FALLBACK",
+          meta: {
+            slot: "decision",
+            from: fromLabel,
+            fallbackTo: `${digestSlot.providerId}/${digestSlot.modelId}`,
+            error: sanitized,
+          },
+        },
       );
-      return this.runOnSlot(digestSlot, req, "digest-fallback");
+      try {
+        const res = await this.runOnSlot(digestSlot, req, "digest-fallback");
+        recordOnce({
+          provider: digestSlot.providerId,
+          model: digestSlot.modelId,
+          status: "ok",
+          isFallback: true,
+          fallbackFrom: fromLabel,
+          retryCount: 1,
+          usage: res.usage,
+        });
+        return res;
+      } catch (fbErr) {
+        const cls = classifyTelemetryErr(
+          fbErr,
+          Boolean(req.signal?.aborted),
+          isTimeoutSignal(req.signal),
+        );
+        recordOnce({
+          provider: digestSlot.providerId,
+          model: digestSlot.modelId,
+          status: cls.status,
+          errorCode: cls.errorCode,
+          isFallback: true,
+          fallbackFrom: fromLabel,
+          retryCount: 1,
+        });
+        throw fbErr;
+      }
     }
   }
 }

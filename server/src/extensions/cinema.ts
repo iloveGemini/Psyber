@@ -198,6 +198,14 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     return this.bridgeProxy.hasManagedProcess();
   }
 
+  getDiagnosticsSnapshot(): { active: boolean; bridgeRunning: boolean; recoveryCount: number } {
+    return {
+      active: Boolean(this.getActiveSession()),
+      bridgeRunning: this.bridgeProxy.isBridgeRunning(),
+      recoveryCount: this.bridgeProxy.getRecoveryCount(),
+    };
+  }
+
   stopManagedBridge(opts: { shutdown?: boolean } = {}): Promise<void> {
     return this.bridgeProxy.stopManagedBridge(opts);
   }

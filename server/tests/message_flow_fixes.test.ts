@@ -686,6 +686,7 @@ describe("消息链路四项修复回归（召回复用 / 唤醒与忙碌排队�
     const ac = new AbortController();
     const chunks = [];
     for await (const ch of piClient.stream({
+      purpose: "chat",
       systemPrompt: "sys",
       messages: [{ role: "user", content: "hi", timestamp: 1 }],
       tools: [],

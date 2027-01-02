@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_LLM_IMAGE_HARD_BYTES } from "../../core/image_compress.ts";
+import { noopLogger } from "../../core/logger.ts";
 import { AsyncMutex } from "../../core/mutex.ts";
 import type { ToolResultImage } from "../../tools/registry.ts";
 import { InProcessCoWatchBridge } from "./cowatch/in_process_bridge.ts";
@@ -28,6 +29,7 @@ export class CinemaBridgeProxy {
   /** 当前正在执行的停流任务 Promise：新 start() 先等待它落定，避免新旧 inProcessBridge 交错覆盖 */
   private activeBridgeStopPromise: Promise<void> | null = null;
   private lastLazyAutoRecoverAttemptMs = 0;
+  private recoveryCount = 0;
 
   constructor(private readonly host: CinemaPluginHost) {
     this.inProcessBridge = host.deps.inProcessBridge ?? null;
@@ -55,6 +57,10 @@ export class CinemaBridgeProxy {
 
   isBridgeRunning(): boolean {
     return Boolean(this.inProcessBridge?.isRunning());
+  }
+
+  getRecoveryCount(): number {
+    return this.recoveryCount;
   }
 
   async readBridgeImage(
@@ -634,6 +640,23 @@ export class CinemaBridgeProxy {
       { onlyWhenReachable: true, requireActiveSession: true },
       signal,
     );
+    if (res.recovered) {
+      this.recoveryCount += 1;
+      (this.host.deps.logger ?? noopLogger).warn(
+        "cinema",
+        "cinema.bridge_recovered",
+        "伴看采集桥接离线后已自动懒重连恢复",
+        { code: "BRIDGE_RECOVERED" },
+      );
+      this.host.deps.telemetry?.recordRuntimeEvent({
+        category: "upstream",
+        name: "cowatch",
+        status: "ok",
+        code: "BRIDGE_RECOVERED",
+        summary: "伴看采集桥接离线后自动恢复",
+        metrics: { httpStatus: 200, retryCount: 1 },
+      });
+    }
     return res.recovered;
   }
 

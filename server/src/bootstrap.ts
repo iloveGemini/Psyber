@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
-import { createApp, toTimelineItem } from "./api/app.ts";
+import { sanitizeSettings } from "./api/admin_routes.ts";
+import { createApp, toTimelineItem, type AppDeps } from "./api/app.ts";
+import { DiagnosticsService, EventLoopLagMonitor } from "./api/diagnostics_service.ts";
 import { PairingManager } from "./api/pairing.ts";
 import { applyPendingRestore } from "./core/backup.ts";
 import { SystemClock, localDay, type Clock } from "./core/clock.ts";
@@ -24,9 +26,15 @@ import {
   initMemoryGitRepo,
   recoverUncommittedTrackedCards,
 } from "./core/git.ts";
+import {
+  FileRuntimeLogger,
+  noopLogger,
+  type RuntimeLogger,
+} from "./core/logger.ts";
 import { MediaStore } from "./core/media.ts";
 import type { MediaCleanupResult } from "./core/media_cleanup.ts";
 import { AsyncMutex } from "./core/mutex.ts";
+import { TelemetryStore } from "./core/telemetry.ts";
 import { ulid } from "./core/ulid.ts";
 import {
   generateCinemaRelayDigest,
@@ -197,6 +205,14 @@ export interface BootOptions {
   activeLocalPairPath?: string;
   /** 纯记忆 MCP 模式（仅本次进程强制开启 /mcp 并暂停内部 Psyber 活动，不覆写磁盘 config.json 开关） */
   mcpOnly?: boolean;
+  /** 可注入结构化运行日志器（测试环境传 MemoryLogger 避免落盘；缺省在配置加载完成后创建 FileRuntimeLogger） */
+  logger?: RuntimeLogger;
+  /** 可注入派生统计存储（缺省在数据库迁移后创建 TelemetryStore） */
+  telemetry?: TelemetryStore;
+  /** 日志器就绪回调（供 index.ts 将 Stage 1a 崩溃上报器无缝升级至 Stage 1b） */
+  onLoggerCreated?: (logger: RuntimeLogger) => void;
+  /** 进程级崩溃计数器只读钩子（供诊断总览汇总） */
+  crashCounts?: () => { uncaughtExceptions: number; unhandledRejections: number };
 }
 
 export interface PsyberRuntime {
@@ -204,6 +220,9 @@ export interface PsyberRuntime {
   dataDir: string;
   config: PsyberConfig;
   clock: Clock;
+  logger: RuntimeLogger;
+  telemetry: TelemetryStore;
+  diagnostics: DiagnosticsService;
   db: Database;
   events: EventStore;
   memoryIndex: MemoryIndex;
@@ -257,11 +276,18 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   await initDataDir(dataDir);
   await cleanupTransientLocks(dataDir);
   const bootClock = opts.clock ?? new SystemClock();
-  const appliedRestore = await applyPendingRestore(dataDir, bootClock.now());
-  if (appliedRestore) {
-    console.log(
-      `[psyber] Applied pending backup restore (${appliedRestore.manifest.localDay}): ${appliedRestore.restoredItems.join(", ")}`,
-    );
+  // Stage 1a: config 加载前若需应用待生效恢复，使用非轮转临时日志器确保 asset backfill 失败留痕
+  const restoreLogger =
+    opts.logger ??
+    new FileRuntimeLogger({
+      dataDir,
+      clock: bootClock,
+      config: { enabled: true, fileLevel: "warn", consoleLevel: "warn" },
+      rotateEnabled: false,
+    });
+  const appliedRestore = await applyPendingRestore(dataDir, bootClock.now(), restoreLogger);
+  if (!opts.logger) {
+    restoreLogger.close();
   }
   await initMemoryGitRepo(dataDir);
   await recoverUncommittedTrackedCards(dataDir, isAllowedWritePath);
@@ -274,8 +300,38 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   // 未注入测试时钟时使用动态读取 config.timezone 的 SystemClock，避免业务层裸调 Date.now()
   const clock: Clock = opts.clock ?? new SystemClock(() => config.timezone);
 
+  // Stage 1b: config 加载完毕后创建单一主写者 FileRuntimeLogger（rotateEnabled: true），测试可注入 MemoryLogger
+  const ownsLogger = !opts.logger;
+  const logger: RuntimeLogger =
+    opts.logger ??
+    new FileRuntimeLogger({
+      dataDir,
+      clock,
+      config: config.diagnostics,
+      rotateEnabled: true,
+    });
+  opts.onLoggerCreated?.(logger);
+  if (appliedRestore) {
+    logger.info("boot", "boot.pending_restore_applied", "启动阶段已应用待生效备份恢复", {
+      meta: {
+        localDay: appliedRestore.manifest.localDay,
+        restoredItems: appliedRestore.restoredItems,
+      },
+    });
+  }
+
   const db = openDatabase(path.join(dataDir, "psyber.sqlite"));
   runMigrations(db, clock.now());
+  const telemetry =
+    opts.telemetry ??
+    new TelemetryStore({
+      db,
+      clock,
+      logger,
+      dataDir,
+      isEnabled: () => config.diagnostics?.enabled !== false,
+      getRetentionDays: () => config.diagnostics?.retentionDays ?? 30,
+    });
 
   // Stage 6: 记忆索引与静态贴纸同步（先同步仓库内置贴纸包，再同步用户 dataDir/stickers）
   const memoryIndex = new MemoryIndex(db, dataDir, clock);
@@ -334,7 +390,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   const memoryTools = new MemoryTools(dataDir, memoryIndex, clock);
   let onDepartedHook: (() => void) | null = null;
   const isDeparted = (): boolean => config.door.state === "departed";
-  const registry = new ToolRegistry();
+  const registry = new ToolRegistry({ telemetry, clock });
   let mcpRef: McpManager | null = null;
   registerCoreTier1Tools(registry, {
     memoryTools,
@@ -408,6 +464,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       dataDir,
       getConfig: () => config,
       fetchImpl: opts.fetchImpl,
+      telemetry,
+      clock,
     });
   registerGenerateImageTool(registry, {
     media,
@@ -444,6 +502,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     handshakeTimeoutMs: opts.mcpHandshakeTimeoutMs,
     reconnectDelaysMs: opts.mcpReconnectDelaysMs,
     clientFactory: opts.mcpClientFactory,
+    logger,
   });
   mcpRef = mcp;
   if (!isMemoryMcpActive()) {
@@ -521,6 +580,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onProposalsUpdated: (proposals) => {
       sse.emit("cinema.proposals.updated", { proposals });
     },
+    logger,
+    telemetry,
   });
   cinema.registerTools(registry);
 
@@ -535,6 +596,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     cursors: events,
     getConfig: () => config,
     ncmClient: opts.ncmClient,
+    logger,
+    telemetry,
     onStateBroadcast: (state, _prev, meta) => {
       sse.emit("music.updated", {
         state,
@@ -588,6 +651,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     music,
     fetchImpl: opts.fetchImpl,
+    logger,
+    telemetry,
     synthesizePlot: (input) =>
       hubPlotSynthesizerHook ? hubPlotSynthesizerHook(input) : Promise.resolve(null),
     isDigestConfigured: () => (hubDigestConfiguredHook ? hubDigestConfiguredHook() : false),
@@ -763,6 +828,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     fetchImpl: opts.fetchImpl,
     onSignals: (signals) => onPerceptionSignalsHook(signals),
     onTimezoneChanged: (tz) => onPerceptionTimezoneChangedHook(tz),
+    logger,
+    telemetry,
   });
   onMusicStateUpdatedHook = async (state, prev) => {
     const pCfg = perception.getConfig();
@@ -805,6 +872,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     desktopSender: opts.desktopSender,
     fetchImpl: opts.fetchImpl,
+    logger,
+    telemetry,
   });
 
   const chatModel =
@@ -816,6 +885,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       catalog: modelCatalog,
       probeCache,
       promptsDir,
+      logger,
+      telemetry,
+      clock,
     });
   const tidyModel =
     opts.chatModel ??
@@ -826,6 +898,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       catalog: modelCatalog,
       probeCache,
       promptsDir,
+      logger,
+      telemetry,
+      clock,
     });
   const digestModel: ChatModelClient | undefined =
     opts.digestModel ??
@@ -838,6 +913,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           catalog: modelCatalog,
           probeCache,
           promptsDir,
+          logger,
+          telemetry,
+          clock,
         }));
   const cinemaDigestModel: ChatModelClient | undefined =
     opts.cinemaDigestModel ??
@@ -851,6 +929,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           catalog: modelCatalog,
           probeCache,
           promptsDir,
+          logger,
+          telemetry,
+          clock,
         }));
   const mediaDigestClient: MediaDigestClient | undefined =
     opts.audioDigestClient || opts.chatModel
@@ -860,6 +941,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           getConfig: () => config,
           catalog: modelCatalog,
           probeCache,
+          logger,
+          telemetry,
+          clock,
         });
   const audioDigestClient: AudioDigestClient | undefined =
     opts.audioDigestClient ?? mediaDigestClient;
@@ -914,6 +998,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     clock,
     fetchImpl: opts.fetchImpl,
     urlGuard: opts.worldWebcamUrlGuard,
+    logger,
+    telemetry,
     onWindowUpdated: (window) => {
       sse.emit("webcam_window.updated", { window });
     },
@@ -930,6 +1016,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     fetchImpl: opts.fetchImpl,
     urlGuard: opts.worldWebcamUrlGuard,
     service: worldWebcamService,
+    logger,
+    telemetry,
   };
   syncWorldWebcamToolRegistration(registry, initialCreds, worldWebcamDeps);
   // 新注册的 Tier 3 工具同步应用已保存的 disabledTools 列表
@@ -1018,6 +1106,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           getConfig: () => config,
           catalog: modelCatalog,
           fetchImpl: opts.fetchImpl,
+          logger,
+          telemetry,
+          clock,
         }));
 
   const embeddingClient: EmbeddingClient | undefined =
@@ -1028,13 +1119,26 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           dataDir,
           getConfig: () => config,
           fetchImpl: opts.fetchImpl,
+          telemetry,
+          clock,
+          catalog: modelCatalog,
         }));
 
 
 
   let stopped = false;
   const shutdownAc = new AbortController();
-  const memoryGitMutex = new AsyncMutex();
+  const memoryGitMutex = new AsyncMutex({
+    now: () => clock.now(),
+    getSlowWaitMs: () => config.diagnostics?.slowLockMs ?? 2_000,
+    onSlowWait: (waitMs) => {
+      logger.warn("memory", "lock.slow_wait", "记忆 Git 互斥锁等待时间过长", {
+        durationMs: waitMs,
+        code: "SLOW_LOCK_WAIT",
+        meta: { lock: "memoryGitMutex" },
+      });
+    },
+  });
   let engineRef: DirectEngine | null = null;
 
   const tidyRetryDelaysMs = opts.tidyRetryDelaysMs ?? (opts.chatModel ? [] : undefined);
@@ -1078,6 +1182,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     isStopped: () => stopped,
     shutdownSignal: shutdownAc.signal,
     getEngine: () => engineRef,
+    logger,
+    telemetry,
   });
 
   onDepartedHook = () => schedulers.onDeparted();
@@ -1202,6 +1308,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onRolloverStatus: (ev) => {
       sse.emit("turn.rollover", { ...ev });
     },
+    logger,
+    telemetry,
   });
   engineRef = engine;
 
@@ -1221,7 +1329,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       return;
     }
     await memoryIndex.reindexAll();
-    await engine.invalidateStaticPrefix();
+    await engine.invalidateStaticPrefix("mcp_return");
     schedulers.syncBedtimeNightDate();
     if (mcp.getStatusList().length === 0 && (config.mcpServers?.length ?? 0) > 0) {
       mcp.connectAllAsync(config.mcpServers ?? []);
@@ -1249,7 +1357,53 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
   };
 
-  const app = createApp({
+  const eventLoopMonitor = new EventLoopLagMonitor();
+  let appDepsRef: AppDeps | null = null;
+  const diagnostics = new DiagnosticsService({
+    dataDir,
+    db,
+    clock,
+    logger,
+    telemetry,
+    version,
+    getConfig: () => config,
+    getSanitizedSettings: async () => {
+      const creds = await loadCredentials(dataDir);
+      if (appDepsRef) {
+        return sanitizeSettings(config, creds, appDepsRef) as Record<string, unknown>;
+      }
+      return sanitizeSettings(config, creds, {
+        version,
+        clock,
+        getConfig: () => config,
+        events,
+        getActiveSessionId: () => engine.getActiveSessionId(),
+        dataDir,
+        mcp,
+        modelCatalog,
+        toolRegistry: registry,
+        logger,
+      }) as Record<string, unknown>;
+    },
+    getConnectionsSnapshot: () => ({
+      sseOnlineTotal: sse.subscriberCount,
+      sseForeground: sse.foregroundSubscriberCount,
+      sseBackground: Math.max(0, sse.subscriberCount - sse.foregroundSubscriberCount),
+      syncResetCount: sse.syncResetCount,
+    }),
+    getBackupSnapshot: () => ({
+      lastCloudBackupRun: schedulers.getLastCloudBackupRun(),
+    }),
+    getCowatchSnapshot: () => {
+      const snap = cinema.getDiagnosticsSnapshot();
+      return { active: snap.active, recoveryCount: snap.recoveryCount };
+    },
+    getMcpSnapshot: () => mcp.getDiagnosticsSnapshot(),
+    eventLoopMonitor,
+    getCrashCounts: opts.crashCounts,
+  });
+
+  const appDeps: AppDeps = {
     version,
     shutdownSignal: shutdownAc.signal,
     clock,
@@ -1331,11 +1485,18 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     llmTestClientFactory: opts.llmTestClientFactory,
     getLastCloudBackupRun: () => schedulers.getLastCloudBackupRun(),
     setLastCloudBackupRun: (run) => schedulers.setLastCloudBackupRun(run),
-  });
+    logger,
+    telemetry,
+    diagnostics,
+    crashCounts: opts.crashCounts,
+  };
+  appDepsRef = appDeps;
+  const app = createApp(appDeps);
 
   const stop = async (stopOpts?: { waitTimeoutMs?: number }): Promise<void> => {
     stopped = true;
     shutdownAc.abort();
+    eventLoopMonitor.dispose();
     hub.stop();
     perception.stop();
     schedulers.stopTimers();
@@ -1358,12 +1519,19 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     await cinema.stopManagedBridge({ shutdown: true }).catch(() => {});
     const idle = await schedulers.waitForIdle(stopOpts?.waitTimeoutMs);
     if (!idle) {
-      console.warn("[psyber] 后台整理任务收尾超时，已跳过等待并继续停机。");
+      logger.warn("boot", "boot.shutdown_idle_timeout", "后台整理任务收尾超时，已跳过等待并继续停机", {
+        code: "SHUTDOWN_IDLE_TIMEOUT",
+      });
     }
     try {
       db.close();
     } catch {
       // 避免停机阶段因数据库句柄状态异常阻断进程退出
+    }
+    if (ownsLogger) {
+      logger.close();
+    } else {
+      logger.flushSync();
     }
   };
 
@@ -1372,6 +1540,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     dataDir,
     config,
     clock,
+    logger,
+    telemetry,
+    diagnostics,
     db,
     events,
     memoryIndex,

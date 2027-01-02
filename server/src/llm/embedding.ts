@@ -1,7 +1,14 @@
+import { SystemClock, type Clock } from "../core/clock.ts";
 import type { PsyberConfig } from "../core/config.ts";
 import { loadCredentials } from "../core/credentials.ts";
 import { sanitizeUnicode } from "../core/decision.ts";
 import type { EmbeddingClient, EmbeddingOptions } from "../core/embedding.ts";
+import {
+  estimateTokenCostUsd,
+  type LlmCallStatus,
+  type TelemetryStore,
+} from "../core/telemetry.ts";
+import type { ModelCatalogService } from "./catalog.ts";
 import { resolveByokSlot, withTimeoutSignal, type ResolvedByokSlot } from "./router.ts";
 
 export type { EmbeddingClient, EmbeddingOptions };
@@ -74,6 +81,7 @@ export interface GeminiEmbeddingClientOptions {
   outputDimensionality?: number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  onUsage?: (usage: { inputTokens: number; totalTokens?: number }) => void;
 }
 
 /**
@@ -119,7 +127,7 @@ export class GeminiEmbeddingClient implements EmbeddingClient {
     return item;
   }
 
-  async embed(text: string, opts?: EmbeddingOptions): Promise<Float32Array> {
+  async embed(text: string, opts: EmbeddingOptions): Promise<Float32Array> {
     const url = `${this.baseUrl}/${this.modelName}:embedContent`;
     const { signal, cleanup } = withTimeoutSignal(opts?.signal, this.timeoutMs);
     try {
@@ -154,7 +162,7 @@ export class GeminiEmbeddingClient implements EmbeddingClient {
     }
   }
 
-  async embedBatch(texts: string[], opts?: EmbeddingOptions): Promise<Float32Array[]> {
+  async embedBatch(texts: string[], opts: EmbeddingOptions): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
     if (texts.length === 1) return [await this.embed(texts[0], opts)];
 
@@ -218,6 +226,7 @@ export interface OpenAiEmbeddingClientOptions {
   queryInstruction?: string | null;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  onUsage?: (usage: { inputTokens: number; totalTokens?: number }) => void;
 }
 
 /**
@@ -234,6 +243,7 @@ export class OpenAiEmbeddingClient implements EmbeddingClient {
   private readonly queryInstruction: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly onUsage?: (usage: { inputTokens: number; totalTokens?: number }) => void;
 
   constructor(opts: OpenAiEmbeddingClientOptions) {
     this.apiKey = opts.apiKey;
@@ -249,6 +259,7 @@ export class OpenAiEmbeddingClient implements EmbeddingClient {
           : null;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS;
+    this.onUsage = opts.onUsage;
   }
 
   private formatInput(text: string, opts?: EmbeddingOptions): string {
@@ -259,12 +270,12 @@ export class OpenAiEmbeddingClient implements EmbeddingClient {
     return clean;
   }
 
-  async embed(text: string, opts?: EmbeddingOptions): Promise<Float32Array> {
+  async embed(text: string, opts: EmbeddingOptions): Promise<Float32Array> {
     const [vec] = await this.embedBatch([text], opts);
     return vec;
   }
 
-  async embedBatch(texts: string[], opts?: EmbeddingOptions): Promise<Float32Array[]> {
+  async embedBatch(texts: string[], opts: EmbeddingOptions): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
     const out: Float32Array[] = [];
     const chunkSize = 16;
@@ -301,7 +312,16 @@ export class OpenAiEmbeddingClient implements EmbeddingClient {
         }
         const json = (await res.json()) as {
           data?: Array<{ index?: number; embedding?: number[] }>;
+          usage?: { prompt_tokens?: number; total_tokens?: number };
         };
+        if (json.usage && typeof json.usage.prompt_tokens === "number" && Number.isFinite(json.usage.prompt_tokens)) {
+          this.onUsage?.({
+            inputTokens: Math.max(0, Math.round(json.usage.prompt_tokens)),
+            ...(typeof json.usage.total_tokens === "number" && Number.isFinite(json.usage.total_tokens)
+              ? { totalTokens: Math.max(0, Math.round(json.usage.total_tokens)) }
+              : {}),
+          });
+        }
         const items = json.data;
         if (!Array.isArray(items) || items.length !== slice.length) {
           throw new Error(
@@ -326,6 +346,7 @@ export class OpenAiEmbeddingClient implements EmbeddingClient {
 export function buildEmbeddingClient(
   slot: ResolvedByokSlot,
   fetchImpl?: typeof fetch,
+  onUsage?: (usage: { inputTokens: number; totalTokens?: number }) => void,
 ): EmbeddingClient {
   // 仅当 provider kind 为 google 时走原生 :embedContent；openai-compat 代理（含挂着 gemini-embedding-* 名字的网关）统一走 /embeddings
   if (slot.kind === "google") {
@@ -335,6 +356,7 @@ export function buildEmbeddingClient(
       providerId: slot.providerId,
       baseUrl: slot.baseUrl,
       fetchImpl,
+      onUsage,
     });
   }
   return new OpenAiEmbeddingClient({
@@ -343,6 +365,7 @@ export function buildEmbeddingClient(
     providerId: slot.providerId,
     baseUrl: slot.baseUrl,
     fetchImpl,
+    onUsage,
   });
 }
 
@@ -350,6 +373,39 @@ export interface DynamicEmbeddingClientDeps {
   dataDir: string;
   getConfig: () => PsyberConfig;
   fetchImpl?: typeof fetch;
+  telemetry?: TelemetryStore;
+  clock?: Clock;
+  catalog?: ModelCatalogService;
+}
+
+function isTimeoutSignal(signal?: AbortSignal): boolean {
+  return (signal?.reason as { name?: string } | undefined)?.name === "TimeoutError";
+}
+
+function classifyEmbedErr(
+  err: unknown,
+  aborted: boolean,
+  timedOut = false,
+): { status: LlmCallStatus; errorCode: string } {
+  const errName = err instanceof Error ? err.name : "";
+  // AbortSignal.timeout(...) 触发时 signal.aborted 也为 true，必须优先按 TimeoutError 归类为 timeout
+  if (timedOut || errName === "TimeoutError") return { status: "timeout", errorCode: "TIMEOUT" };
+  if (aborted) return { status: "aborted", errorCode: "ABORTED" };
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const lower = msg.toLowerCase();
+  if (lower.includes("尚未配置 embedding") || lower.includes("未配置 embedding")) {
+    return { status: "error", errorCode: "EMBEDDING_UNAVAILABLE" };
+  }
+  if (lower.includes("timeout") || lower.includes("timed out") || errName === "TimeoutError") {
+    return { status: "timeout", errorCode: "TIMEOUT" };
+  }
+  if (lower.includes("429") || lower.includes("rate limit")) {
+    return { status: "error", errorCode: "RATE_LIMITED" };
+  }
+  if (lower.includes("401") || lower.includes("unauthorized") || lower.includes("invalid_api_key")) {
+    return { status: "error", errorCode: "AUTH_EXPIRED" };
+  }
+  return { status: "error", errorCode: "PROVIDER_ERROR" };
 }
 
 /**
@@ -379,28 +435,134 @@ export class DynamicEmbeddingClient implements EmbeddingClient {
     return true;
   }
 
-  private async resolveClient(): Promise<EmbeddingClient> {
+  private async resolveClient(
+    onUsage?: (usage: { inputTokens: number; totalTokens?: number }) => void,
+  ): Promise<{ client: EmbeddingClient; slot: ResolvedByokSlot }> {
     const config = this.deps.getConfig();
     const creds = await loadCredentials(this.deps.dataDir);
     const resolved = resolveByokSlot(config, creds, "embedding");
     if (!resolved.ok) {
       throw new Error(resolved.reason);
     }
-    return buildEmbeddingClient(resolved.slot, this.deps.fetchImpl);
+    return {
+      client: buildEmbeddingClient(resolved.slot, this.deps.fetchImpl, onUsage),
+      slot: resolved.slot,
+    };
   }
 
-  async embed(text: string, opts?: EmbeddingOptions): Promise<Float32Array> {
-    const client = await this.resolveClient();
-    return client.embed(text, opts);
+  private recordCall(params: {
+    slot?: ResolvedByokSlot;
+    opts: EmbeddingOptions;
+    startMs: number;
+    status: LlmCallStatus;
+    errorCode?: string | null;
+    inputTokens: number;
+  }): void {
+    if (!this.deps.telemetry || params.opts.trace?.skipTelemetry) return;
+    const clock = this.deps.clock ?? new SystemClock();
+    const provider = params.slot?.providerId ?? "unconfigured";
+    const model = params.slot?.modelId ?? "unconfigured";
+    const meta =
+      params.slot && this.deps.catalog
+        ? this.deps.catalog.lookup(params.slot.modelId, {
+            providerHint:
+              params.slot.kind === "openai-compat" || params.slot.kind === "openrouter"
+                ? undefined
+                : params.slot.kind === "google-vertex"
+                  ? "google"
+                  : params.slot.kind,
+            override: params.slot.metadataOverride,
+          })
+        : undefined;
+    const estimatedCostUsd =
+      params.inputTokens > 0
+        ? estimateTokenCostUsd(meta?.cost, { inputTokens: params.inputTokens })
+        : 0;
+    this.deps.telemetry.recordLlmCall({
+      purpose: params.opts.purpose,
+      turnId: params.opts.trace?.turnId,
+      sessionId: params.opts.trace?.sessionId,
+      jobId: params.opts.trace?.jobId,
+      provider,
+      model,
+      slot: params.opts.trace?.slot ?? "embedding",
+      status: params.status,
+      stopReason: params.status === "ok" ? "stop" : "error",
+      errorCode: params.errorCode ?? null,
+      inputTokens: params.inputTokens,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      estimatedCostUsd,
+      ttftMs: null,
+      durationMs: Math.max(0, clock.now() - params.startMs),
+    });
   }
 
-  async embedBatch(texts: string[], opts?: EmbeddingOptions): Promise<Float32Array[]> {
-    const client = await this.resolveClient();
-    if (client.embedBatch) return client.embedBatch(texts, opts);
-    const out: Float32Array[] = [];
-    for (const t of texts) {
-      out.push(await client.embed(t, opts));
+  async embed(text: string, opts: EmbeddingOptions): Promise<Float32Array> {
+    const clock = this.deps.clock ?? new SystemClock();
+    const startMs = clock.now();
+    let inputTokens = 0;
+    let slot: ResolvedByokSlot | undefined;
+    try {
+      const resolved = await this.resolveClient((u) => {
+        inputTokens += u.inputTokens;
+      });
+      slot = resolved.slot;
+      const vec = await resolved.client.embed(text, opts);
+      this.recordCall({ slot, opts, startMs, status: "ok", inputTokens });
+      return vec;
+    } catch (err) {
+      const cls = classifyEmbedErr(err, Boolean(opts.signal?.aborted), isTimeoutSignal(opts.signal));
+      this.recordCall({
+        slot,
+        opts,
+        startMs,
+        status: cls.status,
+        errorCode: cls.errorCode,
+        inputTokens,
+      });
+      throw err;
     }
-    return out;
+  }
+
+  async embedBatch(texts: string[], opts: EmbeddingOptions): Promise<Float32Array[]> {
+    if (texts.length === 0) return [];
+    const clock = this.deps.clock ?? new SystemClock();
+    const startMs = clock.now();
+    let inputTokens = 0;
+    let slot: ResolvedByokSlot | undefined;
+    try {
+      const resolved = await this.resolveClient((u) => {
+        inputTokens += u.inputTokens;
+      });
+      slot = resolved.slot;
+      let vecs: Float32Array[];
+      if (resolved.client.embedBatch) {
+        vecs = await resolved.client.embedBatch(texts, opts);
+      } else {
+        vecs = [];
+        const innerOpts: EmbeddingOptions = {
+          ...opts,
+          trace: { ...opts.trace, skipTelemetry: true },
+        };
+        for (const t of texts) {
+          vecs.push(await resolved.client.embed(t, innerOpts));
+        }
+      }
+      this.recordCall({ slot, opts, startMs, status: "ok", inputTokens });
+      return vecs;
+    } catch (err) {
+      const cls = classifyEmbedErr(err, Boolean(opts.signal?.aborted), isTimeoutSignal(opts.signal));
+      this.recordCall({
+        slot,
+        opts,
+        startMs,
+        status: cls.status,
+        errorCode: cls.errorCode,
+        inputTokens,
+      });
+      throw err;
+    }
   }
 }

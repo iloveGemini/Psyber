@@ -1,6 +1,13 @@
+import { SystemClock, type Clock } from "../core/clock.ts";
 import type { PsyberConfig } from "../core/config.ts";
 import { loadCredentials } from "../core/credentials.ts";
 import { redactSecrets } from "../core/redact.ts";
+import type {
+  LlmCallPurpose,
+  LlmCallStatus,
+  LlmCallTrace,
+  TelemetryStore,
+} from "../core/telemetry.ts";
 import { resolveByokSlot, withTimeoutSignal } from "./router.ts";
 
 const DEFAULT_GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -37,12 +44,14 @@ export interface ImageGenReferenceImage {
 }
 
 export interface ImageGenRequest {
+  purpose: LlmCallPurpose;
   prompt: string;
   aspectRatio?: ImageGenAspectRatio;
   imageSize?: ImageGenSize;
   background?: ImageGenBackground;
   referenceImages?: ImageGenReferenceImage[];
   signal?: AbortSignal;
+  trace?: LlmCallTrace;
 }
 
 export interface GeneratedImage {
@@ -315,9 +324,11 @@ export class GoogleImageGenClient implements ImageGenClient {
         await res.body?.cancel().catch(() => {});
         // 部分仅支持 IMAGE 模态的中转或端点会返回 400，回落做一次最小生图探测
         await this.generate({
+          purpose: "probe",
           prompt: "a single minimal white dot on a plain gray background",
           imageSize: "1K",
           signal: probeSignal,
+          trace: { skipTelemetry: true },
         });
         return;
       }
@@ -336,6 +347,35 @@ export interface DynamicImageGenClientDeps {
   getConfig: () => PsyberConfig;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  telemetry?: TelemetryStore;
+  clock?: Clock;
+}
+
+function isTimeoutSignal(signal?: AbortSignal): boolean {
+  return (signal?.reason as { name?: string } | undefined)?.name === "TimeoutError";
+}
+
+function classifyImageGenErr(
+  err: unknown,
+  aborted: boolean,
+  timedOut = false,
+): { status: LlmCallStatus; errorCode: string } {
+  const errName = err instanceof Error ? err.name : "";
+  // AbortSignal.timeout(...) 触发时 signal.aborted 也为 true，必须优先按 TimeoutError 归类为 timeout
+  if (timedOut || errName === "TimeoutError") return { status: "timeout", errorCode: "TIMEOUT" };
+  if (aborted) return { status: "aborted", errorCode: "ABORTED" };
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const lower = msg.toLowerCase();
+  if (lower.includes("timeout") || lower.includes("timed out") || errName === "TimeoutError") {
+    return { status: "timeout", errorCode: "TIMEOUT" };
+  }
+  if (lower.includes("429") || lower.includes("rate limit")) {
+    return { status: "error", errorCode: "RATE_LIMITED" };
+  }
+  if (lower.includes("401") || lower.includes("unauthorized") || lower.includes("invalid_api_key")) {
+    return { status: "error", errorCode: "AUTH_EXPIRED" };
+  }
+  return { status: "error", errorCode: "PROVIDER_ERROR" };
 }
 
 /**
@@ -346,14 +386,47 @@ export class DynamicImageGenClient implements ImageGenClient {
   constructor(private readonly deps: DynamicImageGenClientDeps) {}
 
   async generate(req: ImageGenRequest): Promise<ImageGenResponse> {
+    const clock = this.deps.clock ?? new SystemClock();
+    const shouldRecord = Boolean(this.deps.telemetry && !req.trace?.skipTelemetry);
+    const startMs = shouldRecord ? clock.now() : 0;
     const config = this.deps.getConfig();
     const creds = await loadCredentials(this.deps.dataDir);
     const resolved = resolveByokSlot(config, creds, "image_gen");
     if (!resolved.ok) {
+      if (shouldRecord && this.deps.telemetry) {
+        this.deps.telemetry.recordLlmCall({
+          purpose: req.purpose,
+          turnId: req.trace?.turnId,
+          sessionId: req.trace?.sessionId,
+          jobId: req.trace?.jobId,
+          provider: "unconfigured",
+          model: "unconfigured",
+          slot: req.trace?.slot ?? "image_gen",
+          status: "error",
+          stopReason: "error",
+          errorCode: "IMAGE_GEN_UNAVAILABLE",
+          durationMs: Math.max(0, clock.now() - startMs),
+        });
+      }
       throw new Error(resolved.reason);
     }
     const slot = resolved.slot;
     if (slot.kind !== "google") {
+      if (shouldRecord && this.deps.telemetry) {
+        this.deps.telemetry.recordLlmCall({
+          purpose: req.purpose,
+          turnId: req.trace?.turnId,
+          sessionId: req.trace?.sessionId,
+          jobId: req.trace?.jobId,
+          provider: slot.providerId,
+          model: slot.modelId,
+          slot: req.trace?.slot ?? "image_gen",
+          status: "error",
+          stopReason: "error",
+          errorCode: "UNSUPPORTED_PROVIDER",
+          durationMs: Math.max(0, clock.now() - startMs),
+        });
+      }
       throw new Error(
         `生图槽位当前仅支持 Google 原生协议（provider kind = google，当前为 ${slot.kind}）。如需使用中转站，请添加 Google 类型 Provider 并填入中转 baseUrl。`,
       );
@@ -366,6 +439,45 @@ export class DynamicImageGenClient implements ImageGenClient {
       fetchImpl: this.deps.fetchImpl,
       timeoutMs: this.deps.timeoutMs,
     });
-    return client.generate(req);
+    try {
+      const res = await client.generate(req);
+      if (shouldRecord && this.deps.telemetry) {
+        this.deps.telemetry.recordLlmCall({
+          purpose: req.purpose,
+          turnId: req.trace?.turnId,
+          sessionId: req.trace?.sessionId,
+          jobId: req.trace?.jobId,
+          provider: slot.providerId,
+          model: slot.modelId,
+          slot: req.trace?.slot ?? "image_gen",
+          status: "ok",
+          stopReason: "stop",
+          durationMs: Math.max(0, clock.now() - startMs),
+        });
+      }
+      return res;
+    } catch (err) {
+      if (shouldRecord && this.deps.telemetry) {
+        const cls = classifyImageGenErr(
+          err,
+          Boolean(req.signal?.aborted),
+          isTimeoutSignal(req.signal),
+        );
+        this.deps.telemetry.recordLlmCall({
+          purpose: req.purpose,
+          turnId: req.trace?.turnId,
+          sessionId: req.trace?.sessionId,
+          jobId: req.trace?.jobId,
+          provider: slot.providerId,
+          model: slot.modelId,
+          slot: req.trace?.slot ?? "image_gen",
+          status: cls.status,
+          stopReason: "error",
+          errorCode: cls.errorCode,
+          durationMs: Math.max(0, clock.now() - startMs),
+        });
+      }
+      throw err;
+    }
   }
 }

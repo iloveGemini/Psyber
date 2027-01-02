@@ -1,6 +1,13 @@
+import { SystemClock, type Clock } from "../core/clock.ts";
 import type { PsyberConfig } from "../core/config.ts";
 import { loadCredentials } from "../core/credentials.ts";
+import { noopLogger, type RuntimeLogger } from "../core/logger.ts";
 import { redactSecrets } from "../core/redact.ts";
+import {
+  estimateTokenCostUsd,
+  type LlmCallStatus,
+  type TelemetryStore,
+} from "../core/telemetry.ts";
 import type { AudioDigestClient, AudioDigestRequest } from "./audio_digest.ts";
 import {
   getCodeRouteMaxInlineBytes,
@@ -132,6 +139,9 @@ export interface DynamicMediaDigestClientDeps {
   /** 可注入构造工厂，供离线单测验证路由与载荷，零外网调用 */
   clientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
   timeoutMs?: number;
+  logger?: RuntimeLogger;
+  telemetry?: TelemetryStore;
+  clock?: Clock;
 }
 
 const defaultMediaDigestCatalog = new ModelCatalogService();
@@ -189,12 +199,13 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
     modality: MediaModality,
     scope: "background" | "foreground",
     signal?: AbortSignal,
-  ): Promise<ChatModelClient | null> {
+  ): Promise<{ client: ChatModelClient; slot: ResolvedByokSlot; slotName: string } | null> {
     const config = this.deps.getConfig();
     const creds = await loadCredentials(this.deps.dataDir);
     const catalog = this.deps.catalog ?? defaultMediaDigestCatalog;
 
     let slot: ResolvedByokSlot | null = null;
+    let slotName = "digest";
     if (scope === "background") {
       const resolved = resolveExplicitByokSlot(config, creds, "digest");
       if (!resolved.ok) return null;
@@ -205,6 +216,7 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
       });
       if (!caps || caps[modality].status !== "supported") return null;
       slot = resolved.slot;
+      slotName = "digest";
     } else {
       const resolved = resolveForegroundProxySlot({
         config,
@@ -215,6 +227,7 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
       });
       if (!resolved.ok) return null;
       slot = resolved.slot;
+      slotName = resolved.slotName;
     }
 
     if (slot.authMode === "oauth" && isOfficialOAuthKind(slot.kind)) {
@@ -234,13 +247,19 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
       }
     }
 
-    return this.deps.clientFactory
+    const client = this.deps.clientFactory
       ? this.deps.clientFactory(slot)
-      : buildPiAiChatClient(slot, catalog, { probeCache: this.deps.probeCache });
+      : buildPiAiChatClient(slot, catalog, {
+          probeCache: this.deps.probeCache,
+          logger: this.deps.logger ?? noopLogger,
+          telemetry: this.deps.telemetry,
+          clock: this.deps.clock,
+        });
+    return { client, slot, slotName };
   }
 
   private async runTextStream(opts: {
-    client: ChatModelClient;
+    resolved: { client: ChatModelClient; slot: ResolvedByokSlot; slotName: string };
     systemPrompt: string;
     content: Parameters<ChatModelClient["stream"]>[0]["messages"][0]["content"];
     maxTokens: number;
@@ -248,16 +267,28 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
     timeoutMs: number;
     signal?: AbortSignal;
   }): Promise<string | null> {
+    const clock = this.deps.clock ?? new SystemClock();
+    const startMs = clock.now();
     const { signal, cleanup } = withTimeoutSignal(opts.signal, opts.timeoutMs);
+    let status: LlmCallStatus = "ok";
+    let stopReason: string | undefined;
+    let errorCode: string | undefined;
+    let ttftMs: number | null = null;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheWriteTokens = 0;
+    let estimatedCostUsd = 0;
     try {
       let text = "";
-      for await (const chunk of opts.client.stream({
+      for await (const chunk of opts.resolved.client.stream({
+        purpose: "digest",
         systemPrompt: opts.systemPrompt,
         messages: [
           {
             role: "user",
             content: opts.content as never,
-            timestamp: Date.now(),
+            timestamp: startMs,
           },
         ],
         tools: [],
@@ -265,18 +296,97 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
         temperature: 0.2,
         thinkingLevel: "off",
         signal,
+        trace: {
+          slot: opts.resolved.slotName,
+          // 统一由 runTextStream 记录一次，兼容真实 PiAiChatClient 与注入 clientFactory 替身
+          skipTelemetry: true,
+        },
       })) {
-        if (signal.aborted) return null;
-        if (chunk.type === "error") return null;
+        if (signal.aborted) {
+          const isTimeout =
+            (signal.reason as { name?: string } | undefined)?.name === "TimeoutError" ||
+            (opts.signal?.reason as { name?: string } | undefined)?.name === "TimeoutError";
+          status = isTimeout ? "timeout" : "aborted";
+          errorCode = isTimeout ? "TIMEOUT" : "ABORTED";
+          return null;
+        }
+        if (chunk.type === "error") {
+          status = "error";
+          errorCode = chunk.code;
+          stopReason = "error";
+          return null;
+        }
         if (chunk.type === "text_delta") {
+          if (ttftMs === null && chunk.delta.length > 0) {
+            ttftMs = Math.max(0, clock.now() - startMs);
+          }
           text += chunk.delta;
+        } else if (chunk.type === "usage") {
+          inputTokens = chunk.inputTokens;
+          outputTokens = chunk.outputTokens;
+          cacheReadTokens = chunk.cacheReadTokens ?? 0;
+          cacheWriteTokens = chunk.cacheWriteTokens ?? 0;
+          estimatedCostUsd = chunk.estimatedCostUsd ?? 0;
+          if (chunk.stopReason) stopReason = chunk.stopReason;
         }
       }
+      // 内层流在 abort 时可能静默 return（不 yield 也不抛错），循环结束后必须复查 signal.aborted
+      if (signal.aborted) {
+        const isTimeout =
+          (signal.reason as { name?: string } | undefined)?.name === "TimeoutError" ||
+          (opts.signal?.reason as { name?: string } | undefined)?.name === "TimeoutError";
+        status = isTimeout ? "timeout" : "aborted";
+        errorCode = isTimeout ? "TIMEOUT" : "ABORTED";
+        return null;
+      }
       return cleanDigestOutput(text, opts.maxChars);
-    } catch {
+    } catch (err) {
+      const isTimeout =
+        (err instanceof Error && err.name === "TimeoutError") ||
+        (signal.reason as { name?: string } | undefined)?.name === "TimeoutError" ||
+        (opts.signal?.reason as { name?: string } | undefined)?.name === "TimeoutError";
+      status = isTimeout ? "timeout" : opts.signal?.aborted ? "aborted" : "error";
+      errorCode = isTimeout ? "TIMEOUT" : opts.signal?.aborted ? "ABORTED" : "PROVIDER_ERROR";
       return null;
     } finally {
       cleanup();
+      if (this.deps.telemetry) {
+        if (estimatedCostUsd <= 0 && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheWriteTokens > 0)) {
+          const cat = this.deps.catalog ?? defaultMediaDigestCatalog;
+          const slot = opts.resolved.slot;
+          const meta = cat.lookup(slot.modelId, {
+            providerHint:
+              slot.kind === "openai-compat" || slot.kind === "openrouter"
+                ? undefined
+                : slot.kind === "google-vertex"
+                  ? "google"
+                  : slot.kind,
+            override: slot.metadataOverride,
+          });
+          estimatedCostUsd = estimateTokenCostUsd(meta?.cost, {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+          });
+        }
+        this.deps.telemetry.recordLlmCall({
+          purpose: "digest",
+          provider: opts.resolved.slot.providerId,
+          model: opts.resolved.slot.modelId,
+          slot: opts.resolved.slotName,
+          status,
+          stopReason: stopReason ?? (status === "ok" ? "stop" : "error"),
+          errorCode: errorCode ?? null,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          estimatedCostUsd,
+          ttftMs,
+          durationMs: Math.max(0, clock.now() - startMs),
+        });
+      }
     }
   }
 
@@ -285,8 +395,8 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
     scope: "background" | "foreground" = "foreground",
   ): Promise<string | null> {
     if (!req.images || req.images.length === 0) return null;
-    const client = await this.resolveClientForModality("image", scope, req.signal);
-    if (!client) return null;
+    const resolved = await this.resolveClientForModality("image", scope, req.signal);
+    if (!resolved) return null;
     const contextLine = req.contextHint?.trim()
       ? `用户附言（仅供参考上下文，不要复述附言本身）：${redactSecrets(req.contextHint.trim().slice(0, 160)).text}\n`
       : "";
@@ -296,7 +406,7 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
         ? `${contextLine}以下是一段约 ${Math.max(1, Math.round(req.durationSec ?? 1))} 秒短视频按时间顺序提取的 ${req.images.length} 张关键帧，请概括这段视频的画面内容与动作变化。`
         : `${contextLine}请客观概括以下 ${req.images.length} 张图片的画面内容。`;
     return this.runTextStream({
-      client,
+      resolved,
       systemPrompt: IMAGE_DIGEST_SYSTEM_PROMPT,
       content: [{ type: "text", text: instruction }, ...req.images],
       maxTokens: 512,
@@ -311,8 +421,8 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
     scope: "background" | "foreground" = "foreground",
   ): Promise<string | null> {
     if (!req.audioBase64.trim()) return null;
-    const client = await this.resolveClientForModality("audio", scope, req.signal);
-    if (!client) return null;
+    const resolved = await this.resolveClientForModality("audio", scope, req.signal);
+    if (!resolved) return null;
     const isFullSong = req.mode === "music_full";
     const defaultTimeout = isFullSong
       ? Math.max(this.deps.timeoutMs ?? DEFAULT_MEDIA_DIGEST_TIMEOUT_MS, FULL_SONG_MEDIA_DIGEST_TIMEOUT_MS)
@@ -324,7 +434,7 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
           ? MAX_FULL_SONG_AUDIO_DIGEST_CHARS
           : MAX_AUDIO_DIGEST_CHARS;
     return this.runTextStream({
-      client,
+      resolved,
       systemPrompt: isFullSong ? FULL_SONG_AUDIO_DIGEST_SYSTEM_PROMPT : AUDIO_DIGEST_SYSTEM_PROMPT,
       content: [
         { type: "text", text: buildAudioInstruction(req) },
@@ -353,8 +463,8 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
       const rawBytes = Math.floor((req.videoBase64.replace(/=+$/, "").length * 3) / 4);
       if (rawBytes > maxInlineBytes) return null;
     }
-    const client = await this.resolveClientForModality("video", scope, req.signal);
-    if (!client) return null;
+    const resolved = await this.resolveClientForModality("video", scope, req.signal);
+    if (!resolved) return null;
     const contextLine = req.contextHint?.trim()
       ? `用户附言（仅供参考语境，不要复述附言本身）：${redactSecrets(req.contextHint.trim().slice(0, 160)).text}\n`
       : "";
@@ -364,7 +474,7 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
         : "";
     const instruction = `${contextLine}以下是一段${secPart}短视频，请按时间顺序客观概括画面动作、关键文字与声音内容。`;
     return this.runTextStream({
-      client,
+      resolved,
       systemPrompt: VIDEO_DIGEST_SYSTEM_PROMPT,
       content: [
         { type: "text", text: instruction },

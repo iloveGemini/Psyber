@@ -6,6 +6,12 @@ import {
   vagueWhen,
 } from "../core/clock.ts";
 import { detectServiceDevice } from "../core/config.ts";
+import {
+  computePrefixHash,
+  doesProviderSupportPromptCache,
+  type PrefixCacheTraceMeta,
+  type PrefixResetReason,
+} from "../core/telemetry.ts";
 import { foldHistoricalToolResult } from "./tool_result_folding.ts";
 import { readPrompt, renderPromptVariables, stripFrontmatter } from "../core/prompts.ts";
 import { redactSecrets } from "../core/redact.ts";
@@ -105,6 +111,11 @@ export interface ContextAssemblerHost {
  */
 export class DirectContextAssembler {
   private staticPrefixSnapshot: string | null = null;
+  private pendingPrefixResetReason: PrefixResetReason | null = "restart";
+  private readonly lastPrefixBySession = new Map<
+    string,
+    { prefixHash: string; modelKey: string; lastTurnAtMs: number }
+  >();
   private sessionBaselineSnapshot: SessionBaselineSnapshot | null = null;
   private pendingInitialBaselinePersist: {
     sessionId: string;
@@ -139,14 +150,103 @@ export class DirectContextAssembler {
     private readonly host: ContextAssemblerHost,
   ) {}
 
-  resetStaticPrefixCache(): void {
+  resetStaticPrefixCache(reason?: PrefixResetReason): void {
     this.staticPrefixSnapshot = null;
+    if (reason !== undefined) {
+      this.pendingPrefixResetReason = reason;
+    }
     this.sessionBaselineSnapshot = null;
     this.pendingInitialBaselinePersist = null;
     this.lastAnnouncedStateLongTerm = null;
     this.prefixDeltaStateLongTerm = null;
     this.lastAnnouncedPrefixBodies.clear();
     this.injectedStickerIds.clear();
+  }
+
+  /**
+   * 构造首步请求的 Static Prefix 稳定性与缓存观测元数据（消耗 pendingPrefixResetReason）。
+   * 不在此处写入 lastPrefixBySession，待首步发包完成后再调用 commitTurnPrefixSent 避免失败重试污染基线。
+   */
+  buildTurnPrefixMeta(params: {
+    sessionId: string;
+    systemPrompt: string;
+    continuityChars: number;
+    historyChars: number;
+    runtimeChars: number;
+    recallChars: number;
+    provider?: string;
+    model?: string;
+    providerKind?: string;
+    nowMs: number;
+  }): PrefixCacheTraceMeta {
+    const prefixHash = computePrefixHash(params.systemPrompt);
+    const provider = params.provider?.trim() || "unknown";
+    const model = params.model?.trim() || "unknown";
+    const modelKey = `${provider}:${model}`;
+    const prev = this.lastPrefixBySession.get(params.sessionId);
+
+    let sameSessionAndModel = false;
+    let prefixChanged = false;
+    let resetReason: PrefixResetReason | null = this.pendingPrefixResetReason;
+    let prevTurnGapSec: number | null = null;
+
+    if (!prev) {
+      sameSessionAndModel = false;
+      prefixChanged = false;
+      resetReason = resetReason ?? "session_start";
+    } else {
+      prevTurnGapSec = Math.max(0, Math.floor((params.nowMs - prev.lastTurnAtMs) / 1000));
+      prefixChanged = prev.prefixHash !== prefixHash;
+      if (prev.modelKey !== modelKey) {
+        sameSessionAndModel = false;
+        resetReason = resetReason ?? "model_switch";
+      } else {
+        sameSessionAndModel = true;
+      }
+    }
+    this.pendingPrefixResetReason = null;
+
+    return {
+      prefixHash,
+      prefixChanged,
+      resetReason,
+      prevTurnGapSec,
+      providerSupportsCache: doesProviderSupportPromptCache(
+        provider,
+        model,
+        params.providerKind,
+      ),
+      sameSessionAndModel,
+      targetModelKey: modelKey,
+      contextChars: {
+        system: params.systemPrompt.length,
+        continuity: params.continuityChars,
+        history: params.historyChars,
+        runtime: params.runtimeChars,
+        recall: params.recallChars,
+      },
+    };
+  }
+
+  commitTurnPrefixSent(params: {
+    sessionId: string;
+    prefixHash?: string;
+    provider?: string;
+    model?: string;
+    nowMs: number;
+  }): void {
+    if (!params.prefixHash) return;
+    const provider = params.provider?.trim() || "unknown";
+    const model = params.model?.trim() || "unknown";
+    if (this.lastPrefixBySession.size >= 64) {
+      const oldest = this.lastPrefixBySession.keys().next().value;
+      if (oldest !== undefined) this.lastPrefixBySession.delete(oldest);
+    }
+    this.lastPrefixBySession.set(params.sessionId, {
+      prefixHash: params.prefixHash,
+      modelKey: `${provider}:${model}`,
+      lastTurnAtMs: params.nowMs,
+    });
   }
 
   clearSessionCaches(): void {
@@ -841,6 +941,10 @@ export class DirectContextAssembler {
     injectedDoorNoteMaxId: string | null;
     deliveredDueKeys: string[];
     recallCount: number;
+    recallChars: number;
+    recallMs: number;
+    mediaPrepMs: number;
+    runtimeChars: number;
     lessonPins: RecalledLessonPin[];
     activitySnapshot?: object;
   }> {
@@ -1002,8 +1106,11 @@ export class DirectContextAssembler {
     // 同一未编辑用户消息在 API 报错重试或 reroll 时直接复用首轮召回结果，避免重复调用 Embedding / Decision
     const recallQuery = redactSecrets(opts.userText).text.trim();
     let recallCount = 0;
+    let recallChars = 0;
+    let recallMs = 0;
     let lessonPins: RecalledLessonPin[] = [];
     if (opts.mode === "chat" && recallQuery.length > 0) {
+      const recallStartMs = this.deps.clock.now();
       const normalizedHint = effectiveActivityHint ?? "";
       const cachedRecall = opts.userEventId ? this.turnRecallCache.get(opts.userEventId) : undefined;
       if (
@@ -1015,6 +1122,7 @@ export class DirectContextAssembler {
         recallCount = cachedRecall.recallCount;
         lessonPins = cachedRecall.lessonPins ? [...cachedRecall.lessonPins] : [];
         if (cachedRecall.renderedBlock) {
+          recallChars = cachedRecall.renderedBlock.length;
           ctxBlocks.push(cachedRecall.renderedBlock);
         }
         if (this.deps.db && cachedRecall.recallCount > 0) {
@@ -1038,7 +1146,7 @@ export class DirectContextAssembler {
 
         const timeSlot = computeSituationTimeSlot(nowMs, tz);
         const ambientRegion = cfg.perception?.ambient?.region ?? "CN";
-        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+        const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir, this.deps.logger);
         const dayType: "workday" | "offday" = isAmbientWorkday(
           localDay(nowMs, tz),
           ambientRegion,
@@ -1094,6 +1202,7 @@ export class DirectContextAssembler {
           decisionClient: this.deps.decisionClient,
           promptsDir: this.deps.promptsDir,
           recallConfig: cfg.recall,
+          logger: this.deps.logger,
         });
         recallCount = recalled.items.length + (recalled.verbatimItems?.length ?? 0);
         lessonPins = recalled.lessonPins ?? [];
@@ -1117,6 +1226,7 @@ export class DirectContextAssembler {
           }
         }
         if (renderedBlock) {
+          recallChars = renderedBlock.length;
           ctxBlocks.push(renderedBlock);
         }
         if (opts.userEventId && !recalled.timedOut) {
@@ -1158,6 +1268,7 @@ export class DirectContextAssembler {
               // 架子反查失败不阻断召回
             }
           }
+          recallChars = renderedBlock.length;
           ctxBlocks.push(renderedBlock);
         }
         if (opts.userEventId) {
@@ -1175,6 +1286,7 @@ export class DirectContextAssembler {
           });
         }
       }
+      recallMs = Math.max(0, this.deps.clock.now() - recallStartMs);
     }
 
     if (activeActivityCtx?.promptBlock) {
@@ -1199,6 +1311,7 @@ export class DirectContextAssembler {
     const audioSyncProxyCaps = this.host.getSyncProxyCapabilities("audio");
     const videoSyncProxyCaps = this.host.getSyncProxyCapabilities("video");
 
+    const mediaPrepStartMs = this.deps.clock.now();
     const imageBlocks: ChatImageContent[] = [];
     const audioBlocks: ChatAudioContent[] = [];
     const videoBlocks: ChatVideoContent[] = [];
@@ -1487,6 +1600,7 @@ export class DirectContextAssembler {
       }
     }
 
+    const mediaPrepMs = Math.max(0, this.deps.clock.now() - mediaPrepStartMs);
     const textWithVoice = formatUserTextWithVoice(
       opts.userText,
       opts.voiceClip,
@@ -1559,6 +1673,10 @@ export class DirectContextAssembler {
       injectedDoorNoteMaxId,
       deliveredDueKeys,
       recallCount,
+      recallChars,
+      recallMs,
+      mediaPrepMs,
+      runtimeChars: runtimeBlock.length,
       lessonPins,
       ...(activeActivityCtx?.snapshot ? { activitySnapshot: activeActivityCtx.snapshot } : {}),
     };

@@ -415,6 +415,7 @@ describe("系统音频摘要适配器与聊天全链路", () => {
     try {
       const chunks: string[] = [];
       for await (const chunk of builtClient.stream({
+        purpose: "chat",
         systemPrompt: "sys",
         tools: [],
         thinkingLevel: "off",
@@ -760,6 +761,7 @@ describe("系统音频摘要适配器与聊天全链路", () => {
       cfg.llm!.slots.chat = { provider: "ds", model: "primary-audio" };
       cfg.llm!.slots.fallbacks = [{ provider: "ds", model: "deepseek-chat" }];
       for await (const _chunk of dynChat.stream({
+        purpose: "chat",
         systemPrompt: "sys",
         tools: [],
         messages: [

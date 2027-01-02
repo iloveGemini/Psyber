@@ -516,6 +516,7 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
       try {
         const [queryVec, cardChunks] = await Promise.all([
           deps.embedding.embed(query, {
+            purpose: "embedding",
             signal: AbortSignal.timeout(SEARCH_EMBED_TIMEOUT_MS),
             taskType: "query",
           }),

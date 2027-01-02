@@ -1,4 +1,6 @@
 import type { PerceptionWeatherConfig } from "../core/config.ts";
+import { noopLogger, type RuntimeLogger } from "../core/logger.ts";
+import type { TelemetryStore } from "../core/telemetry.ts";
 import type {
   WeatherChangeKind,
   WeatherConditionGroup,
@@ -191,6 +193,8 @@ export async function fetchOpenMeteoWeather(opts: {
   fetchImpl?: typeof fetch;
   /** 是否顺带拉取空气质量 US AQI（默认 true，失败静默降级） */
   fetchAqi?: boolean;
+  logger?: RuntimeLogger;
+  telemetry?: TelemetryStore;
 }): Promise<WeatherSnapshot | null> {
   const fetchFn = opts.fetchImpl ?? fetch;
   let lat = opts.cfg.latitude;
@@ -222,17 +226,63 @@ export async function fetchOpenMeteoWeather(opts: {
     `&hourly=temperature_2m&daily=sunrise,sunset&past_days=1&forecast_days=1&timezone=auto`;
 
   const fetchForecastWithRetry = async (): Promise<Response> => {
+    const logger = opts.logger ?? noopLogger;
     let retryDelayMs = 150;
     try {
       const r = await fetchFn(url, { signal: AbortSignal.timeout(8_000) });
       if (r.ok || (r.status < 500 && r.status !== 429)) return r;
-      if (r.status === 429) retryDelayMs = 300;
+      if (r.status === 429) {
+        retryDelayMs = 300;
+        logger.warn("perception", "upstream.rate_limited", "天气上游 Open-Meteo 触发限流（429），即将重试", {
+          code: "HTTP_429",
+          meta: { upstream: "weather", httpStatus: 429 },
+        });
+        opts.telemetry?.recordRuntimeEvent({
+          category: "upstream",
+          name: "weather",
+          status: "rate_limited",
+          code: "HTTP_429",
+          metrics: { httpStatus: 429, retryCount: 1 },
+        });
+      }
       await r.body?.cancel().catch(() => {});
     } catch {
       // 偶发 socket 关闭/超时时短暂退避重试一次
     }
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-    return await fetchFn(url, { signal: AbortSignal.timeout(8_000) });
+    try {
+      const r2 = await fetchFn(url, { signal: AbortSignal.timeout(8_000) });
+      if (!r2.ok) {
+        const is429 = r2.status === 429;
+        logger.warn(
+          "perception",
+          is429 ? "upstream.rate_limited" : "upstream.error",
+          is429 ? "天气上游 Open-Meteo 重试后仍限流" : `天气上游 Open-Meteo 返回 HTTP ${r2.status}`,
+          { code: `HTTP_${r2.status}`, meta: { upstream: "weather", httpStatus: r2.status } },
+        );
+        opts.telemetry?.recordRuntimeEvent({
+          category: "upstream",
+          name: "weather",
+          status: is429 ? "rate_limited" : "failed",
+          code: `HTTP_${r2.status}`,
+          metrics: { httpStatus: r2.status, retryCount: 1 },
+        });
+      }
+      return r2;
+    } catch (err) {
+      logger.warn("perception", "upstream.error", "天气上游 Open-Meteo 请求失败", {
+        code: err instanceof Error ? err.name : "NETWORK_ERROR",
+        meta: { upstream: "weather" },
+      });
+      opts.telemetry?.recordRuntimeEvent({
+        category: "upstream",
+        name: "weather",
+        status: "failed",
+        code: err instanceof Error ? err.name : "NETWORK_ERROR",
+        metrics: { retryCount: 1 },
+      });
+      throw err;
+    }
   };
 
   const [res, usAqi] = await Promise.all([

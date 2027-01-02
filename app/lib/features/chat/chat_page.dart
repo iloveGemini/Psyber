@@ -620,7 +620,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                 }
               }
             }
-          } catch (_) {
+          } catch (err) {
+            widget.controller.diagnosticsBuffer.record(
+              level: 'warn',
+              category: 'media',
+              event: 'video.compress_failed',
+              msg: '短视频压缩或上传失败（${err.runtimeType}），已回落关键帧',
+            );
             // 原片压缩或上传失败时不阻断发送，温和回落为关键帧模式
           }
         }
@@ -1459,6 +1465,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                 pendingSticker: _pendingSticker,
                                                 profile:
                                                     widget.controller.profileNotifier.value,
+                                                diagnosticsBuffer:
+                                                    widget.controller.diagnosticsBuffer,
                                                 uploadingImage: _uploadingImage,
                                                 sending: _sending,
                                                 isReplying: activeTurn != null,

@@ -4,6 +4,7 @@ import type { Clock } from "../core/clock.ts";
 import { addCalendarDays, localDay, weekdayOfDay } from "../core/clock.ts";
 import { mergeRadarConfig, type PsyberConfig } from "../core/config.ts";
 import { commitMemoryPaths } from "../core/git.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
 import {
   ThinkingBlockAccumulator,
@@ -59,6 +60,7 @@ export interface LiteReplayDayDeps {
   chatModel: ChatModelClient;
   getConfig?: () => PsyberConfig;
   retryDelaysMs?: number[];
+  logger?: RuntimeLogger;
 }
 
 export interface LiteReplayDayOutcome {
@@ -509,6 +511,7 @@ export async function runLiteReplayDayTask(
 
         try {
           for await (const chunk of chatModel.stream({
+            purpose: "replay_lite",
             systemPrompt,
             messages,
             tools: MEMORY_5_TOOL_DEFINITIONS,
@@ -561,8 +564,20 @@ export async function runLiteReplayDayTask(
           isTransientError(attemptError.code, attemptError.message, attemptError.retryable);
         if (canRetry) {
           const waitMs = retryDelays[attempt]!;
-          console.warn(
-            `[lite-replay] step ${step + 1} 遇到瞬时错误 (${attemptError.code}: ${attemptError.message})，${Math.round(waitMs / 1000)}s 后重试 (${attempt + 1}/${retryDelays.length})...`,
+          (deps.logger ?? noopLogger).warn(
+            "tidy",
+            "llm.retry",
+            "精简搬家日结遇到瞬时错误，准备退避重试",
+            {
+              code: attemptError.code,
+              meta: {
+                step: step + 1,
+                attempt: attempt + 1,
+                maxAttempts: retryDelays.length,
+                waitMs,
+                error: sanitizeLogError(attemptError.message, deps.dataDir),
+              },
+            },
           );
           await sleepWithAbort(waitMs, opts.signal);
           if (opts.signal?.aborted) {

@@ -49,6 +49,7 @@ describe("LLM Prompt Debug 日志工具（prompt_debug.ts）", () => {
       const chatRes = debugLogChatPrompt(
         { provider: "openai", modelId: "gpt-5", api: "openai-responses" },
         {
+          purpose: "chat",
           systemPrompt: "sys prompt",
           messages: [
             {
@@ -124,6 +125,7 @@ describe("LLM Prompt Debug 日志工具（prompt_debug.ts）", () => {
       const fullMd = formatChatPromptMarkdown(
         { provider: "anthropic", modelId: "claude" },
         {
+          purpose: "chat",
           systemPrompt: "sys",
           messages: [],
           tools: [{ name: "read", description: "read card", parameters: { type: "object" } }],

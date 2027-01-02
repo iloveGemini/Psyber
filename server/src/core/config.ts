@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import type { LogLevel } from "./logger.ts";
 
 export type DoorState = "open" | "quiet" | "closed" | "cooling_off" | "departed";
 
@@ -663,6 +664,92 @@ export function mergeReviewConfig(
   return {
     enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_REVIEW_CONFIG.enabled),
     timeoutMs,
+  };
+}
+
+/**
+ * 运行日志与诊断观测配置（Spec 15 §5，集中维护于 <dataDir>/config.json 的 diagnostics 节点）。
+ * 关闭 enabled 仅停止常规运行日志与派生统计表写入，进程级崩溃兜底记录始终保留。
+ */
+export interface DiagnosticsConfig {
+  /** 常规运行日志与派生统计总开关（默认 true；关闭后省去观测 I/O，不关闭崩溃记录） */
+  enabled: boolean;
+  /** 写入 logs/system.jsonl 的最低级别（默认 "info"） */
+  fileLevel: LogLevel;
+  /** 同步回显到 stderr 的最低级别（默认 "warn"） */
+  consoleLevel: LogLevel;
+  /** 单个 system.jsonl 轮转体积上限（单位：MiB，默认 4，范围 1..20） */
+  logMaxFileMb: number;
+  /** system.jsonl 含轮转份数最大保留数（单位：个，默认 3，范围 1..10） */
+  logMaxFiles: number;
+  /** SQLite 派生统计表保留天数（单位：天，默认 30，范围 7..90） */
+  retentionDays: number;
+  /** 互斥锁等待超过该阈值记 lock.slow_wait 警告（单位：毫秒，默认 2000，范围 200..30000） */
+  slowLockMs: number;
+  /** 单轮对话总耗时超过该阈值记 engine.slow_turn 摘要警告（单位：毫秒，默认 15000，范围 3000..120000） */
+  slowTurnMs: number;
+}
+
+export const DEFAULT_DIAGNOSTICS_CONFIG: DiagnosticsConfig = {
+  enabled: true,
+  fileLevel: "info",
+  consoleLevel: "warn",
+  logMaxFileMb: 4,
+  logMaxFiles: 3,
+  retentionDays: 30,
+  slowLockMs: 2_000,
+  slowTurnMs: 15_000,
+};
+
+function isLogLevel(v: unknown): v is LogLevel {
+  return v === "debug" || v === "info" || v === "warn" || v === "error";
+}
+
+export function mergeDiagnosticsConfig(
+  base?: Partial<DiagnosticsConfig>,
+  patch?: Partial<DiagnosticsConfig>,
+): DiagnosticsConfig {
+  const b = isPlainRecord(base) ? (base as Partial<DiagnosticsConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<DiagnosticsConfig>) : undefined;
+  const clampInt = (raw: number, min: number, max: number) =>
+    Math.max(min, Math.min(max, Math.floor(raw)));
+  return {
+    enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_DIAGNOSTICS_CONFIG.enabled),
+    fileLevel: isLogLevel(p?.fileLevel)
+      ? p.fileLevel
+      : isLogLevel(b?.fileLevel)
+        ? b.fileLevel
+        : DEFAULT_DIAGNOSTICS_CONFIG.fileLevel,
+    consoleLevel: isLogLevel(p?.consoleLevel)
+      ? p.consoleLevel
+      : isLogLevel(b?.consoleLevel)
+        ? b.consoleLevel
+        : DEFAULT_DIAGNOSTICS_CONFIG.consoleLevel,
+    logMaxFileMb: clampInt(
+      pickFinite(b?.logMaxFileMb, p?.logMaxFileMb, DEFAULT_DIAGNOSTICS_CONFIG.logMaxFileMb),
+      1,
+      20,
+    ),
+    logMaxFiles: clampInt(
+      pickFinite(b?.logMaxFiles, p?.logMaxFiles, DEFAULT_DIAGNOSTICS_CONFIG.logMaxFiles),
+      1,
+      10,
+    ),
+    retentionDays: clampInt(
+      pickFinite(b?.retentionDays, p?.retentionDays, DEFAULT_DIAGNOSTICS_CONFIG.retentionDays),
+      7,
+      90,
+    ),
+    slowLockMs: clampInt(
+      pickFinite(b?.slowLockMs, p?.slowLockMs, DEFAULT_DIAGNOSTICS_CONFIG.slowLockMs),
+      200,
+      30_000,
+    ),
+    slowTurnMs: clampInt(
+      pickFinite(b?.slowTurnMs, p?.slowTurnMs, DEFAULT_DIAGNOSTICS_CONFIG.slowTurnMs),
+      3_000,
+      120_000,
+    ),
   };
 }
 
@@ -2369,6 +2456,8 @@ export interface PsyberConfig {
   radar?: RadarConfig;
   /** 记忆整理写后独立复核与自主修订配置（缺失字段自动回落 DEFAULT_REVIEW_CONFIG） */
   review?: ReviewConfig;
+  /** 运行日志与诊断观测配置（缺失字段自动回落 DEFAULT_DIAGNOSTICS_CONFIG） */
+  diagnostics?: DiagnosticsConfig;
   /** 历史工具返回跨轮折叠配置（缺失字段自动回落 DEFAULT_TOOL_RESULT_FOLDING_CONFIG） */
   toolResultFolding?: ToolResultFoldingConfig;
   /** 引用感知媒体仓分级清理配置（缺失字段自动回落 DEFAULT_MEDIA_CLEANUP_CONFIG） */
@@ -2519,6 +2608,7 @@ export async function loadOrCreateConfig(
       recall: mergeRecallConfig(),
       radar: mergeRadarConfig(),
       review: mergeReviewConfig(),
+      diagnostics: mergeDiagnosticsConfig(),
       toolResultFolding: mergeToolResultFoldingConfig(),
       mediaCleanup: mergeMediaCleanupConfig(),
       backup: mergeBackupConfig(),
@@ -2561,6 +2651,7 @@ export async function loadOrCreateConfig(
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
     review: mergeReviewConfig(cfg.review),
+    diagnostics: mergeDiagnosticsConfig(cfg.diagnostics),
     toolResultFolding: mergeToolResultFoldingConfig(cfg.toolResultFolding),
     mediaCleanup: mergeMediaCleanupConfig(cfg.mediaCleanup),
     backup: mergeBackupConfig(cfg.backup),

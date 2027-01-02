@@ -3,8 +3,10 @@ import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Clock, TurnEnvelope } from "../core/clock.ts";
 import type { DoorState, PsyberConfig } from "../core/config.ts";
+import type { RuntimeLogger } from "../core/logger.ts";
 import type { MediaStore } from "../core/media.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
+import type { LlmCallPurpose, TelemetryStore } from "../core/telemetry.ts";
 import type { AudioDigestClient } from "../llm/audio_digest.ts";
 import type { ModelProbeCacheStore } from "../llm/capabilities.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
@@ -920,6 +922,10 @@ export interface DirectEngineDeps {
   /** 可选模型目录与探针缓存（用于动态解析三层能力视图） */
   modelCatalog?: ModelCatalogService;
   probeCache?: ModelProbeCacheStore;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
+  /** 可选派生统计存储（记录 turn_timing 等） */
+  telemetry?: TelemetryStore;
   /** 可选活跃活动提供者（如内置 cinema 观影插件，用于在 Dynamic Tail 零延迟注入实时画面与时间轴） */
   activityProvider?: ActiveActivityProvider;
   /** 可选自主作息提供者（Dynamic Tail 客观展示下次唤醒/额度，聊着天到点时顺手递送并在成功落盘后确认消费） */
@@ -1255,4 +1261,46 @@ export function formatHistoryUserContentWithSticker(
   if (notes.length === 0) return base;
   const suffix = notes.join("\n");
   return base.trim() ? `${base}\n${suffix}` : suffix;
+}
+
+/** 区分主对话 / 普通唤醒 / 独处轮次对应的 LLM 调用用途标签 */
+export function resolveTurnLlmPurpose(
+  mode: "chat" | "wake",
+  wakeReason?: string | null,
+): LlmCallPurpose {
+  if (mode === "chat") return "chat";
+  const r = wakeReason?.trim() ?? "";
+  if (r.startsWith("独处自处轮") || r.startsWith("独处自约闹钟")) {
+    return "solitude";
+  }
+  return "wake";
+}
+
+/** 单轮耗时分段累加器（供 DirectEngine 记录 runtime_events_stats turn_timing 与 engine.slow_turn） */
+export class TurnTimingAccumulator {
+  lockWaitMs = 0;
+  recallMs = 0;
+  assembleMs = 0;
+  mediaPrepMs = 0;
+  ttftMs: number | null = null;
+  llmTotalMs = 0;
+  toolsTotalMs = 0;
+  persistMs = 0;
+  toolCallsCount = 0;
+  silent = false;
+
+  toMetrics(): Record<string, unknown> {
+    return {
+      lockWaitMs: Math.round(Math.max(0, this.lockWaitMs)),
+      recallMs: Math.round(Math.max(0, this.recallMs)),
+      assembleMs: Math.round(Math.max(0, this.assembleMs)),
+      mediaPrepMs: Math.round(Math.max(0, this.mediaPrepMs)),
+      ttftMs: this.ttftMs !== null ? Math.round(Math.max(0, this.ttftMs)) : null,
+      llmTotalMs: Math.round(Math.max(0, this.llmTotalMs)),
+      toolsTotalMs: Math.round(Math.max(0, this.toolsTotalMs)),
+      persistMs: Math.round(Math.max(0, this.persistMs)),
+      toolCallsCount: Math.max(0, Math.round(this.toolCallsCount)),
+      silent: this.silent,
+    };
+  }
 }

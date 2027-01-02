@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../../core/diagnostics/client_diagnostics_buffer.dart';
 import '../../../core/media/system_audio_bridge.dart';
 import '../../../core/media/voice_bridge.dart';
 import '../../../core/models/models.dart';
@@ -83,6 +84,7 @@ class AdaptiveComposer extends StatefulWidget {
     this.pendingSystemAudioClip,
     this.pendingSticker,
     this.profile,
+    this.diagnosticsBuffer,
     required this.uploadingImage,
     required this.sending,
     this.isReplying = false,
@@ -120,6 +122,7 @@ class AdaptiveComposer extends StatefulWidget {
   final PendingSystemAudioClip? pendingSystemAudioClip;
   final StickerView? pendingSticker;
   final ConnectionProfile? profile;
+  final ClientDiagnosticsBuffer? diagnosticsBuffer;
   final bool uploadingImage;
   final bool sending;
   final bool isReplying;
@@ -601,6 +604,12 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
         unawaited(HapticFeedback.selectionClick());
       }
     } catch (err) {
+      widget.diagnosticsBuffer?.record(
+        level: 'warn',
+        category: 'media',
+        event: 'voice.record_start_failed',
+        msg: '启动语音录制失败（${err.runtimeType}）',
+      );
       _resetVoiceState();
       _showVoiceToast('无法启动录音：$err');
     }
@@ -806,6 +815,12 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
       }
       unawaited(HapticFeedback.selectionClick());
     } catch (err) {
+      widget.diagnosticsBuffer?.record(
+        level: 'warn',
+        category: 'media',
+        event: 'system_audio.capture_start_failed',
+        msg: '启动系统音频采集失败（${err.runtimeType}）',
+      );
       if (_systemAudioMode == _SystemAudioCaptureMode.capturing) {
         _resetSystemAudioState();
         _showVoiceToast('无法启动电脑音频录制：$err');
@@ -829,6 +844,12 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     try {
       result = await _systemAudioBridge.stopCapture();
     } catch (err) {
+      widget.diagnosticsBuffer?.record(
+        level: 'warn',
+        category: 'media',
+        event: 'system_audio.capture_stop_failed',
+        msg: '结束系统音频采集失败（${err.runtimeType}）',
+      );
       _resetSystemAudioState();
       _showVoiceToast('电脑音频录制结束失败：$err');
       return;

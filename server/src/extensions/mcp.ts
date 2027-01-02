@@ -7,6 +7,7 @@ import {
 } from "../core/config.ts";
 import type { StoredCredentials } from "../core/credentials.ts";
 import { DEFAULT_LLM_IMAGE_HARD_BYTES } from "../core/image_compress.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import type { ToolRegistry, ToolResult, ToolResultImage } from "../tools/registry.ts";
 import {
   IsolatedChromeCompanion,
@@ -730,6 +731,7 @@ interface ManagedServerEntry {
   tools: string[];
   lastError?: string;
   reconnectAttempts: number;
+  restartCount: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -754,6 +756,8 @@ export interface McpManagerDeps {
     serverId: string,
     cfg: McpCompanionChromeConfig,
   ) => CompanionChromeController;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
 }
 
 function normalizeMcpImageMime(raw?: string): string {
@@ -978,6 +982,21 @@ export class McpManager {
     return Array.from(this.entries.values()).map((e) => this.toStatusView(e));
   }
 
+  /** 返回运行诊断所需的极简 MCP 连接与重启计数快照 */
+  getDiagnosticsSnapshot(): Array<{
+    id: string;
+    enabled: boolean;
+    status: McpServerStatus;
+    restartCount: number;
+  }> {
+    return Array.from(this.entries.values()).map((e) => ({
+      id: e.config.id,
+      enabled: e.config.enabled,
+      status: e.status,
+      restartCount: e.restartCount,
+    }));
+  }
+
   /**
    * 校验某个 MCP 工具是否允许通过服务端安全盲填直调通道调用：
    * - 仅允许本机 stdio 浏览器 MCP（默认仅 huashu-chrome，或显式开启 companionChrome 的本机服务），
@@ -1148,6 +1167,7 @@ export class McpManager {
       status: cfg.enabled ? "degraded" : "disabled",
       tools: [],
       reconnectAttempts: 0,
+      restartCount: 0,
       reconnectTimer: null,
     };
     this.entries.set(cfg.id, entry);
@@ -1163,6 +1183,7 @@ export class McpManager {
         : new IsolatedChromeCompanion(entry.config.id, cc, {
             dataDir: this.deps.dataDir,
             killGraceMs: this.deps.killGraceMs,
+            logger: this.deps.logger,
           });
     }
     return entry.companionChrome;
@@ -1209,6 +1230,7 @@ export class McpManager {
     if (entry.reconnectAttempts >= delays.length) return;
     const delayMs = delays[entry.reconnectAttempts]!;
     entry.reconnectAttempts += 1;
+    entry.restartCount += 1;
     if (entry.reconnectTimer !== null) {
       clearTimeout(entry.reconnectTimer);
     }
@@ -1239,7 +1261,15 @@ export class McpManager {
         cur.client = null;
         this.deps.registry.unregisterByPrefix(`mcp.${serverId}.`);
         cur.tools = [];
-        console.warn(`[psyber][mcp] server "${serverId}" exited unexpectedly (code=${code})`);
+        (this.deps.logger ?? noopLogger).warn(
+          "mcp",
+          "mcp.exited",
+          "外部 MCP 子进程意外退出，已进入降级重连",
+          {
+            code: code !== null ? `EXIT_${code}` : "EXIT_UNKNOWN",
+            meta: { serverId, exitCode: code },
+          },
+        );
         this.scheduleReconnect(serverId);
       };
 
@@ -1272,7 +1302,16 @@ export class McpManager {
       entry.lastError = msg;
       this.deps.registry.unregisterByPrefix(`mcp.${serverId}.`);
       entry.tools = [];
-      console.warn(`[psyber][mcp] server "${serverId}" degraded: ${msg}`);
+      const sanitized = sanitizeLogError(err, this.deps.dataDir);
+      (this.deps.logger ?? noopLogger).warn(
+        "mcp",
+        "mcp.degraded",
+        "外部 MCP 服务器连接失败，已降级停用其工具",
+        {
+          code: sanitized.code ?? sanitized.name,
+          meta: { serverId, error: sanitized },
+        },
+      );
     }
   }
 

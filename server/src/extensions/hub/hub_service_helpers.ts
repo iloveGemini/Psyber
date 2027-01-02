@@ -340,6 +340,8 @@ export interface HubServiceDeps {
   /** 可选音乐服务引用（单向依赖 hub -> music，供音乐建档、歌词与一键送唱片角播放） */
   music?: MusicService;
   fetchImpl?: typeof fetch;
+  logger?: import("../../core/logger.ts").RuntimeLogger;
+  telemetry?: import("../../core/telemetry.ts").TelemetryStore;
   synthesizePlot?: HubPlotSynthesizerFn;
   isDigestConfigured?: () => boolean;
   onUpdated?: (itemId: string) => void;

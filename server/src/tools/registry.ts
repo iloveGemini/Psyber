@@ -1,5 +1,7 @@
+import { SystemClock, type Clock } from "../core/clock.ts";
 import type { DoorState } from "../core/config.ts";
 import { redactSecrets } from "../core/redact.ts";
+import type { RuntimeEventStatus, TelemetryStore } from "../core/telemetry.ts";
 import type { ExpressionPayload } from "../expression/express.ts";
 import type { ToolResult, ToolResultAudio, ToolResultImage, ToolResultVideo } from "../memory/tools.ts";
 import type { EventKind, StoredEvent } from "../store/events.ts";
@@ -330,6 +332,18 @@ const TIER1_TOOL_ORDER: ReadonlyMap<string, number> = new Map(
 export class ToolRegistry {
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly disabledTools = new Set<string>();
+  private telemetry?: TelemetryStore;
+  private clock: Clock;
+
+  constructor(opts?: { telemetry?: TelemetryStore; clock?: Clock }) {
+    this.telemetry = opts?.telemetry;
+    this.clock = opts?.clock ?? new SystemClock();
+  }
+
+  setTelemetry(telemetry: TelemetryStore | undefined, clock?: Clock): void {
+    this.telemetry = telemetry;
+    if (clock) this.clock = clock;
+  }
 
   register(tool: RegisteredTool): void {
     this.tools.set(tool.name, tool);
@@ -554,26 +568,76 @@ export class ToolRegistry {
     return truncateSafe(joined, MAX_SEARCH_OUTPUT_CHARS, "\n…（已截断）");
   }
 
+  /** 记录未进入 invoke 执行链路的早拦截/无效 tool_call 事件（绝不记录 args 或 output 正文） */
+  recordToolEvent(
+    name: string,
+    status: RuntimeEventStatus,
+    guardedBlocked: boolean,
+    durationMs: number,
+    ctx: ToolExecutionContext,
+    code?: string,
+  ): void {
+    if (!this.telemetry) return;
+    const tool = this.tools.get(name);
+    const source = name.startsWith("mcp.") ? "mcp" : "builtin";
+    this.telemetry.recordRuntimeEvent({
+      category: "tool",
+      name,
+      status,
+      durationMs: Math.max(0, durationMs),
+      turnId: ctx.turnId,
+      sessionId: ctx.sessionId,
+      code: code ?? null,
+      metrics: {
+        tier: tool?.tier ?? 0,
+        source,
+        guardedBlocked,
+      },
+    });
+  }
+
   async invoke(
     name: string,
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,
   ): Promise<ToolResult> {
+    const startMs = this.telemetry ? this.clock.now() : 0;
     const tool = this.tools.get(name);
+    const shouldRecord = Boolean(this.telemetry && name !== "tool_call");
+    const recordTool = (
+      status: RuntimeEventStatus,
+      guardedBlocked: boolean,
+      code?: string,
+    ) => {
+      if (!shouldRecord) return;
+      this.recordToolEvent(
+        name,
+        status,
+        guardedBlocked,
+        Math.max(0, this.clock.now() - startMs),
+        ctx,
+        code,
+      );
+    };
+
     if (!tool) {
+      recordTool("failed", false, "UNKNOWN_TOOL");
       return { ok: false, output: `未知工具 "${name}"，可先用 tool_search 检索可用工具` };
     }
     if (tool.tier !== 1 && this.disabledTools.has(name)) {
+      recordTool("blocked", true, "TOOL_DISABLED");
       return { ok: false, output: `扩展工具 "${name}" 已在设置中停用` };
     }
     if (tool.guard) {
       const verdict = await tool.guard(args, ctx);
       if (!verdict.ok) {
+        recordTool("blocked", true, "GUARD_BLOCKED");
         return { ok: false, output: verdict.reason };
       }
     }
     if (tool.security === "confirm") {
       if (!ctx.requestApproval) {
+        recordTool("blocked", true, "APPROVAL_UNAVAILABLE");
         return {
           ok: false,
           output: `工具 "${name}" 需要用户确认审批，当前非交互轮次已保守拦截`,
@@ -586,13 +650,21 @@ export class ToolRegistry {
         arguments: args,
       });
       if (approval.decision !== "allow") {
+        recordTool("blocked", true, "APPROVAL_DENIED");
         return {
           ok: false,
           output: approval.reason || `用户拒绝了工具 "${name}" 的本次调用`,
         };
       }
     }
-    const result = await tool.execute(args, ctx);
+    let result: ToolResult;
+    try {
+      result = await tool.execute(args, ctx);
+    } catch (err) {
+      recordTool("failed", false, err instanceof Error ? err.name : "TOOL_EXCEPTION");
+      throw err;
+    }
+    recordTool(result.ok ? "ok" : "failed", false, result.ok ? undefined : "TOOL_ERROR");
     // 源头防漏（Spec 01 §1.1）：除 Tier 1 原生记忆工具外，所有外部/本机/MCP/历史工具输出在返回模型前一律脱敏
     const skipOutputRedact =
       tool.tier === 1 &&

@@ -99,6 +99,7 @@ describe("Ring 1.5 模型省钱护栏（主备降级、思考档位、双上下�
 
       const chunks: ChatStreamChunk[] = [];
       for await (const c of router.stream({
+        purpose: "chat",
         systemPrompt: "sys",
         messages: [{ role: "user", content: "hi", timestamp: clock.now() }],
         tools: [],

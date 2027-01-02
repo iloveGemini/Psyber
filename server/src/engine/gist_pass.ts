@@ -4,6 +4,7 @@ import type { Clock } from "../core/clock.ts";
 import { localDay, weekdayOfDay } from "../core/clock.ts";
 import type { PsyberConfig } from "../core/config.ts";
 import { commitMemoryPaths } from "../core/git.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
 import {
   ThinkingBlockAccumulator,
@@ -39,6 +40,7 @@ export interface GistPassDeps {
   chatModel: ChatModelClient;
   getConfig?: () => PsyberConfig;
   retryDelaysMs?: number[];
+  logger?: RuntimeLogger;
 }
 
 export interface GistPassCardHint {
@@ -462,6 +464,7 @@ export async function runMemoryGistPass(
 
         try {
           for await (const chunk of chatModel.stream({
+            purpose: "gist",
             systemPrompt,
             messages,
             tools: GIST_TOOL_DEFINITIONS,
@@ -514,8 +517,20 @@ export async function runMemoryGistPass(
           isTransientGistError(attemptError.code, attemptError.message, attemptError.retryable);
         if (canRetry) {
           const waitMs = retryDelays[attempt]!;
-          console.warn(
-            `[gist] step ${step + 1} 遇到瞬时错误 (${attemptError.code}: ${attemptError.message})，${Math.round(waitMs / 1000)}s 后重试 (${attempt + 1}/${retryDelays.length})...`,
+          (deps.logger ?? noopLogger).warn(
+            "gist",
+            "llm.retry",
+            "梗概写作轮遇到瞬时错误，准备退避重试",
+            {
+              code: attemptError.code,
+              meta: {
+                step: step + 1,
+                attempt: attempt + 1,
+                maxAttempts: retryDelays.length,
+                waitMs,
+                error: sanitizeLogError(attemptError.message, deps.dataDir),
+              },
+            },
           );
           await sleepWithAbort(waitMs, opts.signal);
           if (opts.signal?.aborted) {

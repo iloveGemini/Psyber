@@ -3,8 +3,10 @@ import path from "node:path";
 import type { Clock } from "../core/clock.ts";
 import type { StoredCredentials } from "../core/credentials.ts";
 import { prepareImageForLlm } from "../core/image_compress.ts";
+import { noopLogger, type RuntimeLogger } from "../core/logger.ts";
 import type { MediaStore } from "../core/media.ts";
 import { redactSecrets } from "../core/redact.ts";
+import type { TelemetryStore } from "../core/telemetry.ts";
 import type { MediaModality, ResolvedModelCapabilities } from "../llm/capabilities.ts";
 import type { MediaDigestClient } from "../llm/media_digest.ts";
 import { executeModalityRoute, synthesizeLegacyCapabilities } from "../llm/modality_router.ts";
@@ -230,6 +232,8 @@ export interface WorldWebcamDeps {
   onWindowUpdated?: (window: WebcamWindowSnapshot) => void;
   /** 可选复用已创建的 WorldWebcamService，使工具调用与客户端窗台共享缓存和状态 */
   service?: WorldWebcamService;
+  logger?: RuntimeLogger;
+  telemetry?: TelemetryStore;
 }
 
 export interface ParsedWebcam {
@@ -726,6 +730,17 @@ export class WorldWebcamService {
       });
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
+      (this.deps.logger ?? noopLogger).warn("tools", "upstream.error", "Windy Webcams API 网络请求失败", {
+        code: "WINDY_NETWORK_ERROR",
+        meta: { upstream: "windy" },
+      });
+      this.deps.telemetry?.recordRuntimeEvent({
+        category: "upstream",
+        name: "windy",
+        status: "failed",
+        code: "WINDY_NETWORK_ERROR",
+        metrics: { retryCount: 0 },
+      });
       return {
         ok: false,
         code: "WINDY_NETWORK_ERROR",
@@ -736,6 +751,17 @@ export class WorldWebcamService {
 
     if (res.status === 401 || res.status === 403) {
       await res.body?.cancel().catch(() => {});
+      (this.deps.logger ?? noopLogger).warn("tools", "upstream.error", `Windy Webcams API 鉴权失败（HTTP ${res.status}）`, {
+        code: "WINDY_AUTH_ERROR",
+        meta: { upstream: "windy", httpStatus: res.status },
+      });
+      this.deps.telemetry?.recordRuntimeEvent({
+        category: "upstream",
+        name: "windy",
+        status: "failed",
+        code: "WINDY_AUTH_ERROR",
+        metrics: { httpStatus: res.status, retryCount: 0 },
+      });
       return {
         ok: false,
         code: "WINDY_AUTH_ERROR",
@@ -745,6 +771,17 @@ export class WorldWebcamService {
     }
     if (res.status === 429) {
       await res.body?.cancel().catch(() => {});
+      (this.deps.logger ?? noopLogger).warn("tools", "upstream.rate_limited", "Windy Webcams API 触发限流（HTTP 429）", {
+        code: "WINDY_RATE_LIMIT",
+        meta: { upstream: "windy", httpStatus: 429 },
+      });
+      this.deps.telemetry?.recordRuntimeEvent({
+        category: "upstream",
+        name: "windy",
+        status: "rate_limited",
+        code: "WINDY_RATE_LIMIT",
+        metrics: { httpStatus: 429, retryCount: 0 },
+      });
       return {
         ok: false,
         code: "WINDY_RATE_LIMIT",

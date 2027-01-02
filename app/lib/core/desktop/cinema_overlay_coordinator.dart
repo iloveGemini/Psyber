@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../diagnostics/client_diagnostics_buffer.dart';
 import '../media/voice_bridge.dart';
 import '../models/models.dart';
 import '../network/api_client.dart';
@@ -39,6 +40,7 @@ class CinemaOverlayCoordinator {
     Future<PendingCinemaAudioDraft?> Function()? onCaptureCinemaAudio,
     VoidCallback? onClearPendingCinemaAudio,
     required Future<SendMessageResult?> Function(String text, {VoiceClipInfo? voiceClip}) onSendMessage,
+    ClientDiagnosticsBuffer? diagnosticsBuffer,
   })  : _api = api,
         _bridge = bridge,
         _voiceBridge = voiceBridge,
@@ -55,7 +57,8 @@ class CinemaOverlayCoordinator {
         _capturingCinemaAudioListenable = capturingCinemaAudioListenable,
         _onCaptureCinemaAudio = onCaptureCinemaAudio,
         _onClearPendingCinemaAudio = onClearPendingCinemaAudio,
-        _onSendMessage = onSendMessage {
+        _onSendMessage = onSendMessage,
+        _diagnosticsBuffer = diagnosticsBuffer {
     _bridge.setCallbacks(
       onSendMessage: _handleOverlaySendMessage,
       onToggleVoice: _handleToggleVoice,
@@ -87,6 +90,7 @@ class CinemaOverlayCoordinator {
   final Future<PendingCinemaAudioDraft?> Function()? _onCaptureCinemaAudio;
   final VoidCallback? _onClearPendingCinemaAudio;
   final Future<SendMessageResult?> Function(String text, {VoiceClipInfo? voiceClip}) _onSendMessage;
+  final ClientDiagnosticsBuffer? _diagnosticsBuffer;
 
   final ValueNotifier<bool> activeNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<String> hotkeyLabelNotifier = ValueNotifier<String>('⌥ Space');
@@ -388,6 +392,12 @@ class CinemaOverlayCoordinator {
     try {
       await _voiceBridge.startRecording(locale: _voiceLocaleListenable.value);
     } catch (e) {
+      _diagnosticsBuffer?.record(
+        level: 'warn',
+        category: 'media',
+        event: 'voice.record_start_failed',
+        msg: '悬浮窗启动语音失败（${e.runtimeType}）',
+      );
       await _cancelVoiceInternal(pushUpdate: false);
       _overlayErrorText = '启动语音失败：$e';
       _scheduleSync(immediate: true);
@@ -404,6 +414,12 @@ class CinemaOverlayCoordinator {
     try {
       result = await _voiceBridge.stopRecording();
     } catch (e) {
+      _diagnosticsBuffer?.record(
+        level: 'warn',
+        category: 'media',
+        event: 'voice.record_stop_failed',
+        msg: '悬浮窗结束语音失败（${e.runtimeType}）',
+      );
       _overlayErrorText = '结束语音失败：$e';
     }
     final transcript = (result?.transcript.trim().isNotEmpty == true)

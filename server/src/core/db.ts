@@ -451,6 +451,66 @@ CREATE TABLE IF NOT EXISTS music_handovers (
 CREATE INDEX IF NOT EXISTS idx_music_handovers_status_exp ON music_handovers(status, expires_at, created_at DESC);
 `;
 
+/** 派生统计表每表硬行数上限（Spec 15 §3.6），超出后按 id ASC 分批清理最旧记录 */
+export const DEFAULT_TELEMETRY_MAX_ROWS = 200_000;
+
+const MIGRATION_022_TELEMETRY = `
+-- 1. 全场景 LLM / Embedding / Decision / 生图调用账本（派生表，可随时清空）
+CREATE TABLE IF NOT EXISTS llm_call_stats (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at            INTEGER NOT NULL,
+  purpose               TEXT NOT NULL,
+  turn_id               TEXT,
+  session_id            TEXT,
+  job_id                TEXT,
+  provider              TEXT NOT NULL,
+  model                 TEXT NOT NULL,
+  slot                  TEXT,
+  status                TEXT NOT NULL,
+  stop_reason           TEXT,
+  error_code            TEXT,
+  is_fallback           INTEGER NOT NULL DEFAULT 0,
+  fallback_from         TEXT,
+  retry_count           INTEGER NOT NULL DEFAULT 0,
+  input_tokens          INTEGER NOT NULL DEFAULT 0,
+  output_tokens         INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens    INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd    REAL NOT NULL DEFAULT 0,
+  ttft_ms               INTEGER,
+  duration_ms           INTEGER NOT NULL DEFAULT 0,
+  prefix_hash           TEXT,
+  prefix_changed        INTEGER NOT NULL DEFAULT 0,
+  prefix_reset_reason   TEXT,
+  unexpected_cache_miss INTEGER NOT NULL DEFAULT 0,
+  prev_turn_gap_sec     INTEGER,
+  context_chars_json    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_call_stats_created_at ON llm_call_stats(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_call_stats_purpose_ts ON llm_call_stats(purpose, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_call_stats_turn_id ON llm_call_stats(turn_id);
+
+-- 2. 后台作业、单轮耗时拆解、工具调用与离线通知投递记录（派生表，可随时清空）
+CREATE TABLE IF NOT EXISTS runtime_events_stats (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at      INTEGER NOT NULL,
+  category        TEXT NOT NULL,
+  name            TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  duration_ms     INTEGER NOT NULL DEFAULT 0,
+  turn_id         TEXT,
+  session_id      TEXT,
+  code            TEXT,
+  summary         TEXT,
+  metrics_json    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_runtime_events_cat_ts ON runtime_events_stats(category, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runtime_events_cat_name_ts ON runtime_events_stats(category, name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runtime_events_turn_id ON runtime_events_stats(turn_id);
+`;
+
 /**
  * 打开 SQLite 数据库并启用 WAL + 外键 + 忙等待，保证单进程并发读写稳定。
  */
@@ -741,5 +801,10 @@ export function runMigrations(db: Database, nowMs: number): void {
       "UPDATE hub_participants SET furthest_progress_value = progress_value WHERE furthest_progress_value < progress_value;",
     );
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (21, ?)").run(nowMs);
+  }
+  const v22 = db.query("SELECT 1 FROM _migrations WHERE version = 22").get();
+  if (!v22) {
+    db.exec(MIGRATION_022_TELEMETRY);
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (22, ?)").run(nowMs);
   }
 }

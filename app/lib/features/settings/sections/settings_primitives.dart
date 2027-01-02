@@ -80,7 +80,7 @@ class _SectionLabel extends StatelessWidget {
 }
 
 class _SurfaceBox extends StatelessWidget {
-  const _SurfaceBox({required this.child});
+  const _SurfaceBox({super.key, required this.child});
   final Widget child;
 
   @override

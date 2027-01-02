@@ -1,7 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'core/diagnostics/client_diagnostics_buffer.dart';
+import 'core/diagnostics/client_diagnostics_store.dart';
 import 'core/media/image_picker.dart';
 import 'core/media/voice_bridge.dart';
 import 'core/models/models.dart';
@@ -28,13 +32,61 @@ class PsyberHttpOverrides extends HttpOverrides {
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = PsyberHttpOverrides();
+  final diagnosticsBuffer = ClientDiagnosticsBuffer(
+    store: createDefaultClientDiagnosticsStore(),
+  );
+  unawaited(diagnosticsBuffer.init());
+
+  final prevFlutterOnError = FlutterError.onError;
+  FlutterError.onError = (FlutterErrorDetails details) {
+    diagnosticsBuffer.record(
+      level: 'error',
+      category: 'app',
+      event: 'flutter.error',
+      msg: '界面渲染异常（${details.exception.runtimeType}）',
+      stack: details.stack?.toString(),
+      meta: <String, dynamic>{
+        if (details.library != null && details.library!.isNotEmpty)
+          'library': details.library!,
+      },
+    );
+    if (prevFlutterOnError != null) {
+      prevFlutterOnError(details);
+    } else {
+      FlutterError.presentError(details);
+    }
+  };
+
+  final prevPlatformOnError = PlatformDispatcher.instance.onError;
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    diagnosticsBuffer.record(
+      level: 'error',
+      category: 'app',
+      event: 'platform.uncaught_error',
+      msg: '未捕获运行时异常（${error.runtimeType}）',
+      stack: stack.toString(),
+    );
+    if (prevPlatformOnError != null) {
+      return prevPlatformOnError(error, stack);
+    }
+    return false;
+  };
+
   final controller = AppController(
-    api: HttpPsyberApiClient(),
+    api: HttpPsyberApiClient(diagnosticsBuffer: diagnosticsBuffer),
     storage: FileSessionStorage(),
+    diagnosticsBuffer: diagnosticsBuffer,
   );
   try {
     await controller.initialize();
   } catch (e, st) {
+    diagnosticsBuffer.record(
+      level: 'error',
+      category: 'app',
+      event: 'app.init_failed',
+      msg: '客户端初始化失败（${e.runtimeType}）',
+      stack: st.toString(),
+    );
     debugPrint('AppController initialize failed: $e\n$st');
   }
   runApp(PsyberApp(controller: controller));

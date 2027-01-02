@@ -1,6 +1,8 @@
 import { createRequire } from "node:module";
 import { loadCredentials, saveCredentials } from "../../core/credentials.ts";
 import type { MusicConfig } from "../../core/config.ts";
+import { noopLogger, type RuntimeLogger } from "../../core/logger.ts";
+import type { TelemetryStore } from "../../core/telemetry.ts";
 import {
   MusicError,
   type MusicCommentFloorPage,
@@ -351,11 +353,40 @@ function assertNcmApiCode(
   code: number | undefined,
   errorCode: string,
   fallbackMessage: string,
+  sink?: { logger?: RuntimeLogger; telemetry?: TelemetryStore },
 ): void {
   if (code === undefined || code === 200) return;
   if (code === 301) {
+    sink?.logger?.warn("music", "upstream.error", "网易云上游鉴权失效（301 未登录）", {
+      code: "NETEASE_LOGIN_REQUIRED",
+      meta: { upstream: "netease", httpStatus: 401 },
+    });
+    sink?.telemetry?.recordRuntimeEvent({
+      category: "upstream",
+      name: "netease",
+      status: "failed",
+      code: "NETEASE_LOGIN_REQUIRED",
+      metrics: { httpStatus: 401, retryCount: 0 },
+    });
     throw new MusicError("NETEASE_LOGIN_REQUIRED", "请先扫码登录网易云账号", 401);
   }
+  const isRateLimited = code === 405 || code === 429 || code === -462 || code === -447;
+  (sink?.logger ?? noopLogger).warn(
+    "music",
+    isRateLimited ? "upstream.rate_limited" : "upstream.error",
+    isRateLimited ? `网易云上游触发限流/风控（code ${code}）` : `网易云上游返回异常码（code ${code}）`,
+    {
+      code: errorCode,
+      meta: { upstream: "netease", httpStatus: isRateLimited ? 429 : 502 },
+    },
+  );
+  sink?.telemetry?.recordRuntimeEvent({
+    category: "upstream",
+    name: "netease",
+    status: isRateLimited ? "rate_limited" : "failed",
+    code: errorCode,
+    metrics: { httpStatus: isRateLimited ? 429 : 502, retryCount: 0 },
+  });
   throw new MusicError(errorCode, `${fallbackMessage}（网易云返回码 ${code}）`, 502);
 }
 
@@ -588,8 +619,17 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       dataDir: string;
       getMusicConfig: () => MusicConfig;
       ncmClient?: NcmApiClient;
+      logger?: RuntimeLogger;
+      telemetry?: TelemetryStore;
     },
   ) {}
+
+  private assertCode(code: number | undefined, errorCode: string, fallbackMessage: string): void {
+    assertNcmApiCode(code, errorCode, fallbackMessage, {
+      logger: this.deps.logger,
+      telemetry: this.deps.telemetry,
+    });
+  }
 
   private getClient(): NcmApiClient {
     if (this.deps.ncmClient) return this.deps.ncmClient;
@@ -1033,7 +1073,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
     const cookie = await this.readCookie();
     const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
     const res = await ncm.simi_song({ id: rawId, limit: safeLimit, offset: 0, cookie });
-    assertNcmApiCode(res.body?.code, "SIMI_SONG_ERROR", "拉取相似歌曲失败");
+    this.assertCode(res.body?.code, "SIMI_SONG_ERROR", "拉取相似歌曲失败");
     const songs = res.body?.songs;
     if (!Array.isArray(songs)) return [];
     return songs.slice(0, safeLimit).map(normalizeTrack);
@@ -1052,7 +1092,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
     const cookie = await this.readCookie();
     const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
     const res = await ncm.simi_playlist({ id: rawId, limit: safeLimit, offset: 0, cookie });
-    assertNcmApiCode(res.body?.code, "SIMI_PLAYLIST_ERROR", "拉取相似歌单失败");
+    this.assertCode(res.body?.code, "SIMI_PLAYLIST_ERROR", "拉取相似歌单失败");
     const playlists = res.body?.playlists;
     if (!Array.isArray(playlists)) return [];
     return playlists.slice(0, safeLimit).map((r) => ({
@@ -1091,7 +1131,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       offset: safeOffset,
       cookie,
     });
-    assertNcmApiCode(res.body?.code, "TOP_PLAYLIST_ERROR", "拉取野生歌单失败");
+    this.assertCode(res.body?.code, "TOP_PLAYLIST_ERROR", "拉取野生歌单失败");
     const playlists = res.body?.playlists;
     if (!Array.isArray(playlists)) return [];
     return playlists.slice(0, safeLimit).map((r) => ({
@@ -1151,7 +1191,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
           offset: safeOffset,
           cookie,
         });
-        assertNcmApiCode(allRes.body?.code, "PLAYLIST_PAGE_ERROR", "拉取歌单曲目失败");
+        this.assertCode(allRes.body?.code, "PLAYLIST_PAGE_ERROR", "拉取歌单曲目失败");
         const songs = allRes.body?.songs;
         if (Array.isArray(songs)) {
           const tracks = songs.map(normalizeTrack);
@@ -1200,7 +1240,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
     }
 
     const res = await ncm.playlist_detail({ id: rawPid, cookie });
-    assertNcmApiCode(res.body?.code, "PLAYLIST_PAGE_ERROR", "拉取歌单曲目失败");
+    this.assertCode(res.body?.code, "PLAYLIST_PAGE_ERROR", "拉取歌单曲目失败");
     const tracks = res.body?.playlist?.tracks;
     if (!Array.isArray(tracks)) {
       return { tracks: [], total: 0, limit: safeLimit, offset: safeOffset, hasMore: false };
@@ -1480,7 +1520,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       query.cursor = opts.cursor.trim();
     }
     const res = await ncm.comment_new(query);
-    assertNcmApiCode(res.body?.code, "COMMENT_UPSTREAM_ERROR", "拉取评论失败");
+    this.assertCode(res.body?.code, "COMMENT_UPSTREAM_ERROR", "拉取评论失败");
     const data = res.body?.data;
     const comments = Array.isArray(data?.comments)
       ? data!.comments!.map(normalizeCommentV2)
@@ -1531,7 +1571,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       time,
       cookie,
     });
-    assertNcmApiCode(res.body?.code, "COMMENT_FLOOR_ERROR", "拉取评论回复失败");
+    this.assertCode(res.body?.code, "COMMENT_FLOOR_ERROR", "拉取评论回复失败");
     const data = res.body?.data;
     const comments = Array.isArray(data?.comments)
       ? data!.comments!.map(normalizeCommentV2)
@@ -1582,7 +1622,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       type: mapCommentResourceType(resourceType),
       cookie,
     });
-    assertNcmApiCode(res.body?.code, "COMMENT_LIKE_ERROR", opts.like ? "点赞评论失败" : "取消点赞失败");
+    this.assertCode(res.body?.code, "COMMENT_LIKE_ERROR", opts.like ? "点赞评论失败" : "取消点赞失败");
     return true;
   }
 
@@ -1597,7 +1637,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
     if (!ncm.record_recent_song) return [];
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     const res = await ncm.record_recent_song({ limit: safeLimit, cookie });
-    assertNcmApiCode(res.body?.code, "RECENT_SONGS_ERROR", "拉取最近播放失败");
+    this.assertCode(res.body?.code, "RECENT_SONGS_ERROR", "拉取最近播放失败");
     const list = res.body?.data?.list;
     if (!Array.isArray(list)) return [];
     const out: MusicRecentSongItem[] = [];
@@ -1803,7 +1843,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       offset: Math.max(0, Math.floor(offset)),
       cookie,
     });
-    assertNcmApiCode(res.body?.code, "PODCAST_SUBLIST_ERROR", "拉取已订阅播客失败");
+    this.assertCode(res.body?.code, "PODCAST_SUBLIST_ERROR", "拉取已订阅播客失败");
     const radios = res.body?.djRadios;
     if (!Array.isArray(radios)) return [];
     return radios.map((r) => ({ ...normalizeDjRadio(r), subscribed: true }));
@@ -1826,7 +1866,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       t: subscribe ? 1 : 0,
       cookie,
     });
-    assertNcmApiCode(
+    this.assertCode(
       res.body?.code,
       "PODCAST_SUB_ERROR",
       subscribe ? "订阅播客失败" : "取消订阅失败",
@@ -1852,7 +1892,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
     }
     if (ncm.dj_recommend) {
       const res = await ncm.dj_recommend({ cookie });
-      assertNcmApiCode(res.body?.code, "PODCAST_RECOMMEND_ERROR", "拉取推荐播客失败");
+      this.assertCode(res.body?.code, "PODCAST_RECOMMEND_ERROR", "拉取推荐播客失败");
       const list = res.body?.djRadios;
       if (Array.isArray(list)) {
         return list.slice(0, safeLimit).map(normalizeDjRadio);
@@ -2010,7 +2050,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
     if (!ncm.dj_detail) return null;
     const cookie = await this.readCookie();
     const res = await ncm.dj_detail({ rid: rawRid, cookie });
-    assertNcmApiCode(res.body?.code, "PODCAST_DETAIL_ERROR", "拉取播客详情失败");
+    this.assertCode(res.body?.code, "PODCAST_DETAIL_ERROR", "拉取播客详情失败");
     const raw = res.body?.data ?? res.body?.djRadio;
     if (!raw) return null;
     return normalizeDjRadio(raw);
@@ -2048,7 +2088,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
       asc,
       cookie,
     });
-    assertNcmApiCode(res.body?.code, "PODCAST_PROGRAMS_ERROR", "拉取播客剧集列表失败");
+    this.assertCode(res.body?.code, "PODCAST_PROGRAMS_ERROR", "拉取播客剧集列表失败");
     const rawPrograms = Array.isArray(res.body?.programs) ? res.body!.programs! : [];
     const programs = rawPrograms.map((p) => {
       const item = normalizeDjProgram(p, { id: `netease_dj_radio:${rawRid}` });
@@ -2084,7 +2124,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
     }
     const cookie = await this.readCookie();
     const res = await ncm.dj_program_detail({ id: rawPid, cookie });
-    assertNcmApiCode(res.body?.code, "PODCAST_PROGRAM_DETAIL_ERROR", "拉取播客单集详情失败");
+    this.assertCode(res.body?.code, "PODCAST_PROGRAM_DETAIL_ERROR", "拉取播客单集详情失败");
     const raw = res.body?.program;
     if (!raw) return this.programCache.get(`netease_dj:${rawPid}`) ?? null;
     const item = normalizeDjProgram(raw);

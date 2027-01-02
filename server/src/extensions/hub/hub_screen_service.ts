@@ -6,6 +6,7 @@ import {
 } from "../../core/config.ts";
 import { loadCredentials, saveCredentials } from "../../core/credentials.ts";
 import { redactSecrets } from "../../core/redact.ts";
+import type { TelemetryStore } from "../../core/telemetry.ts";
 import { ulid } from "../../core/ulid.ts";
 import type { ActivitySessionView, CinemaEndedSummary } from "../cinema.ts";
 import { cleanEpisodeTitle, extractTitleAndYearHint } from "../cinema/cowatch/text_utils.ts";
@@ -400,6 +401,8 @@ export class HubScreenService {
       credentials: effectiveCreds,
       fetchImpl: this.host.deps.fetchImpl,
       signal,
+      logger: this.host.deps.logger,
+      telemetry: this.host.deps.telemetry,
     });
   }
 
@@ -433,6 +436,8 @@ export class HubScreenService {
       credentials: creds,
       fetchImpl: this.host.deps.fetchImpl,
       signal,
+      logger: this.host.deps.logger,
+      telemetry: this.host.deps.telemetry,
     };
   }
 
@@ -687,6 +692,8 @@ export class HubScreenService {
               config: this.host.getHubConfig().tmdb,
               fetchImpl: this.host.deps.fetchImpl,
               signal,
+              logger: this.host.deps.logger,
+              telemetry: this.host.deps.telemetry,
             },
             {
               mediaType: explicitMediaType,
@@ -1242,6 +1249,8 @@ export class HubScreenService {
         config: this.host.getHubConfig().tmdb,
         fetchImpl: this.host.deps.fetchImpl,
         signal,
+        logger: this.host.deps.logger,
+        telemetry: this.host.deps.telemetry,
       });
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
@@ -1661,6 +1670,8 @@ export class HubScreenService {
         config: this.host.getHubConfig().tmdb,
         fetchImpl: this.host.deps.fetchImpl,
         signal: localAc.signal,
+        logger: this.host.deps.logger,
+        telemetry: this.host.deps.telemetry,
       };
 
       let mediaType = opts.mediaType;

@@ -6,8 +6,10 @@ import type { Clock } from "../core/clock.ts";
 import { saveConfig, type PsyberConfig } from "../core/config.ts";
 import type { StoredCredentials } from "../core/credentials.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import type { MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
+import type { TelemetryStore } from "../core/telemetry.ts";
 import { ulid } from "../core/ulid.ts";
 import { shouldDigestCinemaSnapshot, type CinemaDigestSnapshotInput } from "../engine/digest.ts";
 import {
@@ -47,7 +49,9 @@ import type { NotificationHub } from "../notifications/hub.ts";
 import type { PerceptionHub } from "../perception/hub.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
 import type { AskUserResult, ToolRegistry } from "../tools/registry.ts";
-import { registerAdminRoutes } from "./admin_routes.ts";
+import { registerAdminRoutes, sanitizeSettings } from "./admin_routes.ts";
+import { registerDiagnosticsRoutes } from "./diagnostics_routes.ts";
+import { DiagnosticsService } from "./diagnostics_service.ts";
 import { registerCinemaRoutes } from "./cinema_routes.ts";
 import { registerHubRoutes } from "./hub_routes.ts";
 import { registerMemoryMcpRoutes } from "./memory_mcp.ts";
@@ -392,6 +396,7 @@ export interface AppDeps {
   modelCatalog?: ModelCatalogService;
   probeCache?: ModelProbeCacheStore;
   notifications?: NotificationHub;
+  telemetry?: TelemetryStore;
   /** 记忆 MCP 开关切换回调（用于出差互斥交接：停/启心跳与刷新索引） */
   onMemoryMcpTransition?: (prevEnabled: boolean, nextEnabled: boolean) => Promise<void> | void;
   /** 同步高风险工具审批超时（毫秒，默认 120_000） */
@@ -441,6 +446,12 @@ export interface AppDeps {
   setLastCloudBackupRun?: (run: import("../core/backup.ts").CloudBackupStatus["lastRun"]) => void;
   /** 停机信号：触发时立即中止所有在途对话轮，避免与 db.close() 竞态 */
   shutdownSignal?: AbortSignal;
+  /** 结构化运行日志器（缺省 No-op，严禁模块隐式写磁盘） */
+  logger?: RuntimeLogger;
+  /** 外圈运行时诊断聚合服务（缺省按 dataDir/db/telemetry 自动构建） */
+  diagnostics?: DiagnosticsService;
+  /** 进程级崩溃计数器只读钩子 */
+  crashCounts?: () => { uncaughtExceptions: number; unhandledRejections: number };
 }
 
 /**
@@ -850,7 +861,12 @@ export function createApp(deps: AppDeps): Hono {
       })
       .catch((err) => {
         if (deps.shutdownSignal?.aborted) return;
-        console.error("[psyber] Chat turn failed unexpectedly:", err);
+        const sanitized = sanitizeLogError(err, deps.dataDir);
+        (deps.logger ?? noopLogger).error("api", "api.chat_turn_failed", "对话轮次发生意外异常", {
+          turnId: activeTurnId,
+          code: sanitized.code ?? sanitized.name,
+          meta: { error: sanitized },
+        });
         deferredTurnError = {
           turnId: activeTurnId,
           code: "PROVIDER_ERROR",
@@ -973,6 +989,46 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   registerAdminRoutes(app, deps);
+  const diagnosticsService =
+    deps.diagnostics ??
+    (deps.dataDir && deps.db && deps.telemetry
+      ? new DiagnosticsService({
+          dataDir: deps.dataDir,
+          db: deps.db,
+          clock: deps.clock,
+          logger: deps.logger,
+          telemetry: deps.telemetry,
+          version: deps.version,
+          getConfig: deps.getConfig,
+          getSanitizedSettings: async () => {
+            const { loadCredentials } = await import("../core/credentials.ts");
+            const creds = await loadCredentials(deps.dataDir!);
+            return sanitizeSettings(deps.getConfig(), creds, deps) as Record<string, unknown>;
+          },
+          getConnectionsSnapshot: () => ({
+            sseOnlineTotal: deps.sse?.subscriberCount ?? 0,
+            sseForeground: deps.sse?.foregroundSubscriberCount ?? 0,
+            sseBackground: Math.max(
+              0,
+              (deps.sse?.subscriberCount ?? 0) - (deps.sse?.foregroundSubscriberCount ?? 0),
+            ),
+            syncResetCount: deps.sse?.syncResetCount ?? 0,
+          }),
+          getBackupSnapshot: () => ({
+            lastCloudBackupRun: deps.getLastCloudBackupRun?.(),
+          }),
+          getCowatchSnapshot: () => {
+            const snap = deps.cinema?.getDiagnosticsSnapshot();
+            return {
+              active: snap?.active ?? false,
+              recoveryCount: snap?.recoveryCount ?? 0,
+            };
+          },
+          getMcpSnapshot: () => deps.mcp?.getDiagnosticsSnapshot() ?? [],
+          getCrashCounts: deps.crashCounts,
+        })
+      : null);
+  registerDiagnosticsRoutes(app, () => diagnosticsService);
 
   app.get("/api/v1/door", async (c) => {
     await deps.ensureCoolingOffFresh?.();
@@ -2099,6 +2155,7 @@ export function createApp(deps: AppDeps): Hono {
       note: body.note,
       nowMs: deps.clock.now(),
       dataDir: deps.dataDir,
+      logger: deps.logger,
     });
     return c.json({ id, ok: true });
   });

@@ -79,6 +79,10 @@ const SENSITIVE_LITERAL_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\.sealed(?=$|[\s"'/])/i, label: "上锁抽屉 .sealed 文件" },
   { re: /(?:^|[\s"'/=])user_drawer(?:\/|$|[\s"'])/i, label: "用户私密抽屉（user_drawer）" },
   { re: /(?:^|[\s"'/=])rp\/runs(?:\/|$|[\s"'])/i, label: "RP 幕后账本区（rp/runs）" },
+  {
+    re: /(?:^|[\s"'=](?:\.\.?\/)*|\.psyber\/[^/\s"']+\/)logs\/(?:system|pulse|review|perception)\.jsonl(?:\.\d+)?(?=$|[\s"'/])/i,
+    label: "运行诊断日志（logs/*.jsonl）",
+  },
   { re: /\/etc\/(?:shadow|sudoers)(?:\/|$|[\s"'])/i, label: "系统敏感凭据文件" },
   { re: /(?:~|\/Users\/[^/\s]+|\/home\/[^/\s]+|\/root)\/\.(?:ssh|gnupg|aws|kube|netrc)(?:\/|$|[\s"'])/i, label: "用户凭据目录" },
 ];
@@ -277,6 +281,7 @@ export async function buildBashPolicy(dataDir: string, cfg?: BashToolConfig): Pr
     path.join(realDataDir, "psyber.sqlite-wal"),
     path.join(realDataDir, "psyber.sqlite-shm"),
     path.join(realDataDir, "backups"),
+    path.join(realDataDir, "logs"),
     path.join(home, ".ssh"),
     path.join(home, ".gnupg"),
     path.join(home, ".aws"),

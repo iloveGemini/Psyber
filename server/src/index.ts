@@ -8,7 +8,13 @@ import {
 } from "./api/discovery.ts";
 import { buildPairQrPayload, isLoopbackIp } from "./api/pairing.ts";
 import { renderTerminalQr } from "./api/qr.ts";
-import { bootPsyberRuntime } from "./bootstrap.ts";
+import { bootPsyberRuntime, resolveDataDir } from "./bootstrap.ts";
+import { SystemClock } from "./core/clock.ts";
+import {
+  ProcessCrashReporter,
+  sanitizeLogError,
+  type RuntimeLogger,
+} from "./core/logger.ts";
 import { readIdentityProfile } from "./memory/genesis.ts";
 
 export { DynamicChatModel } from "./llm/router.ts";
@@ -20,7 +26,11 @@ export {
   type PsyberRuntime,
 } from "./bootstrap.ts";
 
-async function main(): Promise<void> {
+async function main(crashReporter: ProcessCrashReporter): Promise<void> {
+  // Stage 1a: dataDir 解析完成即绑定到崩溃上报器，确保 config 损坏或启动异常也能同步落盘 system.jsonl
+  const dataDir = resolveDataDir();
+  crashReporter.setDataDir(dataDir);
+
   const mcpOnly =
     process.argv.includes("--mcp-only") || process.env.PSYBER_MEMORY_MCP === "1";
   const port = Number(process.env.PSYBER_PORT || 3721);
@@ -41,6 +51,7 @@ async function main(): Promise<void> {
   };
 
   const runtime = await bootPsyberRuntime({
+    dataDir,
     httpPort: port,
     protocol,
     writeLocalPairFile: true,
@@ -49,6 +60,12 @@ async function main(): Promise<void> {
     mcpOnly,
     getClientIp: (req) => requestIps.get(req) ?? "unknown",
     getPairUrls: resolvePairUrls,
+    onLoggerCreated: (logger) => crashReporter.setLogger(logger),
+    crashCounts: () => crashReporter.getCounts(),
+  });
+  const logger: RuntimeLogger = runtime.logger;
+  process.once("beforeExit", () => {
+    logger.flushSync();
   });
 
   const server = Bun.serve({
@@ -101,7 +118,11 @@ async function main(): Promise<void> {
       });
       console.log(`[psyber] 局域网自动发现已启用（UDP ${discovery.port}，仅广播发现信息，不含配对码）`);
     } catch (err) {
-      console.warn("[psyber] 局域网自动发现启动失败（不影响主服务）：", err);
+      const s = sanitizeLogError(err, runtime.dataDir);
+      logger.warn("boot", "boot.discovery_failed", "局域网自动发现启动失败（不影响主服务）", {
+        code: s.code ?? s.name,
+        meta: { error: s },
+      });
     }
   }
 
@@ -168,7 +189,10 @@ async function main(): Promise<void> {
     }
 
     const hardExitTimer = setTimeout(() => {
-      console.warn("[psyber] 停机收尾超过 5 秒，已自动退出。");
+      logger.warn("boot", "boot.shutdown_timeout", "停机收尾超过 5 秒，已自动强制退出", {
+        code: "SHUTDOWN_TIMEOUT",
+      });
+      logger.flushSync();
       process.exit(0);
     }, 5_000);
     hardExitTimer.unref?.();
@@ -179,7 +203,12 @@ async function main(): Promise<void> {
       await discovery?.close();
       await runtime.stop({ waitTimeoutMs: 4_000 });
     } catch (err) {
-      console.error("[psyber] 停机过程中出现异常：", err);
+      const s = sanitizeLogError(err, runtime.dataDir);
+      logger.error("boot", "boot.shutdown_error", "停机过程中出现异常", {
+        code: s.code ?? s.name,
+        meta: { error: s },
+      });
+      logger.flushSync();
     } finally {
       clearTimeout(hardExitTimer);
       process.exit(0);
@@ -194,14 +223,28 @@ async function main(): Promise<void> {
   });
   process.on("SIGUSR2", () => {
     void runtime.reloadMemoryMcpConfigFromDisk().catch((err) => {
-      console.error("[psyber] 重载 memoryMcp 配置失败：", err);
+      const s = sanitizeLogError(err, runtime.dataDir);
+      logger.error("boot", "boot.memory_mcp_reload_failed", "重载 memoryMcp 配置失败", {
+        code: s.code ?? s.name,
+        meta: { error: s },
+      });
     });
   });
 }
 
 if (import.meta.main) {
-  main().catch((err) => {
-    console.error("Failed to start Psyber server:", err);
+  // Stage 0: resolveDataDir 完成前先注册进程级崩溃钩子（此时仅写 stderr）
+  const crashReporter = new ProcessCrashReporter({ clock: new SystemClock() });
+  process.on("uncaughtException", (err) => {
+    crashReporter.report("process.uncaught_exception", err);
+    process.exit(1);
+  });
+  process.on("unhandledRejection", (reason) => {
+    crashReporter.report("process.unhandled_rejection", reason);
+  });
+
+  main(crashReporter).catch((err) => {
+    crashReporter.report("process.uncaught_exception", err);
     process.exit(1);
   });
 }

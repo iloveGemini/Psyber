@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { ChatMessage, ChatStreamRequest, ChatUserContent } from "./client.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 
 export type PromptDebugMode = "off" | "file" | "wire" | "console";
 
@@ -32,6 +33,7 @@ export interface PromptDebugOptions {
   env?: Record<string, string | undefined>;
   now?: Date;
   log?: (line: string) => void;
+  logger?: RuntimeLogger;
 }
 
 let requestSeq = 0;
@@ -316,7 +318,8 @@ export function debugLogChatPrompt(
   if (cfg.mode === "off") return {};
 
   const now = opts.now ?? new Date();
-  const log = opts.log ?? ((line: string) => console.error(line));
+  const log = opts.log ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const logger = opts.logger ?? noopLogger;
   const seq = ++requestSeq;
   const seqStr = String(seq).padStart(4, "0");
 
@@ -360,7 +363,11 @@ export function debugLogChatPrompt(
             });
             log(`[psyber:prompt-debug] #${seqStr} wire payload -> ${wirePath}`);
           } catch (err) {
-            console.warn("[psyber:prompt-debug] Failed to write wire payload:", err);
+            const s = sanitizeLogError(err);
+            logger.warn("llm", "llm.prompt_debug_failed", "写入 prompt-debug wire 文件失败", {
+              code: s.code ?? s.name,
+              meta: { error: s },
+            });
           }
         },
       };
@@ -368,7 +375,11 @@ export function debugLogChatPrompt(
 
     return { filePath };
   } catch (err) {
-    console.warn("[psyber:prompt-debug] Failed to dump chat prompt:", err);
+    const s = sanitizeLogError(err);
+    logger.warn("llm", "llm.prompt_debug_failed", "导出对话 prompt-debug 快照失败", {
+      code: s.code ?? s.name,
+      meta: { error: s },
+    });
     return {};
   }
 }
@@ -382,7 +393,8 @@ export function debugLogDecisionPrompt(
   if (cfg.mode === "off") return {};
 
   const now = opts.now ?? new Date();
-  const log = opts.log ?? ((line: string) => console.error(line));
+  const log = opts.log ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const logger = opts.logger ?? noopLogger;
   const seq = ++requestSeq;
   const seqStr = String(seq).padStart(4, "0");
   const safeUrl = sanitizeDebugUrl(meta.url);
@@ -435,7 +447,11 @@ export function debugLogDecisionPrompt(
 
     return { filePath };
   } catch (err) {
-    console.warn("[psyber:prompt-debug] Failed to dump decision prompt:", err);
+    const s = sanitizeLogError(err);
+    logger.warn("llm", "llm.prompt_debug_failed", "导出决策 prompt-debug 快照失败", {
+      code: s.code ?? s.name,
+      meta: { error: s },
+    });
     return {};
   }
 }

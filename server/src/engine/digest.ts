@@ -193,6 +193,7 @@ export async function generateAttachmentDigest(
     try {
       let text = "";
       for await (const chunk of opts.digestModel.stream({
+        purpose: "digest",
         systemPrompt: DIGEST_SYSTEM_PROMPT,
         messages: [
           {
@@ -1039,6 +1040,7 @@ export async function maybeRefreshCinemaRunningSynopsis(
 
     let text = "";
     for await (const chunk of opts.digestModel.stream({
+      purpose: "cinema_relay",
       systemPrompt: CINEMA_RUNNING_SYNOPSIS_SYSTEM_PROMPT,
       messages: [
         {
@@ -1257,6 +1259,7 @@ export async function generateCinemaTurnDigest(
   try {
     let text = "";
     for await (const chunk of opts.digestModel.stream({
+      purpose: "cinema_relay",
       systemPrompt: CINEMA_DIGEST_SYSTEM_PROMPT,
       messages: [
         {
@@ -1462,6 +1465,7 @@ export async function generateCinemaRelayDigest(
   try {
     let text = "";
     for await (const chunk of opts.digestModel.stream({
+      purpose: "cinema_relay",
       systemPrompt: CINEMA_DIGEST_SYSTEM_PROMPT,
       messages: [
         {

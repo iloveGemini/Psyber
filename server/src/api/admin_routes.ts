@@ -17,6 +17,7 @@ import {
 } from "../core/backup.ts";
 import {
   DEFAULT_CIRCADIAN_CONFIG,
+  DEFAULT_DIAGNOSTICS_CONFIG,
   DEFAULT_NOTIFICATIONS_CONFIG,
   DEFAULT_RECALL_CONFIG,
   MAX_INLINE_VIDEO_DURATION_LIMIT_SEC,
@@ -26,6 +27,7 @@ import {
   mergeBackupConfig,
   mergeCinemaConfig,
   mergeCircadianConfig,
+  mergeDiagnosticsConfig,
   mergeHubConfig,
   mergeMemoryMcpConfig,
   mergeMusicConfig,
@@ -41,6 +43,7 @@ import {
   type BashToolConfig,
   type CinemaConfig,
   type CircadianConfig,
+  type DiagnosticsConfig,
   type HubConfig,
   type LlmConfig,
   type McpServerConfig,
@@ -106,7 +109,7 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
-function sanitizeSettings(
+export function sanitizeSettings(
   cfg: PsyberConfig,
   creds: StoredCredentials,
   deps: AppDeps,
@@ -243,6 +246,7 @@ function sanitizeSettings(
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
     review: mergeReviewConfig(cfg.review),
+    diagnostics: mergeDiagnosticsConfig(cfg.diagnostics),
     mediaCleanup: mergeMediaCleanupConfig(cfg.mediaCleanup),
     backup: {
       ...mergeBackupConfig(cfg.backup),
@@ -848,6 +852,57 @@ function validateReviewPatch(patch: Partial<ReviewConfig>): string | null {
   return null;
 }
 
+const VALID_DIAGNOSTICS_LEVELS = new Set(["debug", "info", "warn", "error"]);
+
+function validateDiagnosticsPatch(patch: Partial<DiagnosticsConfig>): string | null {
+  if (patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+    return "diagnostics.enabled 须为布尔值";
+  }
+  if (
+    patch.fileLevel !== undefined &&
+    (typeof patch.fileLevel !== "string" || !VALID_DIAGNOSTICS_LEVELS.has(patch.fileLevel))
+  ) {
+    return "diagnostics.fileLevel 仅支持 debug | info | warn | error";
+  }
+  if (
+    patch.consoleLevel !== undefined &&
+    (typeof patch.consoleLevel !== "string" || !VALID_DIAGNOSTICS_LEVELS.has(patch.consoleLevel))
+  ) {
+    return "diagnostics.consoleLevel 仅支持 debug | info | warn | error";
+  }
+  if (
+    patch.logMaxFileMb !== undefined &&
+    (!isNumInRange(patch.logMaxFileMb, 1, 20) || !Number.isInteger(patch.logMaxFileMb))
+  ) {
+    return "diagnostics.logMaxFileMb 须为 1..20 之间的整数（MiB）";
+  }
+  if (
+    patch.logMaxFiles !== undefined &&
+    (!isNumInRange(patch.logMaxFiles, 1, 10) || !Number.isInteger(patch.logMaxFiles))
+  ) {
+    return "diagnostics.logMaxFiles 须为 1..10 之间的整数";
+  }
+  if (
+    patch.retentionDays !== undefined &&
+    (!isNumInRange(patch.retentionDays, 7, 90) || !Number.isInteger(patch.retentionDays))
+  ) {
+    return "diagnostics.retentionDays 须为 7..90 之间的整数天";
+  }
+  if (
+    patch.slowLockMs !== undefined &&
+    (!isNumInRange(patch.slowLockMs, 200, 30_000) || !Number.isInteger(patch.slowLockMs))
+  ) {
+    return "diagnostics.slowLockMs 须为 200..30000 之间的整数毫秒";
+  }
+  if (
+    patch.slowTurnMs !== undefined &&
+    (!isNumInRange(patch.slowTurnMs, 3_000, 120_000) || !Number.isInteger(patch.slowTurnMs))
+  ) {
+    return "diagnostics.slowTurnMs 须为 3000..120000 之间的整数毫秒";
+  }
+  return null;
+}
+
 function validateMediaCleanupPatch(patch: Partial<MediaCleanupConfig>): string | null {
   if (patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
     return "mediaCleanup.enabled 须为布尔值";
@@ -1379,6 +1434,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       recall?: Partial<RecallConfig>;
       radar?: Partial<RadarConfig>;
       review?: Partial<ReviewConfig>;
+      diagnostics?: Partial<DiagnosticsConfig>;
       mediaCleanup?: Partial<MediaCleanupConfig>;
       backup?: Partial<BackupConfig>;
       backupSecrets?: { passphrase?: string | null };
@@ -1448,6 +1504,13 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         return c.json({ error: { code: "INVALID_SETTINGS", message: "review 配置必须为对象" } }, 400);
       }
       const err = validateReviewPatch(body.review);
+      if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
+    }
+    if (body.diagnostics !== undefined) {
+      if (!body.diagnostics || typeof body.diagnostics !== "object" || Array.isArray(body.diagnostics)) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "diagnostics 配置必须为对象" } }, 400);
+      }
+      const err = validateDiagnosticsPatch(body.diagnostics);
       if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
     }
     if (body.mediaCleanup !== undefined) {
@@ -1815,6 +1878,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       cfg.persistSessionBaseline = body.persistSessionBaseline;
     }
     let staticPrefixDirty = false;
+    let chatModelChanged = false;
     if (body.serviceDevice !== undefined) {
       const prevDevice = cfg.serviceDevice ?? "";
       if (body.serviceDevice === null) {
@@ -1906,6 +1970,11 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.review && typeof body.review === "object" && !Array.isArray(body.review)) {
       cfg.review = mergeReviewConfig(cfg.review, body.review);
+    }
+    let diagnosticsUpdated = false;
+    if (body.diagnostics && typeof body.diagnostics === "object" && !Array.isArray(body.diagnostics)) {
+      cfg.diagnostics = mergeDiagnosticsConfig(cfg.diagnostics, body.diagnostics);
+      diagnosticsUpdated = true;
     }
     if (body.mediaCleanup && typeof body.mediaCleanup === "object" && !Array.isArray(body.mediaCleanup)) {
       cfg.mediaCleanup = mergeMediaCleanupConfig(cfg.mediaCleanup, body.mediaCleanup);
@@ -2039,6 +2108,14 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
             400,
           );
         }
+      }
+      const prevChatRef = cfg.llm?.slots?.chat;
+      const nextChatRef = (nextSlots as LlmConfig["slots"]).chat;
+      if (
+        (prevChatRef?.provider ?? "") !== (nextChatRef?.provider ?? "") ||
+        (prevChatRef?.model ?? "") !== (nextChatRef?.model ?? "")
+      ) {
+        chatModelChanged = true;
       }
       cfg.llm = {
         providers: nextProviders,
@@ -2251,6 +2328,10 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       await saveConfig(deps.dataDir, cfg);
     }
 
+    if (diagnosticsUpdated) {
+      deps.logger?.updateConfig?.(cfg.diagnostics ?? DEFAULT_DIAGNOSTICS_CONFIG);
+    }
+
     if (validatedMcpServers !== null && deps.mcp) {
       await deps.mcp.reload(validatedMcpServers);
     }
@@ -2272,8 +2353,10 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       deps.onWorldWebcamUpdated?.(creds);
     }
 
-    if (staticPrefixDirty) {
-      await deps.engine?.invalidateStaticPrefix();
+    if (chatModelChanged) {
+      await deps.engine?.invalidateStaticPrefix("model_switch");
+    } else if (staticPrefixDirty) {
+      await deps.engine?.invalidateStaticPrefix("config_change");
     }
     deps.onSettingsUpdated?.();
     const identity = deps.dataDir
@@ -2560,16 +2643,40 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       force,
       clientFactory: deps.llmTestClientFactory,
       fetchImpl: deps.fetchImpl,
+      logger: deps.logger,
+      telemetry: deps.telemetry,
+      clock: deps.clock,
     });
     return c.json(result);
   });
 
-  // Ring 1.5 设置页独立消耗统计（支持 ?days=1|7|30|90 范围筛选）
+  // Ring 1.5 / Spec 15 §3.5 设置页双口径消耗统计（?days=1|7|30|90&scope=chat|all）
   app.get("/api/v1/usage/stats", (c) => {
     const cfg = deps.getConfig();
     const rawDays = c.req.query("days")?.trim();
     const parsedDays = rawDays && /^\d+$/.test(rawDays) ? Number(rawDays) : undefined;
-    return c.json(deps.events.getUsageStats(cfg.timezone, { days: parsedDays }));
+    const rawScope = c.req.query("scope")?.trim() || "chat";
+    if (rawScope === "chat") {
+      return c.json({
+        scope: "chat",
+        unit: "turns",
+        coverageSince: null,
+        ...deps.events.getUsageStats(cfg.timezone, { days: parsedDays }),
+      });
+    }
+    if (rawScope === "all") {
+      if (!deps.telemetry) {
+        return c.json(
+          { error: { code: "TELEMETRY_UNAVAILABLE", message: "全场景调用统计服务尚未就绪" } },
+          503,
+        );
+      }
+      return c.json(deps.telemetry.getAllScopeUsageStats(cfg.timezone, { days: parsedDays }));
+    }
+    return c.json(
+      { error: { code: "INVALID_SCOPE", message: "scope 参数仅支持 chat 或 all" } },
+      400,
+    );
   });
 
   // Ring 1.5 双人头像上传（POST /api/v1/avatars/:who，上限 5 MB，落盘 media/ 且 pinned = 1）

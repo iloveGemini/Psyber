@@ -79,6 +79,7 @@ export class SseHub {
   private nextSeq = 0;
   /** 因超过 MAX_SSE_REPLAY_FRAMES 真实淘汰的最大帧 id（与按轮清除敏感流式分片解耦，避免误报 buffer_overflow） */
   private evictedUntilSeq = 0;
+  private syncResetCounter = 0;
   private onForegroundSubscribed?: () => void;
 
   constructor(opts?: { onForegroundSubscribed?: () => void }) {
@@ -208,12 +209,14 @@ export class SseHub {
       return { resetReason: null, latestStreamSeq: this.nextSeq, frames: [] };
     }
     if (lastEventId > this.nextSeq) {
+      this.syncResetCounter += 1;
       return { resetReason: "server_restarted", latestStreamSeq: this.nextSeq, frames: [] };
     }
     if (lastEventId === this.nextSeq) {
       return { resetReason: null, latestStreamSeq: this.nextSeq, frames: [] };
     }
     if (this.evictedUntilSeq > 0 && lastEventId < this.evictedUntilSeq) {
+      this.syncResetCounter += 1;
       return { resetReason: "buffer_overflow", latestStreamSeq: this.nextSeq, frames: [] };
     }
     if (this.replayBuffer.length === 0) {
@@ -237,6 +240,11 @@ export class SseHub {
       if (sub.foreground) count += 1;
     }
     return count;
+  }
+
+  /** 累计触发 sync.reset 断线重建的次数（供运行诊断只读汇总） */
+  get syncResetCount(): number {
+    return this.syncResetCounter;
   }
 }
 

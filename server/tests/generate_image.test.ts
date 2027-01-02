@@ -119,6 +119,7 @@ describe("Google 原生生图客户端（Nano Banana 3）与路由接入", () =>
     });
 
     const res = await client.generate({
+      purpose: "image_gen",
       prompt: "窗台上的橘猫，水彩绘本风",
       aspectRatio: "3:4",
       imageSize: "2K",
@@ -256,7 +257,7 @@ describe("Google 原生生图客户端（Nano Banana 3）与路由接入", () =>
       modelId: "gemini-nano-banana-3",
       fetchImpl: wrappedErrFetch,
     });
-    await expect(client200Err.generate({ prompt: "画一只猫" })).rejects.toThrow(/error=/);
+    await expect(client200Err.generate({ purpose: "image_gen", prompt: "画一只猫" })).rejects.toThrow(/error=/);
   });
 });
 

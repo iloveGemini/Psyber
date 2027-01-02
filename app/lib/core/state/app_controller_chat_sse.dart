@@ -466,10 +466,26 @@ extension AppControllerChatSse on AppController {
         if (_disposed || _isPaused || gen != _sseGeneration || err is CanceledException) {
           return;
         }
+        diagnosticsBuffer.record(
+          level: 'warn',
+          category: 'sse',
+          event: 'sse.error',
+          msg: '实时流连接中断（${err.runtimeType}）',
+          statusCode: err is ApiException ? err.statusCode : null,
+          meta: <String, dynamic>{
+            if (err is ApiException) 'code': err.code,
+          },
+        );
         _scheduleReconnect();
       },
       onDone: () {
         if (_disposed || _isPaused || gen != _sseGeneration) return;
+        diagnosticsBuffer.record(
+          level: 'info',
+          category: 'sse',
+          event: 'sse.closed',
+          msg: '实时流被服务端关闭，准备重连',
+        );
         _scheduleReconnect();
       },
     );
@@ -1062,6 +1078,14 @@ extension AppControllerChatSse on AppController {
             webcamWindowRevisionNotifier.value + 1;
         return;
       case 'sync.reset':
+        final reason = (frame.data['reason'] as String?)?.trim() ?? 'unknown';
+        diagnosticsBuffer.record(
+          level: 'warn',
+          category: 'sse',
+          event: 'sse.sync_reset',
+          msg: '实时流触发 sync.reset（原因：$reason）',
+          meta: <String, dynamic>{'reason': reason},
+        );
         final latestSeq = frame.data['latestStreamSeq'];
         if (latestSeq != null) {
           _lastStreamSeq = '$latestSeq';

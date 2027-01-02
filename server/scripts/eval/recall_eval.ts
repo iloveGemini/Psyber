@@ -379,12 +379,12 @@ export class CachedEmbeddingClient implements EmbeddingClient {
     throw lastErr;
   }
 
-  async embed(text: string, opts?: EmbeddingOptions): Promise<Float32Array> {
+  async embed(text: string, opts: EmbeddingOptions): Promise<Float32Array> {
     const [vec] = await this.embedBatch([text], opts);
     return vec;
   }
 
-  async embedBatch(texts: string[], opts?: EmbeddingOptions): Promise<Float32Array[]> {
+  async embedBatch(texts: string[], opts: EmbeddingOptions): Promise<Float32Array[]> {
     await this.ensureLoaded();
     const out = new Array<Float32Array>(texts.length);
     const missIndices: number[] = [];
@@ -919,6 +919,7 @@ export async function prepareMoments(opts: {
         ].join("\n");
 
         const res = await opts.decisionClient.decide({
+          purpose: "recall_decision",
           input,
           questions: {
             moment_class: {
@@ -1109,6 +1110,7 @@ async function poolCandidatesForTurn(opts: {
     }
 
     const res = await decisionClient.decide({
+      purpose: "recall_decision",
       input: `${convBlock}\n<memory_catalog>\n${lines.join("\n")}\n</memory_catalog>`,
       questions,
     });
@@ -1198,6 +1200,7 @@ async function gradeCandidatesForTurn(opts: {
     }
 
     const res = await decisionClient.decide({
+      purpose: "recall_decision",
       input: `${convBlock}\n<candidate_cards>\n${cardBlocks.join("\n\n")}\n</candidate_cards>`,
       questions,
     });

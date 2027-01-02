@@ -4,6 +4,8 @@ import type { Database } from "bun:sqlite";
 import type { Clock } from "../../core/clock.ts";
 import type { CinemaConfig, PsyberConfig } from "../../core/config.ts";
 import type { MediaStore } from "../../core/media.ts";
+import type { RuntimeLogger } from "../../core/logger.ts";
+import type { TelemetryStore } from "../../core/telemetry.ts";
 import type { AudioDigestClient } from "../../llm/audio_digest.ts";
 import type { MediaModality, ResolvedModelCapabilities } from "../../llm/capabilities.ts";
 import type { MediaDigestClient } from "../../llm/media_digest.ts";
@@ -346,6 +348,10 @@ export interface CinemaActivityPluginDeps {
   onActivityEnded?: (summary: CinemaEndedSummary) => void;
   /** 可选：独看记录切集时立即触发分集剧情合成（Spec 12 §4.1） */
   onSoloEpisodeCompleted?: (summary: CinemaEndedSummary) => void;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
+  /** 可选派生统计存储（记录伴看恢复与接力任务） */
+  telemetry?: TelemetryStore;
 }
 
 export const STALE_AFTER_MS = 30 * 60_000; // 30 分钟无互动进入 stale 提醒

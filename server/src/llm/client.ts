@@ -8,7 +8,18 @@ import type {
   ToolCall,
 } from "@earendil-works/pi-ai";
 
+import { SystemClock, type Clock } from "../core/clock.ts";
 import type { ThinkingLevel } from "../core/config.ts";
+import { noopLogger, type RuntimeLogger } from "../core/logger.ts";
+import {
+  doesProviderSupportPromptCache,
+  estimateTokenCostUsd,
+  evaluateUnexpectedCacheMiss,
+  type LlmCallPurpose,
+  type LlmCallStatus,
+  type LlmCallTrace,
+  type TelemetryStore,
+} from "../core/telemetry.ts";
 import type { ToolDefinition } from "../tools/registry.ts";
 import {
   isModalityDirectAllowed,
@@ -131,6 +142,7 @@ export type ChatStreamChunk =
   | { type: "error"; code: LlmErrorCode; message: string; retryable: boolean };
 
 export interface ChatStreamRequest {
+  purpose: LlmCallPurpose;
   systemPrompt: string;
   messages: ChatMessage[];
   tools: ChatToolDefinition[];
@@ -140,6 +152,7 @@ export interface ChatStreamRequest {
   thinkingLevel?: ThinkingLevel;
   thinkingBudgetTokens?: number;
   signal?: AbortSignal;
+  trace?: LlmCallTrace;
 }
 
 /**
@@ -332,6 +345,9 @@ export class PiAiChatClient implements ChatModelClient {
     private readonly providerEnv?: Record<string, string>,
     supportsAudioInput?: boolean,
     capabilities?: ResolvedModelCapabilities,
+    private readonly logger?: RuntimeLogger,
+    private readonly telemetry?: TelemetryStore,
+    private readonly clock: Clock = new SystemClock(),
   ) {
     this.contextWindow = model.contextWindow || 200_000;
     this.maxTokens = model.maxTokens || 16_384;
@@ -384,6 +400,7 @@ export class PiAiChatClient implements ChatModelClient {
         api: String(this.model.api),
       },
       request,
+      { logger: this.logger },
     );
 
     const onPayload =
@@ -400,6 +417,18 @@ export class PiAiChatClient implements ChatModelClient {
           }
         : undefined;
 
+    const shouldRecord = Boolean(this.telemetry && !request.trace?.skipTelemetry);
+    const startMs = shouldRecord ? this.clock.now() : 0;
+    let ttftMs: number | null = null;
+    let status: LlmCallStatus = "ok";
+    let stopReason: ChatStopReason | undefined;
+    let errorCode: string | undefined;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheWriteTokens = 0;
+    let estimatedCostUsd = 0;
+
     try {
       const eventStream = this.models.streamSimple(this.model, context, {
         ...(this.apiKey ? { apiKey: this.apiKey } : {}),
@@ -414,9 +443,15 @@ export class PiAiChatClient implements ChatModelClient {
       });
 
       for await (const ev of eventStream) {
-        if (request.signal?.aborted) return;
+        if (request.signal?.aborted) {
+          status = "aborted";
+          return;
+        }
 
         if (ev.type === "thinking_delta") {
+          if (shouldRecord && ttftMs === null && ev.delta.length > 0) {
+            ttftMs = Math.max(0, this.clock.now() - startMs);
+          }
           const block = ev.partial.content[ev.contentIndex];
           const sig = block && block.type === "thinking" ? block.thinkingSignature : undefined;
           const redacted = block && block.type === "thinking" ? block.redacted : undefined;
@@ -446,8 +481,14 @@ export class PiAiChatClient implements ChatModelClient {
             };
           }
         } else if (ev.type === "text_delta") {
+          if (shouldRecord && ttftMs === null && ev.delta.length > 0) {
+            ttftMs = Math.max(0, this.clock.now() - startMs);
+          }
           yield { type: "text_delta", delta: ev.delta };
         } else if (ev.type === "toolcall_end") {
+          if (shouldRecord && ttftMs === null) {
+            ttftMs = Math.max(0, this.clock.now() - startMs);
+          }
           const tc: ToolCall = ev.toolCall;
           yield {
             type: "tool_call",
@@ -458,7 +499,20 @@ export class PiAiChatClient implements ChatModelClient {
           };
         } else if (ev.type === "done") {
           const u = ev.message.usage;
-          const stopReason: ChatStopReason = ev.reason;
+          stopReason = ev.reason;
+          inputTokens = u.input;
+          outputTokens = u.output;
+          cacheReadTokens = u.cacheRead;
+          cacheWriteTokens = u.cacheWrite;
+          estimatedCostUsd =
+            u.cost?.total && u.cost.total > 0
+              ? u.cost.total
+              : estimateTokenCostUsd(this.model.cost, {
+                  inputTokens,
+                  outputTokens,
+                  cacheReadTokens,
+                  cacheWriteTokens,
+                });
           yield {
             type: "usage",
             inputTokens: u.input,
@@ -466,22 +520,98 @@ export class PiAiChatClient implements ChatModelClient {
             totalTokens: u.totalTokens,
             cacheReadTokens: u.cacheRead,
             cacheWriteTokens: u.cacheWrite,
-            estimatedCostUsd: u.cost?.total,
+            estimatedCostUsd,
             stopReason,
           };
         } else if (ev.type === "error") {
           // 仅当确实由调用方 AbortSignal 触发中止时才静默退出；上游/网络异常引发的 aborted 必须透出错误避免误落盘未完成步骤
-          if (ev.reason === "aborted" && request.signal?.aborted) return;
+          if (ev.reason === "aborted" && request.signal?.aborted) {
+            status = "aborted";
+            return;
+          }
           const errMsg = ev.error?.errorMessage || "模型调用失败";
           const { code, retryable } = classifyLlmError(errMsg);
+          status = "error";
+          errorCode = code;
+          stopReason = "error";
           yield { type: "error", code, message: errMsg, retryable };
         }
       }
     } catch (err) {
-      if (request.signal?.aborted) return;
+      if (request.signal?.aborted) {
+        status = "aborted";
+        return;
+      }
       const errMsg = err instanceof Error ? err.message || "模型调用失败" : "模型调用失败";
       const { code, retryable } = classifyLlmError(errMsg);
+      status = "error";
+      errorCode = code;
+      stopReason = "error";
       yield { type: "error", code, message: errMsg, retryable };
+    } finally {
+      if (shouldRecord && this.telemetry) {
+        const pm = request.trace?.prefixMeta;
+        const missEval =
+          pm && status === "ok"
+            ? evaluateUnexpectedCacheMiss({
+                sameSessionAndModel: pm.sameSessionAndModel ?? true,
+                prefixChanged: Boolean(pm.prefixChanged),
+                resetReason: pm.resetReason ?? null,
+                providerSupportsCache: doesProviderSupportPromptCache(
+                  this.providerId,
+                  this.modelId,
+                ),
+                prevTurnGapSec: pm.prevTurnGapSec ?? null,
+                inputTokens,
+                cacheReadTokens,
+              })
+            : { unexpected: false, reason: null };
+        if (missEval.unexpected) {
+          (this.logger ?? noopLogger).warn(
+            "llm",
+            "llm.prefix_cache_miss_unexpected",
+            "检测到同会话主模型意外破缓存",
+            {
+              turnId: request.trace?.turnId,
+              sessionId: request.trace?.sessionId ?? request.sessionId,
+              code: missEval.reason ?? "UNEXPECTED_CACHE_MISS",
+              meta: {
+                provider: this.providerId,
+                model: this.modelId,
+                prefixChanged: Boolean(pm?.prefixChanged),
+                prevTurnGapSec: pm?.prevTurnGapSec ?? null,
+                inputTokens,
+                cacheReadTokens,
+              },
+            },
+          );
+        }
+        this.telemetry.recordLlmCall({
+          purpose: request.purpose,
+          turnId: request.trace?.turnId,
+          sessionId: request.trace?.sessionId ?? request.sessionId,
+          jobId: request.trace?.jobId,
+          provider: this.providerId,
+          model: this.modelId,
+          slot: request.trace?.slot ?? null,
+          status,
+          stopReason: stopReason ?? null,
+          errorCode: errorCode ?? null,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          estimatedCostUsd,
+          ttftMs,
+          durationMs: Math.max(0, this.clock.now() - startMs),
+          prefixHash: pm?.prefixHash ?? null,
+          prefixChanged: pm?.prefixChanged ?? false,
+          prefixResetReason: pm?.resetReason ?? null,
+          unexpectedCacheMiss: missEval.unexpected,
+          prevTurnGapSec: pm?.prevTurnGapSec ?? null,
+          contextChars: pm?.contextChars ?? null,
+        });
+      }
     }
   }
 }

@@ -202,12 +202,17 @@ export function registerCoreTier1Tools(
         args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
           ? (args.arguments as Record<string, unknown>)
           : {};
-      if (!targetName) return { ok: false, output: "tool_call 缺少目标工具名 name" };
+      if (!targetName) {
+        registry.recordToolEvent("tool_call", "failed", false, 0, ctx, "MISSING_TOOL_NAME");
+        return { ok: false, output: "tool_call 缺少目标工具名 name" };
+      }
       const target = registry.get(targetName);
       if (!target) {
+        registry.recordToolEvent(targetName, "failed", false, 0, ctx, "UNKNOWN_TOOL");
         return { ok: false, output: `扩展工具 "${targetName}" 不存在，请先调用 tool_search` };
       }
       if (target.tier === 1) {
+        registry.recordToolEvent(targetName, "blocked", true, 0, ctx, "TIER1_NOT_DELEGABLE");
         return {
           ok: false,
           output: `工具 "${targetName}" 已在常驻工具栏中，请直接调用它，无需通过 tool_call 间接调用。`,

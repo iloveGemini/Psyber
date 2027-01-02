@@ -1368,9 +1368,96 @@ class FakePsyberApiClient implements PsyberApiClient {
     );
   }
 
+  UsageStatsSnapshot? allScopeUsageStats;
+  final List<({int? days, String scope})> usageStatsCalls =
+      <({int? days, String scope})>[];
+
   @override
-  Future<UsageStatsSnapshot> getUsageStats(ConnectionProfile profile, {int? days}) async =>
-      usageStats;
+  Future<UsageStatsSnapshot> getUsageStats(
+    ConnectionProfile profile, {
+    int? days,
+    String scope = 'chat',
+  }) async {
+    usageStatsCalls.add((days: days, scope: scope));
+    if (scope == 'all' && allScopeUsageStats != null) {
+      return allScopeUsageStats!;
+    }
+    return usageStats;
+  }
+
+  DiagnosticsSummary diagnosticsSummary = const DiagnosticsSummary();
+  DiagnosticsLogsPage diagnosticsLogsPage = const DiagnosticsLogsPage();
+  DiagnosticsExportResult diagnosticsExportResult = const DiagnosticsExportResult(
+    filename: 'psyber-diag-20270102-120000.json',
+    content: '{"ok":true}',
+  );
+  final List<String> clearedDiagnosticsScopes = <String>[];
+  final List<
+      ({
+        String level,
+        String? module,
+        String? q,
+        int? beforeTs,
+        String? beforeCursor,
+      })> diagnosticsLogCalls =
+      <({
+        String level,
+        String? module,
+        String? q,
+        int? beforeTs,
+        String? beforeCursor,
+      })>[];
+
+  @override
+  Future<DiagnosticsSummary> fetchDiagnosticsSummary(
+    ConnectionProfile profile, {
+    int days = 7,
+  }) async =>
+      diagnosticsSummary;
+
+  @override
+  Future<DiagnosticsLogsPage> fetchDiagnosticsLogs(
+    ConnectionProfile profile, {
+    String level = 'warn_error',
+    String? module,
+    String? turnId,
+    String? q,
+    int? beforeTs,
+    String? beforeCursor,
+    int limit = 80,
+  }) async {
+    diagnosticsLogCalls.add(
+      (
+        level: level,
+        module: module,
+        q: q,
+        beforeTs: beforeTs,
+        beforeCursor: beforeCursor,
+      ),
+    );
+    return diagnosticsLogsPage;
+  }
+
+  @override
+  Future<DiagnosticsExportResult> exportDiagnosticsBundle(
+    ConnectionProfile profile, {
+    List<Map<String, dynamic>>? clientLogs,
+  }) async =>
+      diagnosticsExportResult;
+
+  @override
+  Future<DiagnosticsClearResult> clearDiagnosticsStats(
+    ConnectionProfile profile,
+    String scope,
+  ) async {
+    clearedDiagnosticsScopes.add(scope);
+    return DiagnosticsClearResult(
+      ok: true,
+      scope: scope,
+      clearedStats: scope == 'stats' || scope == 'all',
+      removedLogFiles: scope == 'logs' || scope == 'all' ? 2 : 0,
+    );
+  }
 
   List<DiscoveredModelView> discoveredModels = const <DiscoveredModelView>[];
 

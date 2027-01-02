@@ -16,6 +16,7 @@ import {
   type DecisionQuestion,
 } from "../core/decision.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
 import {
   combineTimeoutSignal,
@@ -1960,6 +1961,8 @@ export interface RunMemoryRadarOptions {
   /** 是否收集各看板条目与卡片对的原始打分明细（仅离线干跑与调参使用） */
   collectDebug?: boolean;
   signal?: AbortSignal;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
 }
 
 /**
@@ -2203,9 +2206,11 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
         try {
           const rem = deadline - Date.now();
           const res = await opts.decisionClient.decide({
+            purpose: "tidy",
             input: boardInput,
             questions: boardQuestions,
             signal: combineTimeoutSignal(opts.signal, Math.min(10_000, rem)),
+            trace: { slot: "decision" },
           });
           boardItemsChecked = boardItems.length;
 
@@ -2259,7 +2264,16 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
           if (deadline - Date.now() <= 0 || /timeout|abort/i.test(msg)) {
             timedOut = true;
           }
-          console.warn(`[psyber] memory radar(${scope}) board check failed:`, err);
+          const s = sanitizeLogError(err, opts.dataDir);
+          (opts.logger ?? noopLogger).warn(
+            "memory",
+            "radar.board_check_failed",
+            "记忆体检雷达看板检查失败，已跳过该项",
+            {
+              code: s.code ?? s.name,
+              meta: { scope, error: s },
+            },
+          );
         }
       }
     }
@@ -2382,14 +2396,26 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
             if (hasNewVec && hasPoolVec) {
               usedEmbedding = true;
               matchMethod = "embedding";
-              console.warn(
-                `[psyber] memory radar(${scope}) embedding partially timed out, pairing with ${chunksByPath.size} available cards:`,
-                err,
+              const s = sanitizeLogError(err, opts.dataDir);
+              (opts.logger ?? noopLogger).warn(
+                "memory",
+                "recall.embedding_degraded",
+                "记忆体检雷达向量计算部分超时，改用已有向量完成配对",
+                {
+                  code: s.code ?? "PARTIAL_TIMEOUT",
+                  meta: { scope, availableCards: chunksByPath.size, error: s },
+                },
               );
             } else {
-              console.warn(
-                `[psyber] memory radar(${scope}) embedding failed, falling back to FTS5:`,
-                err,
+              const s = sanitizeLogError(err, opts.dataDir);
+              (opts.logger ?? noopLogger).warn(
+                "memory",
+                "recall.embedding_degraded",
+                "记忆体检雷达向量计算失败，已降级为 FTS5 配对",
+                {
+                  code: s.code ?? "EMBEDDING_UNAVAILABLE",
+                  meta: { scope, error: s },
+                },
               );
             }
           }
@@ -2509,9 +2535,11 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
                 return;
               }
               const res = await opts.decisionClient!.decide({
+                purpose: "tidy",
                 input,
                 questions,
                 signal: combineTimeoutSignal(opts.signal, Math.min(12_000, callRem)),
+                trace: { slot: "decision" },
               });
               pairsEvaluated++;
 
@@ -2558,8 +2586,15 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
               if (opts.signal?.aborted || deadline - Date.now() <= 0 || /timeout|abort/i.test(msg)) {
                 timedOut = true;
               }
-              console.warn(
-                `[psyber] memory radar(${scope}) pair (${pair.newCard.path} <-> ${pair.oldCard.path}) failed: ${msg}`,
+              const s = sanitizeLogError(err, opts.dataDir);
+              (opts.logger ?? noopLogger).warn(
+                "memory",
+                "radar.pair_failed",
+                "记忆体检雷达单对卡片评估失败，已跳过该对",
+                {
+                  code: s.code ?? s.name,
+                  meta: { scope, error: s },
+                },
               );
             }
           }
@@ -2619,7 +2654,16 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[psyber] memory radar(${scope}) failed safely, skipping:`, err);
+    const s = sanitizeLogError(err, opts.dataDir);
+    (opts.logger ?? noopLogger).warn(
+      "memory",
+      "radar.failed_skipped",
+      "记忆体检雷达执行失败，已安全跳过",
+      {
+        code: s.code ?? s.name,
+        meta: { scope, error: s },
+      },
+    );
     return {
       executed: false,
       skipReason: `error: ${msg}`,

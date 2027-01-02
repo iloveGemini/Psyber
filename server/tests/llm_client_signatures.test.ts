@@ -118,6 +118,7 @@ describe("多厂商思考签名透传（Vertex/Gemini thoughtSignature、OpenAI 
     const client = new PiAiChatClient(fakeModels, model, "fake-key");
     const chunks: ChatStreamChunk[] = [];
     for await (const ch of client.stream({
+      purpose: "chat",
       systemPrompt: "sys",
       messages: [{ role: "user", content: "hi", timestamp: 1 }],
       tools: [],

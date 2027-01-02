@@ -12,6 +12,7 @@ import { googleVertexProvider } from "@earendil-works/pi-ai/providers/google-ver
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 
+import { SystemClock, type Clock } from "../core/clock.ts";
 import type {
   ModelMetadataOverride,
   ModelRef,
@@ -19,6 +20,14 @@ import type {
   ThinkingLevel,
 } from "../core/config.ts";
 import { loadCredentials, type StoredCredentials } from "../core/credentials.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
+import {
+  doesProviderSupportPromptCache,
+  estimateTokenCostUsd,
+  evaluateUnexpectedCacheMiss,
+  type LlmCallStatus,
+  type TelemetryStore,
+} from "../core/telemetry.ts";
 import {
   buildProbeCacheKey,
   capabilitiesToPiAiInput,
@@ -116,7 +125,7 @@ export function withTimeoutSignal(
     return { signal: controller.signal, cleanup: () => {} };
   }
   const safeMs = Math.max(1, Math.min(600_000, Number.isFinite(timeoutMs) ? timeoutMs : 10_000));
-  const timer = setTimeout(() => controller.abort(), safeMs);
+  const timer = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), safeMs);
   const onAbort = () => controller.abort(externalSignal?.reason);
   externalSignal?.addEventListener("abort", onAbort, { once: true });
   return {
@@ -475,6 +484,10 @@ export interface BuildPiAiChatClientOptions {
   probeCache?: ModelProbeCacheStore;
   /** 仅探针实测图片能力时使用：强制放行 image 输入以测试上游真实行为 */
   forceImageInput?: boolean;
+  /** 可选结构化运行日志器（传递给 prompt-debug 等警告） */
+  logger?: RuntimeLogger;
+  telemetry?: TelemetryStore;
+  clock?: Clock;
 }
 
 /**
@@ -575,6 +588,9 @@ export function buildPiAiChatClient(
     providerEnv,
     isModalityDirectAllowed("audio", capabilities.audio),
     capabilities,
+    opts?.logger,
+    opts?.telemetry,
+    opts?.clock,
   );
 }
 
@@ -975,13 +991,18 @@ export async function testModelConnection(opts: {
   force?: boolean;
   perModalityTimeoutMs?: number;
   nowMs?: () => number;
+  logger?: RuntimeLogger;
+  telemetry?: TelemetryStore;
+  clock?: Clock;
 }): Promise<{
   ok: boolean;
   latencyMs: number;
   error?: string;
   capabilities?: ProbeCapabilitiesReport;
 }> {
-  const start = Date.now();
+  const clock = opts.clock ?? new SystemClock();
+  const start = opts.nowMs ? opts.nowMs() : clock.now();
+  const elapsed = () => Math.max(0, (opts.nowMs ? opts.nowMs() : clock.now()) - start);
   const isCapabilityProbe = Array.isArray(opts.probe) && opts.probe.length > 0;
   const resolved = resolveModelRef(opts.config, opts.creds, {
     provider: opts.providerId,
@@ -989,7 +1010,7 @@ export async function testModelConnection(opts: {
     maxTokens: isCapabilityProbe ? 256 : 16,
   });
   if (!resolved.ok) {
-    return { ok: false, latencyMs: Date.now() - start, error: resolved.reason };
+    return { ok: false, latencyMs: elapsed(), error: resolved.reason };
   }
   let activeSlot = resolved.slot;
   try {
@@ -1000,7 +1021,7 @@ export async function testModelConnection(opts: {
   } catch (err) {
     return {
       ok: false,
-      latencyMs: Date.now() - start,
+      latencyMs: elapsed(),
       error: err instanceof Error ? err.message : "OAuth 令牌续期失败",
     };
   }
@@ -1010,33 +1031,96 @@ export async function testModelConnection(opts: {
       modelId: activeSlot.modelId,
       baseUrl: activeSlot.baseUrl,
       fetchImpl: opts.fetchImpl,
+      logger: opts.logger,
     });
     try {
       await decisionClient.decide({
+        purpose: "probe",
         input: "ping",
         questions: { ok: { type: "noul", instructions: "Is this a ping message?" } },
+        trace: { slot: "decision", skipTelemetry: true },
       });
-      return { ok: true, latencyMs: Date.now() - start };
+      opts.telemetry?.recordLlmCall({
+        purpose: "probe",
+        provider: activeSlot.providerId,
+        model: activeSlot.modelId,
+        slot: "decision",
+        status: "ok",
+        stopReason: "stop",
+        durationMs: elapsed(),
+      });
+      return { ok: true, latencyMs: elapsed() };
     } catch (err) {
+      const isTimeout = err instanceof Error && err.name === "TimeoutError";
+      opts.telemetry?.recordLlmCall({
+        purpose: "probe",
+        provider: activeSlot.providerId,
+        model: activeSlot.modelId,
+        slot: "decision",
+        status: isTimeout ? "timeout" : "error",
+        stopReason: "error",
+        errorCode: isTimeout ? "TIMEOUT" : "PROVIDER_ERROR",
+        durationMs: elapsed(),
+      });
       return {
         ok: false,
-        latencyMs: Date.now() - start,
+        latencyMs: elapsed(),
         error: err instanceof Error ? err.message : "Decisions API 连通测试失败",
       };
     }
   }
   if (isEmbeddingModelId(activeSlot.modelId)) {
-    const embeddingClient = buildEmbeddingClient(activeSlot, opts.fetchImpl);
+    let inputTokens = 0;
+    const embeddingClient = buildEmbeddingClient(activeSlot, opts.fetchImpl, (u) => {
+      inputTokens += u.inputTokens;
+    });
     try {
-      const vec = await embeddingClient.embed("ping", { taskType: "query" });
+      const vec = await embeddingClient.embed("ping", {
+        purpose: "probe",
+        taskType: "query",
+        trace: { slot: "embedding", skipTelemetry: true },
+      });
       if (vec.length === 0) {
-        return { ok: false, latencyMs: Date.now() - start, error: "Embedding 模型返回空向量" };
+        opts.telemetry?.recordLlmCall({
+          purpose: "probe",
+          provider: activeSlot.providerId,
+          model: activeSlot.modelId,
+          slot: "embedding",
+          status: "error",
+          stopReason: "error",
+          errorCode: "EMPTY_VECTOR",
+          inputTokens,
+          durationMs: elapsed(),
+        });
+        return { ok: false, latencyMs: elapsed(), error: "Embedding 模型返回空向量" };
       }
-      return { ok: true, latencyMs: Date.now() - start };
+      opts.telemetry?.recordLlmCall({
+        purpose: "probe",
+        provider: activeSlot.providerId,
+        model: activeSlot.modelId,
+        slot: "embedding",
+        status: "ok",
+        stopReason: "stop",
+        inputTokens,
+        durationMs: elapsed(),
+      });
+      return { ok: true, latencyMs: elapsed() };
     } catch (err) {
+      const isTimeout = err instanceof Error && err.name === "TimeoutError";
+      opts.telemetry?.recordLlmCall({
+        purpose: "probe",
+        provider: activeSlot.providerId,
+        model: activeSlot.modelId,
+        slot: "embedding",
+        status: isTimeout ? "timeout" : "error",
+        stopReason: "error",
+        errorCode: isTimeout ? "TIMEOUT" : "PROVIDER_ERROR",
+        inputTokens,
+        durationMs: elapsed(),
+      });
       return {
         ok: false,
-        latencyMs: Date.now() - start,
+        latencyMs: elapsed(),
         error: err instanceof Error ? err.message : "Embedding API 连通测试失败",
       };
     }
@@ -1051,11 +1135,31 @@ export async function testModelConnection(opts: {
     });
     try {
       await imgClient.probe();
-      return { ok: true, latencyMs: Date.now() - start };
+      opts.telemetry?.recordLlmCall({
+        purpose: "probe",
+        provider: activeSlot.providerId,
+        model: activeSlot.modelId,
+        slot: "image_gen",
+        status: "ok",
+        stopReason: "stop",
+        durationMs: elapsed(),
+      });
+      return { ok: true, latencyMs: elapsed() };
     } catch (err) {
+      const isTimeout = err instanceof Error && err.name === "TimeoutError";
+      opts.telemetry?.recordLlmCall({
+        purpose: "probe",
+        provider: activeSlot.providerId,
+        model: activeSlot.modelId,
+        slot: "image_gen",
+        status: isTimeout ? "timeout" : "error",
+        stopReason: "error",
+        errorCode: isTimeout ? "TIMEOUT" : "PROVIDER_ERROR",
+        durationMs: elapsed(),
+      });
       return {
         ok: false,
-        latencyMs: Date.now() - start,
+        latencyMs: elapsed(),
         error: err instanceof Error ? err.message : "生图 API 连通测试失败",
       };
     }
@@ -1080,6 +1184,9 @@ export async function testModelConnection(opts: {
           : buildPiAiChatClient(activeSlot, opts.catalog ?? defaultCatalog, {
               probeCache,
               forceImageInput,
+              logger: opts.logger,
+              telemetry: opts.telemetry,
+              clock,
             }),
     });
   }
@@ -1088,38 +1195,73 @@ export async function testModelConnection(opts: {
     ? opts.clientFactory(activeSlot)
     : buildPiAiChatClient(activeSlot, opts.catalog ?? defaultCatalog, {
         probeCache: opts.probeCache,
+        logger: opts.logger,
+        telemetry: opts.telemetry,
+        clock,
       });
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 15_000);
+  const timer = setTimeout(() => ac.abort(new DOMException("timeout", "TimeoutError")), 15_000);
+  let probeStatus: LlmCallStatus = "ok";
+  let probeErrorCode: string | null = null;
+  let probeTtftMs: number | null = null;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let estimatedCostUsd = 0;
   try {
     for await (const chunk of client.stream({
+      purpose: "probe",
       systemPrompt: "Reply with OK.",
-      messages: [{ role: "user", content: "ping", timestamp: Date.now() }],
+      messages: [{ role: "user", content: "ping", timestamp: clock.now() }],
       tools: [],
       maxTokens: 16,
       thinkingLevel: "off",
       signal: ac.signal,
+      trace: { slot: "chat", skipTelemetry: true },
     })) {
       if (chunk.type === "error") {
+        probeStatus = "error";
+        probeErrorCode = chunk.code;
         return {
           ok: false,
-          latencyMs: Date.now() - start,
+          latencyMs: elapsed(),
           error: chunk.message,
         };
       }
-      if (chunk.type === "text_delta" && chunk.delta.length > 0) {
-        return { ok: true, latencyMs: Date.now() - start };
+      if (chunk.type === "usage") {
+        inputTokens = chunk.inputTokens;
+        outputTokens = chunk.outputTokens;
+        estimatedCostUsd = chunk.estimatedCostUsd ?? 0;
+      } else if (chunk.type === "text_delta" && chunk.delta.length > 0) {
+        if (probeTtftMs === null) probeTtftMs = elapsed();
+        return { ok: true, latencyMs: elapsed() };
       }
     }
-    return { ok: true, latencyMs: Date.now() - start };
+    return { ok: true, latencyMs: elapsed() };
   } catch (err) {
+    const isTimeout = err instanceof Error && err.name === "TimeoutError";
+    probeStatus = isTimeout ? "timeout" : "error";
+    probeErrorCode = isTimeout ? "TIMEOUT" : "PROVIDER_ERROR";
     return {
       ok: false,
-      latencyMs: Date.now() - start,
+      latencyMs: elapsed(),
       error: err instanceof Error ? err.message : "连通测试失败",
     };
   } finally {
     clearTimeout(timer);
+    opts.telemetry?.recordLlmCall({
+      purpose: "probe",
+      provider: activeSlot.providerId,
+      model: activeSlot.modelId,
+      slot: "chat",
+      status: probeStatus,
+      stopReason: probeStatus === "ok" ? "stop" : "error",
+      errorCode: probeErrorCode,
+      inputTokens,
+      outputTokens,
+      estimatedCostUsd,
+      ttftMs: probeTtftMs,
+      durationMs: elapsed(),
+    });
   }
 }
 
@@ -1133,6 +1275,12 @@ export interface DynamicChatModelDeps {
   oauthResolver?: OAuthAuthResolver;
   /** 可注入客户端构造工厂，供离线测试验证动态热更新与主备降级链而零外网调用 */
   clientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
+  /** 可选派生统计存储（统一在 DynamicChatModel 记录一次） */
+  telemetry?: TelemetryStore;
+  /** 可选时钟（供耗时与 TTFT 计算） */
+  clock?: Clock;
 }
 
 /**
@@ -1414,7 +1562,10 @@ export class DynamicChatModel implements ChatModelClient {
     this.clientFactory =
       deps.clientFactory ??
       ((resolved) =>
-        buildPiAiChatClient(resolved, deps.catalog, { probeCache: deps.probeCache }));
+        buildPiAiChatClient(resolved, deps.catalog, {
+          probeCache: deps.probeCache,
+          logger: deps.logger,
+        }));
   }
 
   private currentPrimarySlotSignature(): string {
@@ -1541,113 +1692,317 @@ export class DynamicChatModel implements ChatModelClient {
   }
 
   async *stream(request: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
-    const creds = await loadCredentials(this.deps.dataDir);
-    const resolved = resolveByokSlotChain(this.deps.getConfig(), creds, this.slot);
-    if (!resolved.ok) {
-      yield {
-        type: "error",
-        code: "AUTH_EXPIRED",
-        message: resolved.reason,
-        retryable: false,
-      };
-      return;
-    }
+    const clock = this.deps.clock ?? new SystemClock();
+    const shouldRecord = Boolean(this.deps.telemetry && !request.trace?.skipTelemetry);
+    const startMs = shouldRecord ? clock.now() : 0;
+    let ttftMs: number | null = null;
+    let retryCount = 0;
+    let isFallback = false;
+    let fallbackFrom: string | undefined;
+    let finalProvider = "unconfigured";
+    let finalModel = "unconfigured";
+    let finalKind: string | undefined;
+    let finalOverride: ModelMetadataOverride | undefined;
+    let status: LlmCallStatus = "ok";
+    let stopReason: string | undefined;
+    let errorCode: string | undefined;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheWriteTokens = 0;
+    let estimatedCostUsd = 0;
 
-    const chain = resolved.chain;
-    let lastErrorChunk: Extract<ChatStreamChunk, { type: "error" }> | null = null;
-
-    for (let i = 0; i < chain.length; i++) {
-      let candidate = chain[i]!;
-      try {
-        candidate = await resolveFreshSlotApiKey(candidate, {
-          dataDir: this.deps.dataDir,
-          oauthResolver: this.deps.oauthResolver,
-          signal: request.signal,
-        });
-      } catch (err) {
+    try {
+      const creds = await loadCredentials(this.deps.dataDir);
+      const resolved = resolveByokSlotChain(this.deps.getConfig(), creds, this.slot);
+      if (!resolved.ok) {
+        status = "error";
+        errorCode = "AUTH_EXPIRED";
+        stopReason = "error";
         yield {
           type: "error",
           code: "AUTH_EXPIRED",
-          message: err instanceof Error ? err.message : "OAuth 授权已过期，请在设置中重新登录",
+          message: resolved.reason,
           retryable: false,
         };
         return;
       }
-      const client = this.getOrCreateClient(candidate);
-      this.activeClient = client;
-      this.activeModelId = candidate.modelId;
-      this.activeSlotSignature = this.currentPrimarySlotSignature();
 
-      let producedOutput = false;
-      let retryableFail: Extract<ChatStreamChunk, { type: "error" }> | null = null;
+      const chain = resolved.chain;
+      const primaryLabel = `${chain[0]!.providerId}/${chain[0]!.modelId}`;
+      let lastErrorChunk: Extract<ChatStreamChunk, { type: "error" }> | null = null;
 
-      const candidateCaps: Pick<ResolvedModelCapabilities, "audio" | "video"> =
-        client.capabilities ??
-        {
-          audio: {
-            status: client.supportsAudioInput ? "supported" : "unsupported",
-            source: "heuristic",
-          },
-          video: {
-            status:
-              resolveProviderApi(candidate.kind) === "google-generative-ai" ||
-              resolveProviderApi(candidate.kind) === "google-vertex"
-                ? resolveModelCapabilities({
-                    providerId: candidate.providerId,
-                    kind: candidate.kind,
-                    modelId: candidate.modelId,
-                    baseUrl: candidate.baseUrl,
-                    override: candidate.metadataOverride,
-                    catalog: this.deps.catalog ?? defaultCatalog,
-                    probeCache: this.deps.probeCache,
-                  }).video.status
-                : "unsupported",
-            source: "heuristic",
-          },
-        };
-      const effectiveMessages = stripUnsupportedMediaBlocks(
-        request.messages,
-        candidateCaps,
-        this.deps.promptsDir,
-      );
-
-      for await (const chunk of client.stream({
-        ...request,
-        messages: effectiveMessages,
-        temperature: request.temperature ?? candidate.temperature,
-        maxTokens: request.maxTokens ?? candidate.maxTokens,
-      })) {
-        if (chunk.type === "error") {
-          const canFallback =
-            !producedOutput &&
-            i < chain.length - 1 &&
-            (chunk.code === "RATE_LIMITED" || chunk.code === "PROVIDER_ERROR");
-          if (canFallback) {
-            retryableFail = chunk;
-            break;
-          }
-          yield chunk;
+      for (let i = 0; i < chain.length; i++) {
+        let candidate = chain[i]!;
+        finalProvider = candidate.providerId;
+        finalModel = candidate.modelId;
+        finalKind = candidate.kind;
+        finalOverride = candidate.metadataOverride;
+        if (i > 0) {
+          isFallback = true;
+          fallbackFrom = primaryLabel;
+          retryCount = i;
+        }
+        try {
+          candidate = await resolveFreshSlotApiKey(candidate, {
+            dataDir: this.deps.dataDir,
+            oauthResolver: this.deps.oauthResolver,
+            signal: request.signal,
+          });
+        } catch (err) {
+          status = "error";
+          errorCode = "AUTH_EXPIRED";
+          stopReason = "error";
+          yield {
+            type: "error",
+            code: "AUTH_EXPIRED",
+            message: err instanceof Error ? err.message : "OAuth 授权已过期，请在设置中重新登录",
+            retryable: false,
+          };
           return;
         }
-        if (
-          chunk.type === "text_delta" ||
-          chunk.type === "thinking_delta" ||
-          chunk.type === "tool_call"
-        ) {
-          producedOutput = true;
+        const client = this.getOrCreateClient(candidate);
+        this.activeClient = client;
+        this.activeModelId = candidate.modelId;
+        this.activeSlotSignature = this.currentPrimarySlotSignature();
+
+        let producedOutput = false;
+        let retryableFail: Extract<ChatStreamChunk, { type: "error" }> | null = null;
+
+        const candidateCaps: Pick<ResolvedModelCapabilities, "audio" | "video"> =
+          client.capabilities ??
+          {
+            audio: {
+              status: client.supportsAudioInput ? "supported" : "unsupported",
+              source: "heuristic",
+            },
+            video: {
+              status:
+                resolveProviderApi(candidate.kind) === "google-generative-ai" ||
+                resolveProviderApi(candidate.kind) === "google-vertex"
+                  ? resolveModelCapabilities({
+                      providerId: candidate.providerId,
+                      kind: candidate.kind,
+                      modelId: candidate.modelId,
+                      baseUrl: candidate.baseUrl,
+                      override: candidate.metadataOverride,
+                      catalog: this.deps.catalog ?? defaultCatalog,
+                      probeCache: this.deps.probeCache,
+                    }).video.status
+                  : "unsupported",
+              source: "heuristic",
+            },
+          };
+        const effectiveMessages = stripUnsupportedMediaBlocks(
+          request.messages,
+          candidateCaps,
+          this.deps.promptsDir,
+        );
+        if (effectiveMessages !== request.messages) {
+          (this.deps.logger ?? noopLogger).warn(
+            "llm",
+            "llm.modality_stripped",
+            "当前模型不支持部分媒体模态，已在发送前剥离不支持的音频或视频块",
+            {
+              code: "MODALITY_STRIPPED",
+              meta: {
+                slot: this.slot,
+                provider: candidate.providerId,
+                model: candidate.modelId,
+                audioStatus: candidateCaps.audio.status,
+                videoStatus: candidateCaps.video.status,
+              },
+            },
+          );
         }
-        yield chunk;
+
+        for await (const chunk of client.stream({
+          ...request,
+          messages: effectiveMessages,
+          temperature: request.temperature ?? candidate.temperature,
+          maxTokens: request.maxTokens ?? candidate.maxTokens,
+          trace: {
+            ...request.trace,
+            slot: request.trace?.slot ?? this.slot,
+            // 内层 PiAiChatClient 跳过重复记账，统一由 DynamicChatModel 记账一次
+            skipTelemetry: true,
+          },
+        })) {
+          if (chunk.type === "error") {
+            if (chunk.code === "RATE_LIMITED") {
+              (this.deps.logger ?? noopLogger).warn(
+                "llm",
+                "upstream.rate_limited",
+                "模型上游返回限流响应（429）",
+                {
+                  code: "RATE_LIMITED",
+                  meta: {
+                    slot: this.slot,
+                    provider: candidate.providerId,
+                    model: candidate.modelId,
+                  },
+                },
+              );
+            }
+            const canFallback =
+              !producedOutput &&
+              i < chain.length - 1 &&
+              (chunk.code === "RATE_LIMITED" || chunk.code === "PROVIDER_ERROR");
+            if (canFallback) {
+              const nextCandidate = chain[i + 1]!;
+              (this.deps.logger ?? noopLogger).warn(
+                "llm",
+                "llm.fallback",
+                "主模型在产生输出前遇到可重试错误，已切换至备用模型",
+                {
+                  code: chunk.code,
+                  meta: {
+                    slot: this.slot,
+                    from: `${candidate.providerId}/${candidate.modelId}`,
+                    fallbackTo: `${nextCandidate.providerId}/${nextCandidate.modelId}`,
+                    error: sanitizeLogError(chunk.message, this.deps.dataDir),
+                  },
+                },
+              );
+              retryableFail = chunk;
+              break;
+            }
+            status = "error";
+            errorCode = chunk.code;
+            stopReason = "error";
+            yield chunk;
+            return;
+          }
+          if (chunk.type === "usage") {
+            inputTokens = chunk.inputTokens;
+            outputTokens = chunk.outputTokens;
+            cacheReadTokens = chunk.cacheReadTokens ?? 0;
+            cacheWriteTokens = chunk.cacheWriteTokens ?? 0;
+            estimatedCostUsd = chunk.estimatedCostUsd ?? 0;
+            if (chunk.stopReason) stopReason = chunk.stopReason;
+          } else if (
+            chunk.type === "text_delta" ||
+            chunk.type === "thinking_delta" ||
+            chunk.type === "tool_call"
+          ) {
+            if (shouldRecord && ttftMs === null) {
+              ttftMs = Math.max(0, clock.now() - startMs);
+            }
+            producedOutput = true;
+          }
+          yield chunk;
+        }
+
+        if (retryableFail) {
+          lastErrorChunk = retryableFail;
+          continue;
+        }
+        if (request.signal?.aborted) {
+          status = "aborted";
+        }
+        return;
       }
 
-      if (retryableFail) {
-        lastErrorChunk = retryableFail;
-        continue;
+      if (lastErrorChunk) {
+        status = "error";
+        errorCode = lastErrorChunk.code;
+        stopReason = "error";
+        yield lastErrorChunk;
       }
-      return;
-    }
-
-    if (lastErrorChunk) {
-      yield lastErrorChunk;
+    } finally {
+      if (shouldRecord && this.deps.telemetry) {
+        if (estimatedCostUsd <= 0 && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheWriteTokens > 0)) {
+          const cat = this.deps.catalog ?? defaultCatalog;
+          const meta = cat.lookup(finalModel, {
+            providerHint:
+              finalKind === "openai-compat" || finalKind === "openrouter"
+                ? undefined
+                : finalKind === "google-vertex"
+                  ? "google"
+                  : finalKind,
+            override: finalOverride,
+          });
+          estimatedCostUsd = estimateTokenCostUsd(meta?.cost, {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+          });
+        }
+        const finalStatus: LlmCallStatus =
+          request.signal?.aborted && status === "ok" ? "aborted" : status;
+        const pm = request.trace?.prefixMeta;
+        const actualModelKey = `${finalProvider}:${finalModel}`;
+        const modelMatchesTarget =
+          !pm?.targetModelKey || pm.targetModelKey === actualModelKey;
+        const missEval =
+          pm && finalStatus === "ok"
+            ? evaluateUnexpectedCacheMiss({
+                sameSessionAndModel:
+                  (pm.sameSessionAndModel ?? true) && !isFallback && modelMatchesTarget,
+                prefixChanged: Boolean(pm.prefixChanged),
+                resetReason: pm.resetReason ?? null,
+                // 始终按实际生效的 provider/model/kind 裁决，不被陈旧入参覆盖
+                providerSupportsCache: doesProviderSupportPromptCache(
+                  finalProvider,
+                  finalModel,
+                  finalKind,
+                ),
+                prevTurnGapSec: pm.prevTurnGapSec ?? null,
+                inputTokens,
+                cacheReadTokens,
+              })
+            : { unexpected: false, reason: null };
+        if (missEval.unexpected) {
+          (this.deps.logger ?? noopLogger).warn(
+            "llm",
+            "llm.prefix_cache_miss_unexpected",
+            "检测到同会话主模型意外破缓存",
+            {
+              turnId: request.trace?.turnId,
+              sessionId: request.trace?.sessionId ?? request.sessionId,
+              code: missEval.reason ?? "UNEXPECTED_CACHE_MISS",
+              meta: {
+                slot: this.slot,
+                provider: finalProvider,
+                model: finalModel,
+                prefixChanged: Boolean(pm?.prefixChanged),
+                prevTurnGapSec: pm?.prevTurnGapSec ?? null,
+                inputTokens,
+                cacheReadTokens,
+              },
+            },
+          );
+        }
+        this.deps.telemetry.recordLlmCall({
+          purpose: request.purpose,
+          turnId: request.trace?.turnId,
+          sessionId: request.trace?.sessionId ?? request.sessionId,
+          jobId: request.trace?.jobId,
+          provider: finalProvider,
+          model: finalModel,
+          slot: request.trace?.slot ?? this.slot,
+          status: finalStatus,
+          stopReason: stopReason ?? null,
+          errorCode: errorCode ?? null,
+          isFallback,
+          fallbackFrom: fallbackFrom ?? null,
+          retryCount,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          estimatedCostUsd,
+          ttftMs,
+          durationMs: Math.max(0, clock.now() - startMs),
+          prefixHash: pm?.prefixHash ?? null,
+          prefixChanged: pm?.prefixChanged ?? false,
+          prefixResetReason: pm?.resetReason ?? null,
+          unexpectedCacheMiss: missEval.unexpected,
+          prevTurnGapSec: pm?.prevTurnGapSec ?? null,
+          contextChars: pm?.contextChars ?? null,
+        });
+      }
     }
   }
 }

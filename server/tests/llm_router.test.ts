@@ -69,7 +69,7 @@ describe("BYOK 动态模型路由（llm/router.ts）", () => {
 
     // 1. 未配置 -> 返回标准 AUTH_EXPIRED 引导错误，不崩溃
     const firstChunks: ChatStreamChunk[] = [];
-    for await (const c of dynamic.stream({ systemPrompt: "sys", messages: [], tools: [] })) {
+    for await (const c of dynamic.stream({ purpose: "chat", systemPrompt: "sys", messages: [], tools: [] })) {
       firstChunks.push(c);
     }
     expect(firstChunks).toHaveLength(1);
@@ -95,7 +95,7 @@ describe("BYOK 动态模型路由（llm/router.ts）", () => {
     });
 
     const secondChunks: ChatStreamChunk[] = [];
-    for await (const c of dynamic.stream({ systemPrompt: "sys", messages: [], tools: [] })) {
+    for await (const c of dynamic.stream({ purpose: "chat", systemPrompt: "sys", messages: [], tools: [] })) {
       secondChunks.push(c);
     }
     expect(secondChunks).toEqual([
@@ -105,7 +105,7 @@ describe("BYOK 动态模型路由（llm/router.ts）", () => {
     expect(dynamic.contextWindow).toBe(128_000);
 
     // 配置未变更时复用缓存，不重复构建
-    for await (const _ of dynamic.stream({ systemPrompt: "sys", messages: [], tools: [] })) {
+    for await (const _ of dynamic.stream({ purpose: "chat", systemPrompt: "sys", messages: [], tools: [] })) {
       // consume
     }
     expect(factoryCalls).toHaveLength(1);
@@ -126,7 +126,7 @@ describe("BYOK 动态模型路由（llm/router.ts）", () => {
     });
 
     const thirdChunks: ChatStreamChunk[] = [];
-    for await (const c of dynamic.stream({ systemPrompt: "sys", messages: [], tools: [] })) {
+    for await (const c of dynamic.stream({ purpose: "chat", systemPrompt: "sys", messages: [], tools: [] })) {
       thirdChunks.push(c);
     }
     expect(thirdChunks).toEqual([

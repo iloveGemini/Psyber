@@ -10,6 +10,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 
 export type AmbientDayKind =
   | "holiday"
@@ -388,12 +389,24 @@ export function emptyCalendarOverrides(): CalendarOverrideMap {
 export function parseCalendarOverrides(
   raw: unknown,
   onWarning?: (msg: string) => void,
+  logger: RuntimeLogger = noopLogger,
 ): CalendarOverrideMap {
-  const warn = onWarning ?? ((msg: string) => console.warn(`[psyber] calendar_overrides.json: ${msg}`));
+  const emitWarn = (code: string, msg: string) => {
+    if (onWarning) {
+      onWarning(msg);
+      return;
+    }
+    logger.warn(
+      "perception",
+      "perception.calendar_override_invalid",
+      "calendar_overrides.json 校验告警，已跳过问题条目",
+      { code },
+    );
+  };
   const result = emptyCalendarOverrides();
 
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    warn("根节点必须为 JSON 对象，已忽略整份覆盖文件");
+    emitWarn("INVALID_ROOT", "根节点必须为 JSON 对象，已忽略整份覆盖文件");
     return result;
   }
 
@@ -402,18 +415,18 @@ export function parseCalendarOverrides(
     const isExact = parseValidYmd(key) !== null;
     const isRecurring = !isExact && isValidMd(key);
     if (!isExact && !isRecurring) {
-      warn(`跳过非法日期键「${rawKey}」（仅支持有效 YYYY-MM-DD 或 MM-DD）`);
+      emitWarn("INVALID_DATE_KEY", `跳过非法日期键「${rawKey}」（仅支持有效 YYYY-MM-DD 或 MM-DD）`);
       continue;
     }
 
     if (!value || typeof value !== "object" || Array.isArray(value)) {
-      warn(`跳过键「${key}」：值必须为对象`);
+      emitWarn("INVALID_ENTRY", `跳过键「${key}」：值必须为对象`);
       continue;
     }
     const obj = value as Record<string, unknown>;
 
     if (obj.disabled !== undefined && typeof obj.disabled !== "boolean") {
-      warn(`跳过键「${key}」：disabled 必须为布尔值`);
+      emitWarn("INVALID_DISABLED", `跳过键「${key}」：disabled 必须为布尔值`);
       continue;
     }
 
@@ -425,7 +438,8 @@ export function parseCalendarOverrides(
 
     const rawKind = typeof obj.kind === "string" ? obj.kind.trim() : "";
     if (!VALID_OVERRIDE_KINDS.has(rawKind as CalendarOverrideKind)) {
-      warn(
+      emitWarn(
+        "INVALID_KIND",
         `跳过键「${key}」：kind 必须为 holiday / workday_makeup / folk / observance / workday`,
       );
       continue;
@@ -435,17 +449,20 @@ export function parseCalendarOverrides(
     let label: string | undefined;
     if (obj.label !== undefined) {
       if (typeof obj.label !== "string") {
-        warn(`跳过键「${key}」：label 必须为字符串`);
+        emitWarn("INVALID_LABEL", `跳过键「${key}」：label 必须为字符串`);
         continue;
       }
       const trimmed = obj.label.trim();
       if (!trimmed || trimmed.length > MAX_OVERRIDE_LABEL_LEN || UNSAFE_LABEL_RE.test(trimmed)) {
-        warn(`跳过键「${key}」：label 须为 1..${MAX_OVERRIDE_LABEL_LEN} 字且不含控制字符或尖括号`);
+        emitWarn(
+          "INVALID_LABEL",
+          `跳过键「${key}」：label 须为 1..${MAX_OVERRIDE_LABEL_LEN} 字且不含控制字符或尖括号`,
+        );
         continue;
       }
       label = trimmed;
     } else if (kind !== "workday") {
-      warn(`跳过键「${key}」：kind=${kind} 必须提供非空短 label`);
+      emitWarn("INVALID_LABEL", `跳过键「${key}」：kind=${kind} 必须提供非空短 label`);
       continue;
     } else {
       label = "普通工作日";
@@ -482,7 +499,10 @@ export function clearCalendarOverridesCache(dataDir?: string): void {
  * - 文件不存在时零告警返回空表；
  * - 仅在文件内容发生变更时重新解析并打印逐条校验告警，避免每轮对话重复刷日志。
  */
-export function loadCalendarOverridesSync(dataDir: string): CalendarOverrideMap {
+export function loadCalendarOverridesSync(
+  dataDir: string,
+  logger: RuntimeLogger = noopLogger,
+): CalendarOverrideMap {
   const normalizedDir = path.resolve(dataDir);
   const filePath = path.join(normalizedDir, "calendar_overrides.json");
   let st: fs.Stats;
@@ -492,8 +512,11 @@ export function loadCalendarOverridesSync(dataDir: string): CalendarOverrideMap 
     const code = (err as NodeJS.ErrnoException)?.code;
     overrideCacheByDir.delete(normalizedDir);
     if (code !== "ENOENT") {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[psyber] calendar_overrides.json 读取失败，已忽略: ${msg}`);
+      const s = sanitizeLogError(err, dataDir);
+      logger.warn("perception", "perception.calendar_override_read_failed", "读取 calendar_overrides.json 失败，已忽略", {
+        code: s.code ?? s.name,
+        meta: { error: s },
+      });
     }
     return emptyCalendarOverrides();
   }
@@ -513,10 +536,13 @@ export function loadCalendarOverridesSync(dataDir: string): CalendarOverrideMap 
   try {
     const text = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(text) as unknown;
-    overrides = parseCalendarOverrides(parsed);
+    overrides = parseCalendarOverrides(parsed, undefined, logger);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[psyber] calendar_overrides.json 解析失败，已忽略: ${msg}`);
+    const s = sanitizeLogError(err, dataDir);
+    logger.warn("perception", "perception.calendar_override_parse_failed", "解析 calendar_overrides.json 失败，已忽略", {
+      code: s.code ?? s.name,
+      meta: { error: s },
+    });
     overrides = emptyCalendarOverrides();
   }
 

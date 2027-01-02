@@ -13,6 +13,7 @@ import {
   type DecisionQuestion,
 } from "../core/decision.ts";
 import { readPrompt } from "../core/prompts.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import { redactSecrets } from "../core/redact.ts";
 
 const PULSE_ACTIVE_CHAT_WINDOW_MS = 30 * 60_000;
@@ -568,6 +569,7 @@ export async function evaluatePulseWakeGate(
     const client = candidates[i]!;
     try {
       const res = await client.decide({
+        purpose: "pulse_gate",
         input: snapshotText,
         questions,
         signal: combineTimeoutSignal(opts?.signal, cfg.timeoutMs),
@@ -630,8 +632,8 @@ export async function evaluatePulseWakeGate(
         },
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      lastFailureReason = `decision_error: ${clipClean(msg, 120)}`;
+      const s = sanitizeLogError(err);
+      lastFailureReason = `decision_error: ${clipClean(s.code ?? s.name, 64)}`;
     }
   }
 
@@ -753,6 +755,7 @@ export async function evaluateSolitudeWakeGate(
     const client = candidates[i]!;
     try {
       const res = await client.decide({
+        purpose: "pulse_gate",
         input: snapshotText,
         questions,
         signal: combineTimeoutSignal(opts?.signal, cfg.timeoutMs),
@@ -818,8 +821,8 @@ export async function evaluateSolitudeWakeGate(
         },
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      lastFailureReason = `decision_error: ${clipClean(msg, 120)}`;
+      const s = sanitizeLogError(err);
+      lastFailureReason = `decision_error: ${clipClean(s.code ?? s.name, 64)}`;
     }
   }
 
@@ -842,6 +845,7 @@ export async function appendPulseLog(
   dataDir: string,
   entry: PulseLogEntry,
   enabled: boolean,
+  logger: RuntimeLogger = noopLogger,
 ): Promise<void> {
   if (!enabled) return;
   const logPath = path.join(dataDir, PULSE_LOG_REL);
@@ -859,7 +863,11 @@ export async function appendPulseLog(
     }
     await fs.appendFile(logPath, `${JSON.stringify(entry)}\n`, "utf8");
   } catch (err) {
-    console.warn("[psyber] append pulse.jsonl failed:", err);
+    const s = sanitizeLogError(err, dataDir);
+    logger.warn("pulse", "pulse.log_write_failed", "写入 pulse.jsonl 失败，已忽略", {
+      code: s.code ?? s.name,
+      meta: { error: s },
+    });
   }
 }
 

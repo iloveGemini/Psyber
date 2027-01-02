@@ -28,7 +28,7 @@
 - [x] `docs/spec/12-living-spaces-and-activity-flow.md`（主体已落地，Phase 3 实机观察收尾）— 生活化空间重构（对话/书桌/书架/唱片机/影院）、根级全局双浮层、OpenList 片库与独看/伴看热切换
 - [ ] `docs/spec/13-turntable-player-redesign.md`（Phase 1–2 已落地，Phase 3 播客转写待本机核验 `apple_speech_helper.swift` 后接入）— 唱片机播放器化升级：网易云统一音源、双人数据解耦、评论与播客、系统原生控播
 - [x] `docs/spec/14-contextual-lessons-and-routine.md`（Slice 1–3 已落地，已切 `hybrid` + 9 项白名单；待存量补齐槽位后跑 `eval:lesson-ab` 验收）— 情境化经验召回、节假日预告与用户作息基线（`habit_profile`）
-- [ ] `docs/spec/15-runtime-logging-and-diagnostics.md`（规程已定稿，待按 Slice 1–4 实施）— 统一运行日志（`logs/system.jsonl`）、全场景观测统计（DB `v22`）、健康评级与设置页「运行诊断」
+- [x] `docs/spec/15-runtime-logging-and-diagnostics.md`（Slice 1–4 全栈已落地）— 统一运行日志（`logs/system.jsonl`）、全场景观测统计（DB `v22`）、健康评级与设置页「运行诊断」
 
 ---
 

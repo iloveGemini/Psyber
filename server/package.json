@@ -17,6 +17,7 @@
     "audit:secrets": "bun run scripts/audit_secrets.ts",
     "backup": "bun run scripts/backup.ts backup",
     "restore": "bun run scripts/backup.ts restore",
+    "diag": "bun run scripts/diag.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

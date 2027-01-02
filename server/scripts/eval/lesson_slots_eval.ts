@@ -940,6 +940,7 @@ export async function evaluateLessonSlotGate(opts: {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
           const res = await opts.decisionClient.decide({
+            purpose: "recall_decision",
             input,
             questions,
             signal: AbortSignal.timeout(timeoutMs),

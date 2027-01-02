@@ -8,6 +8,7 @@ import { vagueWhen } from "../core/clock.ts";
 import { DEFAULT_RECALL_CONFIG, mergeRecallConfig, type RecallConfig } from "../core/config.ts";
 import { sanitizeUnicode, type DecisionClient, type DecisionQuestion } from "../core/decision.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
 import { redactSecrets } from "../core/redact.ts";
 import {
@@ -742,8 +743,11 @@ export async function recallMemories(opts: {
   promptsDir?: string;
   charBudget?: number;
   recallConfig?: Partial<RecallConfig>;
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
 }): Promise<RecallResult> {
   const { db, dataDir, index, clock, sessionId, turnId, query } = opts;
+  const logger = opts.logger ?? noopLogger;
   const nowMs = clock.now();
   const cfg = mergeRecallConfig(opts.recallConfig);
   const clampTimeout = (raw: number | undefined, fallback: number): number =>
@@ -894,7 +898,13 @@ export async function recallMemories(opts: {
       );
     } catch (err) {
       // 路由日志落盘失败只警告，绝不阻断主召回
-      console.warn("[psyber] recall_logs write failed:", (err as Error).message);
+      const s = sanitizeLogError(err, dataDir);
+      logger.warn("recall", "recall.log_write_failed", "写入 recall_logs 失败，已忽略", {
+        turnId,
+        sessionId,
+        code: s.code ?? s.name,
+        meta: { error: s },
+      });
     }
   };
 
@@ -1461,9 +1471,11 @@ export async function recallMemories(opts: {
           "</lesson_candidates>",
         ].join("\n");
         const ovRes = await opts.decisionClient.decide({
+          purpose: "recall_decision",
           input: ovInput,
           questions: qMap,
           signal: AbortSignal.timeout(decisionTimeoutMs),
+          trace: { turnId: opts.turnId, sessionId: opts.sessionId },
         });
         return scoreLessonsWithEffectiveSituation(
           overflow,
@@ -1795,9 +1807,11 @@ export async function recallMemories(opts: {
       appendVerbatimToDecision(inputParts, questions, promptInst);
 
       const res = await opts.decisionClient.decide({
+        purpose: "recall_decision",
         input: inputParts.join("\n"),
         questions,
         signal: AbortSignal.timeout(decisionTimeoutMs),
+        trace: { turnId: opts.turnId, sessionId: opts.sessionId },
       });
 
       usedDecisionGate = true;
@@ -1894,9 +1908,20 @@ export async function recallMemories(opts: {
       decisionTimedOut = true;
       usedDecisionGate = false;
       selectedVerbatim = [];
-      console.warn(
-        `[psyber] recall catalog scan failed/timed out, skipping fallback injection:`,
-        (err as Error).message,
+      const s = sanitizeLogError(err, dataDir);
+      const isTimeoutErr = /timeout|abort/i.test(`${s.name} ${s.code ?? ""} ${s.summary}`);
+      logger.warn(
+        "recall",
+        isTimeoutErr ? "recall.decision_timeout" : "recall.decision_error",
+        isTimeoutErr
+          ? "召回全卡目录直扫决策超时，已跳过降级塞卡"
+          : "召回全卡目录直扫决策失败，已跳过降级塞卡",
+        {
+          turnId,
+          sessionId,
+          code: isTimeoutErr ? "TIMEOUT" : (s.code ?? s.name),
+          meta: { error: s },
+        },
       );
       selected = selectExplicitActivityFallback();
       return null;
@@ -2000,8 +2025,10 @@ export async function recallMemories(opts: {
     if (embeddingActive && opts.embedding && embeddableAll.length > 0) {
       try {
         const qVec = await opts.embedding.embed(retrievalQuery, {
+          purpose: "embedding",
           signal: AbortSignal.timeout(embedTimeoutMs),
           taskType: "query",
+          trace: { turnId: opts.turnId, sessionId: opts.sessionId },
         });
 
         const chunksByPath = new Map<string, EmbeddedCardChunk[]>();
@@ -2117,9 +2144,19 @@ export async function recallMemories(opts: {
         }
         usedEmbedding = true;
       } catch (err) {
-        console.warn(
-          `[psyber] recall embedding failed/timed out, falling back to FTS5:`,
-          (err as Error).message,
+        const s = sanitizeLogError(err, dataDir);
+        logger.warn(
+          "recall",
+          "recall.embedding_degraded",
+          "召回向量检索失败或超时，已降级为 FTS5",
+          {
+            turnId,
+            sessionId,
+            code: /timeout|abort/i.test(`${s.name} ${s.code ?? ""} ${s.summary}`)
+              ? "TIMEOUT"
+              : (s.code ?? "EMBEDDING_UNAVAILABLE"),
+            meta: { error: s },
+          },
         );
         usedEmbedding = false;
       }
@@ -2397,9 +2434,11 @@ export async function recallMemories(opts: {
       }
 
       const res = await opts.decisionClient!.decide({
+        purpose: "recall_decision",
         input: inputParts.join("\n"),
         questions,
         signal: AbortSignal.timeout(decisionTimeoutMs),
+        trace: { turnId: opts.turnId, sessionId: opts.sessionId },
       });
 
       usedDecisionGate = true;
@@ -2555,9 +2594,20 @@ export async function recallMemories(opts: {
         decisionTimedOut = true;
         usedDecisionGate = false;
         selectedVerbatim = [];
-        console.warn(
-          `[psyber] recall decision gate failed/timed out, skipping fallback injection:`,
-          (err as Error).message,
+        const s = sanitizeLogError(err, dataDir);
+        const isTimeoutErr = /timeout|abort/i.test(`${s.name} ${s.code ?? ""} ${s.summary}`);
+        logger.warn(
+          "recall",
+          isTimeoutErr ? "recall.decision_timeout" : "recall.decision_error",
+          isTimeoutErr
+            ? "召回决策门控超时，已跳过降级塞卡"
+            : "召回决策门控失败，已跳过降级塞卡",
+          {
+            turnId,
+            sessionId,
+            code: isTimeoutErr ? "TIMEOUT" : (s.code ?? s.name),
+            meta: { error: s },
+          },
         );
         selected = selectExplicitActivityFallback();
       }
@@ -2907,9 +2957,11 @@ export async function recallMemories(opts: {
 
           const hopTimeoutMs = clampTimeout(multiHopCfg.timeoutMs, 2500);
           const hopRes = await opts.decisionClient.decide({
+            purpose: "recall_decision",
             input: hopInput,
             questions,
             signal: AbortSignal.timeout(hopTimeoutMs),
+            trace: { turnId: opts.turnId, sessionId: opts.sessionId },
           });
           hopCount = 1;
 
@@ -2961,9 +3013,19 @@ export async function recallMemories(opts: {
           }
         } catch (err) {
           hopStoppedReason = "timeout_or_error";
-          console.warn(
-            `[psyber] recall 1-hop link expansion failed/timed out, keeping hop-0 results:`,
-            (err as Error).message,
+          const s = sanitizeLogError(err, dataDir);
+          logger.warn(
+            "recall",
+            "recall.multihop_degraded",
+            "召回双链 1 跳扩展失败或超时，保留首跳结果",
+            {
+              turnId,
+              sessionId,
+              code: /timeout|abort/i.test(`${s.name} ${s.code ?? ""} ${s.summary}`)
+                ? "TIMEOUT"
+                : (s.code ?? s.name),
+              meta: { error: s },
+            },
           );
         }
       }
@@ -3660,6 +3722,7 @@ function captureRecallMistakeSnapshot(
     note?: string;
     nowMs: number;
     dataDir?: string;
+    logger?: RuntimeLogger;
   },
 ): void {
   try {
@@ -3757,7 +3820,17 @@ function captureRecallMistakeSnapshot(
       input.nowMs,
     );
   } catch (err) {
-    console.warn("[psyber] recall_mistakes snapshot failed:", (err as Error).message);
+    const s = sanitizeLogError(err, input.dataDir);
+    (input.logger ?? noopLogger).warn(
+      "recall",
+      "recall.mistake_snapshot_failed",
+      "记录 recall_mistakes 快照失败，已忽略",
+      {
+        turnId: input.turnId,
+        code: s.code ?? s.name,
+        meta: { error: s },
+      },
+    );
   }
 }
 
@@ -3827,6 +3900,7 @@ export function saveRecallFeedback(
     note?: string;
     nowMs: number;
     dataDir?: string;
+    logger?: RuntimeLogger;
   },
 ): number {
   const normalizedCardPath = input.cardPath
@@ -3846,6 +3920,7 @@ export function saveRecallFeedback(
       note: input.note,
       nowMs: input.nowMs,
       dataDir: input.dataDir,
+      logger: input.logger,
     });
   }
   return Number(res.lastInsertRowid);

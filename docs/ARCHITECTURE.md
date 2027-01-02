@@ -1,6 +1,6 @@
 # Psyber 系统架构契约（ARCHITECTURE）
 
-> **版本**：v1.2（2026-12-30，同步 Spec 09–14 已落地目录与职责边界，对齐 Phase 1–4 代码重构结构与历史兼容层退役，并明确顶层文档分工）
+> **版本**：v1.4（2027-01-02，Spec 15 运行日志与诊断模块边界、`<dataDir>/logs/` 隔离与诊断服务已落地）
 > **目标**：从最终能力倒推出一套单进程后端 + 跨端 Flutter 客户端的极简、可扩展、开源全栈架构。
 > **文档分工**：本顶层文档只守**架构不变量**（五条铁律、真相源切分、单向依赖、扩展边界与数据目录约定）；具体功能流程与可调参数细节归口 `docs/spec/`，项目当前进度快照仅在 `STATE.md`（≤ 30 行）维护。
 
@@ -33,7 +33,7 @@ Psyber/
 │   ├── scripts/eval/              # 离线召回与情境经验评测脚本（recall_eval.ts / lesson_slots_eval.ts）
 │   └── src/
 │       ├── index.ts / bootstrap.ts / schedulers.ts  # 薄入口、依赖组装启动与定时任务注册
-│       ├── core/                  # 时钟 (Clock)、配置、数据目录、SQLite 连接与迁移、源头脱敏 (redact)、媒体内容仓 (media/) 与清理
+│       ├── core/                  # 时钟 (Clock)、配置、数据目录、SQLite 连接与迁移、源头脱敏 (redact)、统一运行日志与观测写入 (logger/telemetry, Spec 15 已落地)、媒体内容仓 (media/) 与清理
 │       ├── store/                 # 只追加事件表 (events)、消息版本 (edit/reroll/delete) 与 event_fts
 │       ├── memory/                # 5 记忆工具、Markdown 扫描与长卡分块 (chunks)、warmth/status 双维索引、雷达体检、双轨召回、评测反馈
 │       ├── tools/                 # 三层工具注册中心 (Registry)、tool_search/tool_call、统一权限守卫与审批状态机
@@ -44,7 +44,7 @@ Psyber/
 │       ├── notifications/         # 离线通知 Hub（desktop/webhook/bark/ntfy 已落地；Ring 2 扩展 APNs/FCM）
 │       ├── perception/            # 伴生余光感知汇聚中心（客户端仲裁、气象/节假日、作息基线 habit_profile 与透明账本 PerceptionHub）
 │       ├── extensions/            # 自研娱乐宿主与扩展：cinema/（含进程内 cowatch/ 采集引擎与 bridge_proxy/characters/relay/tools）、hub/（screen/book/music 分域服务与 reading 伴读）、music/（网易云统一音源、双人解耦 resident_store、播客与聆听工具）、space/（共享书桌与双向对称抽屉）、外部 MCP 与 Tier 3 工具
-│       └── api/                   # Hono HTTP + SSE 路由、Token 鉴权、静态媒体流、hub/music/space/admin 路由与对外记忆 MCP 服务 (memory_mcp.ts)
+│       └── api/                   # Hono HTTP + SSE 路由、Token 鉴权、静态媒体流、hub/music/space/admin/diagnostics(Spec 15 已落地) 路由与对外记忆 MCP 服务 (memory_mcp.ts)
 └── app/                           # Flutter 全端客户端（Dart）
     └── lib/
         ├── core/                  # 主备地址回退、LAN 发现、streamSeq 500 帧续传、本地感知采样 (perception/)、按域拆分的 AppController、REST + SSE 客户端
@@ -263,7 +263,7 @@ export interface NotificationProvider {
 ├── DEPARTED.md            # 仅在Psyber正式告别（departed）时生成：亲笔告别信 + 致人类与未来 AI 助手的诚实声明
 ├── desk/                  # 双方共享书桌（永久共享：随手记/便利贴/草稿/文件）
 ├── library/               # 本地媒体库（如 library/music/ 本地曲库与同名 .lrc 歌词）
-├── logs/                  # 可选运行调试日志（logs/perception.jsonl、logs/pulse.jsonl）
+├── logs/                  # 运行与专项调试日志（logs/perception.jsonl、logs/pulse.jsonl、logs/review.jsonl、logs/system.jsonl；不进云端加密备份，且由 bash/fs_* 硬拦截禁 AI 直读）
 ├── media/                 # 用户发图、语音条、头像、贴纸与「架子」封面资产（按 SHA-256 寻址）
 ├── stickers/              # 互发表情贴纸库（用户与 AI 共享）
 ├── private/               # Psyber 私密抽屉（由 fs_* space="private" 读写明文文件，默认露标题由用户请求查阅）

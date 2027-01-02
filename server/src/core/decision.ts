@@ -1,3 +1,5 @@
+import type { LlmCallPurpose, LlmCallTrace } from "./telemetry.ts";
+
 /**
  * 决策模型单题定义（对齐 Gemini Decisions API `v1beta/decisions`）：
  * - noul: 是/否校准概率（0.01..0.99），可选 criteria: { true_description, false_description }
@@ -25,16 +27,32 @@ export interface DecisionAnswer {
   probabilities?: Record<string, number>;
 }
 
+export interface DecisionUsageSnapshot {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  estimatedCostUsd?: number;
+  ttftMs?: number | null;
+  stopReason?: string;
+  modelId?: string;
+  providerId?: string;
+}
+
 export interface DecisionRequest {
+  purpose: LlmCallPurpose;
   input: string;
   questions: Record<string, DecisionQuestion>;
   signal?: AbortSignal;
+  trace?: LlmCallTrace;
 }
 
 export interface DecisionResponse {
   answers: Record<string, DecisionAnswer>;
   /** 实际使用的后端标识（便于日志与测试观测） */
   backend?: string;
+  /** 可选 Token/成本快照（供 DynamicDecisionClient 统一记账，不引发二次入表） */
+  usage?: DecisionUsageSnapshot;
 }
 
 export interface DecisionClient {

@@ -9,6 +9,7 @@ import '../../features/space/space_models.dart';
 import '../../shared/theme.dart';
 import '../desktop/cinema_overlay_bridge.dart';
 import '../desktop/cinema_overlay_coordinator.dart';
+import '../diagnostics/client_diagnostics_buffer.dart';
 import '../media/desktop_media.dart';
 import '../media/system_audio_bridge.dart';
 import '../media/voice_bridge.dart';
@@ -93,6 +94,7 @@ class AppController {
     CinemaOverlayBridge? cinemaOverlayBridge,
     VoiceBridge? voiceBridge,
     SystemAudioBridge? systemAudioBridge,
+    ClientDiagnosticsBuffer? diagnosticsBuffer,
     Future<LocalPairHint?> Function()? localPairHintLoader,
     Duration offlineHintDelay = const Duration(seconds: 5),
     List<Duration> reconnectBackoff = const [
@@ -106,6 +108,8 @@ class AppController {
         _localNotifier = localNotifier,
         _lanDiscovery = lanDiscovery ?? const UdpLanDiscoveryService(),
         _systemAudioBridge = systemAudioBridge ?? NativeSystemAudioBridge.instance,
+        diagnosticsBuffer = diagnosticsBuffer ?? ClientDiagnosticsBuffer(),
+        _ownsDiagnosticsBuffer = diagnosticsBuffer == null,
         _localPairHintLoader = localPairHintLoader ?? readLocalDesktopPairHint,
         _offlineHintDelay = offlineHintDelay,
         _reconnectBackoff = reconnectBackoff {
@@ -145,6 +149,7 @@ class AppController {
       onCaptureCinemaAudio: () => captureCinemaAudioToDraft(),
       onClearPendingCinemaAudio: clearPendingCinemaAudio,
       onSendMessage: (text, {voiceClip}) => sendMessage(text, voiceClip: voiceClip),
+      diagnosticsBuffer: this.diagnosticsBuffer,
     );
   }
 
@@ -155,6 +160,8 @@ class AppController {
   final LanDiscoveryService _lanDiscovery;
   final SystemAudioBridge _systemAudioBridge;
   SystemAudioBridge get systemAudioBridge => _systemAudioBridge;
+  final ClientDiagnosticsBuffer diagnosticsBuffer;
+  final bool _ownsDiagnosticsBuffer;
   late final ClientPerceptionReporter perceptionReporter;
   late final MusicController musicController;
   late final CinemaOverlayCoordinator cinemaOverlay;
@@ -678,6 +685,7 @@ class AppController {
     var remaining = urls.length;
     for (final cand in urls) {
       unawaited(() async {
+        final sw = Stopwatch()..start();
         try {
           final h = await _api.checkHealth(cand);
           if (!_disposed &&
@@ -687,8 +695,17 @@ class AppController {
             completer.complete((url: cand, health: h));
             return;
           }
-        } catch (_) {
-          // 单地址失败静默跳过，等待其余候选竞速
+        } catch (err) {
+          diagnosticsBuffer.record(
+            level: 'warn',
+            category: 'network',
+            event: 'endpoint.probe_failed',
+            msg: '候选地址探活失败：${sanitizeClientUrlPath(cand)}',
+            durationMs: sw.elapsedMilliseconds,
+            meta: <String, dynamic>{
+              'errorType': err.runtimeType.toString(),
+            },
+          );
         } finally {
           remaining -= 1;
           if (remaining == 0 && !completer.isCompleted) {
@@ -746,6 +763,16 @@ class AppController {
       );
       await _storage.save(recovered);
       if (_disposed) return null;
+      diagnosticsBuffer.record(
+        level: 'info',
+        category: 'network',
+        event: 'endpoint.switched',
+        msg: '已自动切换连接地址至 ${sanitizeClientUrlPath(hit.url)}',
+        meta: <String, dynamic>{
+          'from': sanitizeClientUrlPath(profile.baseUrl),
+          'to': sanitizeClientUrlPath(hit.url),
+        },
+      );
       profileNotifier.value = recovered;
       return (profile: recovered, health: hit.health);
     }
@@ -1127,6 +1154,14 @@ class AppController {
   /// App 切后台：移动端静默中止 SSE 省电；桌面端保留 foreground=false 后台 SSE 以接收本地通知。
   void onAppPaused() {
     isAppForegroundNotifier.value = false;
+    diagnosticsBuffer.record(
+      level: 'info',
+      category: 'sse',
+      event: 'app.paused',
+      msg: _isDesktopPlatform && profileNotifier.value != null
+          ? '客户端切至后台（保持后台 SSE）'
+          : '客户端切至后台（暂停 SSE）',
+    );
     if (_isDesktopPlatform && profileNotifier.value != null) {
       _isPaused = false;
       _inBackgroundStream = true;
@@ -1143,6 +1178,12 @@ class AppController {
   void onAppResumed() {
     isAppForegroundNotifier.value = true;
     if (!_isPaused && !_inBackgroundStream) return;
+    diagnosticsBuffer.record(
+      level: 'info',
+      category: 'sse',
+      event: 'app.resumed',
+      msg: '客户端切回前台，触发重连同步',
+    );
     _isPaused = false;
     _inBackgroundStream = false;
     _reconnectAttempt = 0;
@@ -1164,6 +1205,14 @@ class AppController {
     final idx = _reconnectAttempt.clamp(0, _reconnectBackoff.length - 1);
     final delay = _reconnectBackoff[idx];
     _reconnectAttempt += 1;
+    diagnosticsBuffer.record(
+      level: 'info',
+      category: 'sse',
+      event: 'sse.reconnect_scheduled',
+      msg: '计划第 $_reconnectAttempt 次重连（${delay.inSeconds}s 后）',
+      durationMs: delay.inMilliseconds,
+      meta: <String, dynamic>{'attempt': _reconnectAttempt},
+    );
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(delay, () {
       unawaited(connectAndSync());
@@ -1254,5 +1303,8 @@ class AppController {
     floatChatOpenRequestNotifier.dispose();
     floatChatUnreadCountNotifier.dispose();
     perceptionReporter.dispose();
+    if (_ownsDiagnosticsBuffer) {
+      diagnosticsBuffer.dispose();
+    }
   }
 }

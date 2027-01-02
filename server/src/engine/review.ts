@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { Clock } from "../core/clock.ts";
 import type { PsyberConfig } from "../core/config.ts";
+import { noopLogger, type RuntimeLogger } from "../core/logger.ts";
 import { readPrompt } from "../core/prompts.ts";
 import {
   ThinkingBlockAccumulator,
@@ -94,7 +95,11 @@ const REVIEW_LOG_MAX_BYTES = 2 * 1024 * 1024;
 export const REVIEW_LOG_REL = path.join("logs", "review.jsonl");
 
 /** 追加写入 <dataDir>/logs/review.jsonl（单文件超过 2MB 自动轮转至 review.jsonl.1，异常绝不阻断整理） */
-export async function appendReviewLog(dataDir: string, entry: ReviewLogEntry): Promise<void> {
+export async function appendReviewLog(
+  dataDir: string,
+  entry: ReviewLogEntry,
+  logger: RuntimeLogger = noopLogger,
+): Promise<void> {
   const logPath = path.join(dataDir, REVIEW_LOG_REL);
   try {
     await fs.mkdir(path.dirname(logPath), { recursive: true });
@@ -110,7 +115,9 @@ export async function appendReviewLog(dataDir: string, entry: ReviewLogEntry): P
     }
     await fs.appendFile(logPath, `${JSON.stringify(entry)}\n`, "utf8");
   } catch (err) {
-    console.warn("[tidy:review] 写入 review.jsonl 失败:", (err as Error).message);
+    logger.warn("review", "review.log_write_failed", "写入 review.jsonl 失败，已忽略", {
+      code: (err as NodeJS.ErrnoException)?.code ?? "WRITE_ERROR",
+    });
   }
 }
 
@@ -700,6 +707,7 @@ export async function runTidyReviewPass(opts: {
   timeoutMs: number;
   config?: PsyberConfig;
   signal?: AbortSignal;
+  logger?: RuntimeLogger;
 }): Promise<RunTidyReviewPassResult> {
   const { signal, isTimedOut, cleanup } = createScopedTimeoutSignal(opts.timeoutMs, opts.signal);
   try {
@@ -738,6 +746,7 @@ export async function runTidyReviewPass(opts: {
     let stopReason: ChatStopReason | undefined;
 
     for await (const chunk of opts.reviewModel.stream({
+      purpose: "review",
       systemPrompt: reviewPrompt.body,
       messages: [{ role: "user", content: userContent, timestamp: opts.clock.now() }],
       tools: [],
@@ -808,11 +817,19 @@ export async function runTidyReviewPass(opts: {
     });
 
     if (filtered.droppedIssues.length > 0) {
-      const reasonsSummary = filtered.droppedIssues
-        .map((d) => d.reason)
-        .join(", ");
-      console.warn(
-        `[tidy:review] 已过滤 ${filtered.droppedIssues.length}/${parsed.issues.length} 条未通过出处校验的复核问题 (${reasonsSummary})`,
+      const reasons = filtered.droppedIssues.map((d) => d.reason);
+      (opts.logger ?? noopLogger).warn(
+        "review",
+        "review.issues_filtered",
+        "复核问题中存在未通过出处校验的条目，已过滤",
+        {
+          code: "QUOTE_FILTERED",
+          meta: {
+            droppedCount: filtered.droppedIssues.length,
+            totalCount: parsed.issues.length,
+            reasons: reasons.slice(0, 12),
+          },
+        },
       );
     }
 
@@ -962,6 +979,7 @@ export async function runTidyRevisionPass(opts: {
       const stepToolCalls: ChatToolCall[] = [];
 
       for await (const chunk of opts.activeModel.stream({
+        purpose: "revision",
         systemPrompt: opts.systemPrompt,
         messages,
         tools: opts.activeTools,

@@ -7,8 +7,9 @@ import { localDateStartMs, localDateTime, localDay, weekdayOfDay } from "../core
 import { mergeRadarConfig, mergeReviewConfig, type PsyberConfig } from "../core/config.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
 import { commitMemoryPaths, getMemoryHeadCommit } from "../core/git.ts";
+import { noopLogger, sanitizeLogError, type RuntimeLogger } from "../core/logger.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
-import { redactSecrets } from "../core/redact.ts";
+import { redactSecrets, detectSecrets } from "../core/redact.ts";
 import { parseMessageBlocks, renderBlocksReadable } from "../expression/express.ts";
 import {
   ThinkingBlockAccumulator,
@@ -90,6 +91,8 @@ export interface TidyTaskDeps {
   getConfig?: () => PsyberConfig;
   /** 单步瞬时错误（503/429/网络抖动）退避延迟毫秒数组，默认 [3000, 10000, 25000] */
   retryDelaysMs?: number[];
+  /** 可选结构化运行日志器（缺省 No-op） */
+  logger?: RuntimeLogger;
 }
 
 export interface TidyTaskOutcome {
@@ -1097,6 +1100,7 @@ async function executeSingleTidyPass(
 
         try {
           for await (const chunk of activeModel.stream({
+            purpose: "tidy",
             systemPrompt,
             messages,
             tools: activeTools,
@@ -1153,8 +1157,21 @@ async function executeSingleTidyPass(
           isTransientTidyError(attemptError.code, attemptError.message, attemptError.retryable);
         if (canRetry) {
           const waitMs = retryDelays[attempt]!;
-          console.warn(
-            `[tidy] step ${step + 1} 遇到瞬时错误 (${attemptError.code}: ${attemptError.message})，${Math.round(waitMs / 1000)}s 后重试 (${attempt + 1}/${retryDelays.length})...`,
+          (deps.logger ?? noopLogger).warn(
+            "tidy",
+            "llm.retry",
+            "记忆整理轮遇到瞬时错误，准备退避重试",
+            {
+              code: attemptError.code,
+              meta: {
+                taskType: opts.taskType,
+                step: step + 1,
+                attempt: attempt + 1,
+                maxAttempts: retryDelays.length,
+                waitMs,
+                error: sanitizeLogError(attemptError.message, deps.dataDir),
+              },
+            },
           );
           await sleepWithAbort(waitMs, opts.signal);
           if (opts.signal?.aborted) {
@@ -1328,6 +1345,7 @@ async function executeSingleTidyPass(
       timeoutMs: reviewCfg.timeoutMs,
       config: cfgForTidy,
       signal: opts.signal,
+      logger: deps.logger,
     });
     const stageBMs = Math.max(0, Date.now() - reviewStartMs);
     let stageCMs: number | undefined;
@@ -1335,7 +1353,24 @@ async function executeSingleTidyPass(
     let reviewStage: "stage_b" | "stage_c" = "stage_b";
 
     if (!reviewRes.ok) {
-      console.warn(`[tidy:review] Stage B 复核降级跳过，保留 Stage A 写入: ${reviewRes.error ?? "unknown"}`);
+      const rawErr = reviewRes.error ?? "";
+      const safeCode =
+        /^[A-Z][A-Z0-9_]{1,63}$/.test(rawErr) && detectSecrets(rawErr).length === 0
+          ? rawErr
+          : "REVIEW_FAILED";
+      (deps.logger ?? noopLogger).warn(
+        "review",
+        "review.stage_b_degraded",
+        "写后复核 Stage B 降级跳过，保留 Stage A 写入",
+        {
+          code: safeCode,
+          meta: {
+            taskType: opts.taskType,
+            timedOut: Boolean(reviewRes.timedOut),
+            ...(rawErr ? { error: sanitizeLogError(rawErr, deps.dataDir) } : {}),
+          },
+        },
+      );
       reviewSummary = {
         status: "skipped",
         rawIssuesCount: reviewRes.rawIssuesCount,
@@ -1386,7 +1421,24 @@ async function executeSingleTidyPass(
       stageCTouchedCount = revRes.touchedPaths.length;
 
       if (!revRes.ok) {
-        console.warn(`[tidy:review] Stage C 修订异常，已仅回滚 Stage C 并保留 Stage A: ${revRes.error ?? "unknown"}`);
+        const rawErr = revRes.error ?? "";
+        const safeCode =
+          /^[A-Z][A-Z0-9_]{1,63}$/.test(rawErr) && detectSecrets(rawErr).length === 0
+            ? rawErr
+            : "REVISION_FAILED";
+        (deps.logger ?? noopLogger).warn(
+          "review",
+          "review.stage_c_rolled_back",
+          "自主修订 Stage C 异常，已仅回滚 Stage C 并保留 Stage A",
+          {
+            code: safeCode,
+            meta: {
+              taskType: opts.taskType,
+              validIssuesCount: reviewRes.validIssues.length,
+              ...(rawErr ? { error: sanitizeLogError(rawErr, deps.dataDir) } : {}),
+            },
+          },
+        );
         reviewSummary = {
           status: "skipped",
           rawIssuesCount: reviewRes.rawIssuesCount,
@@ -1454,7 +1506,7 @@ async function executeSingleTidyPass(
       rejected: reviewSummary.rejected,
       ...(reviewSummary.summary ? { summary: reviewSummary.summary } : {}),
       ...(reviewSummary.reason ? { error: reviewSummary.reason } : {}),
-    });
+    }, deps.logger);
   }
 
   const touchedList = Array.from(touched);
@@ -1887,6 +1939,7 @@ export async function runMemoryTidyTask(
       episodeFadeDays: deps.getConfig?.()?.recall?.episodeFadeDays,
       includeOpenBoardInBlock: false,
       signal: opts.signal,
+      logger: deps.logger,
     });
     radarMeta = {
       executed: radarRes.executed,
@@ -1908,6 +1961,7 @@ export async function runMemoryTidyTask(
         dataDir: deps.dataDir,
         clock: deps.clock,
         decisionClient: deps.decisionClient,
+        logger: deps.logger,
       },
       {
         scope: "daily",
@@ -2067,6 +2121,7 @@ export async function runMemoryTidyTask(
       chatModel: deps.chatModel,
       getConfig: deps.getConfig,
       retryDelaysMs: deps.retryDelaysMs,
+      logger: deps.logger,
     },
     {
       targetDay,

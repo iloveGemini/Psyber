@@ -336,7 +336,11 @@ export async function ensureCardChunkEmbeddings(
     if (embedding.embedBatch) {
       batchVecs = await embedding.embedBatch(
         batch.map((m) => m.text),
-        { signal: combineTimeoutSignal(signal, chunkTimeout), taskType: "document" },
+        {
+          purpose: "embedding",
+          signal: combineTimeoutSignal(signal, chunkTimeout),
+          taskType: "document",
+        },
       );
     } else {
       batchVecs = [];
@@ -347,6 +351,7 @@ export async function ensureCardChunkEmbeddings(
         }
         batchVecs.push(
           await embedding.embed(m.text, {
+            purpose: "embedding",
             signal: combineTimeoutSignal(signal, Math.min(embedTimeoutMs, itemRemaining)),
             taskType: "document",
           }),

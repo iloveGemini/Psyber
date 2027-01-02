@@ -6,9 +6,11 @@ import 'dart:typed_data';
 
 import '../../features/hub/hub_models.dart';
 import '../../features/space/space_models.dart';
+import '../diagnostics/client_diagnostics_buffer.dart';
 import '../models/models.dart';
 
 part 'api_client_settings.dart';
+part 'api_client_diagnostics.dart';
 part 'api_client_chat.dart';
 part 'api_client_cinema.dart';
 part 'api_client_music.dart';
@@ -341,8 +343,42 @@ abstract class PsyberApiClient {
     required List<CinemaCastImportItem> items,
   });
 
-  /// Ring 1.5：读取设置页消耗统计（支持按 days 范围筛选）。
-  Future<UsageStatsSnapshot> getUsageStats(ConnectionProfile profile, {int? days});
+  /// Ring 1.5 / Spec 15：读取设置页双口径消耗统计（scope: 'chat' 仅对话 | 'all' 含后台全部）。
+  Future<UsageStatsSnapshot> getUsageStats(
+    ConnectionProfile profile, {
+    int? days,
+    String scope = 'chat',
+  });
+
+  /// Spec 15：拉取运行诊断健康总览与聚合指标。
+  Future<DiagnosticsSummary> fetchDiagnosticsSummary(
+    ConnectionProfile profile, {
+    int days = 7,
+  });
+
+  /// Spec 15：倒序分页查询服务端脱敏系统日志。
+  Future<DiagnosticsLogsPage> fetchDiagnosticsLogs(
+    ConnectionProfile profile, {
+    String level = 'warn_error',
+    String? module,
+    String? turnId,
+    String? q,
+    int? beforeTs,
+    String? beforeCursor,
+    int limit = 80,
+  });
+
+  /// Spec 15：生成并下载经服务端终态脱敏自检的诊断包 JSON。
+  Future<DiagnosticsExportResult> exportDiagnosticsBundle(
+    ConnectionProfile profile, {
+    List<Map<String, dynamic>>? clientLogs,
+  });
+
+  /// Spec 15：清空服务端派生统计与/或系统日志（仅走 ?scope= 查询参数）。
+  Future<DiagnosticsClearResult> clearDiagnosticsStats(
+    ConnectionProfile profile,
+    String scope,
+  );
 
   /// 拉取服务商下可发现模型清单（含 models.dev 元数据与手工覆写）。
   Future<List<DiscoveredModelView>> listLlmModels(
@@ -1285,11 +1321,46 @@ HttpClient _defaultPsyberHttpClientFactory() {
 }
 
 abstract class _HttpPsyberApiBase implements PsyberApiClient {
-  _HttpPsyberApiBase({HttpClient Function()? clientFactory})
-      : _clientFactory = clientFactory ?? _defaultPsyberHttpClientFactory;
+  _HttpPsyberApiBase({
+    HttpClient Function()? clientFactory,
+    ClientDiagnosticsBuffer? diagnosticsBuffer,
+  })  : _clientFactory = clientFactory ?? _defaultPsyberHttpClientFactory,
+        _diagnosticsBuffer = diagnosticsBuffer;
 
   final HttpClient Function() _clientFactory;
+  ClientDiagnosticsBuffer? _diagnosticsBuffer;
 
+  void attachDiagnosticsBuffer(ClientDiagnosticsBuffer? buffer) {
+    _diagnosticsBuffer = buffer;
+  }
+
+  void _recordHttpEvent({
+    required String method,
+    required Uri uri,
+    required int durationMs,
+    required String event,
+    int? statusCode,
+    String? code,
+  }) {
+    final buf = _diagnosticsBuffer;
+    if (buf == null) return;
+    final pathTemplate = sanitizeClientUrlPath(uri.toString());
+    final level = (statusCode != null && statusCode >= 500) ? 'error' : 'warn';
+    final suffix = statusCode != null ? 'HTTP $statusCode' : (code ?? event);
+    buf.record(
+      level: level,
+      category: 'network',
+      event: event,
+      msg: '$method $pathTemplate 失败（$suffix）',
+      statusCode: statusCode,
+      durationMs: durationMs,
+      meta: <String, dynamic>{
+        'method': method,
+        'path': pathTemplate,
+        if (code != null && code.isNotEmpty) 'code': code,
+      },
+    );
+  }
 
   Map<String, dynamic> _safeDecodeMap(String rawText) {
     if (rawText.trim().isEmpty) return const <String, dynamic>{};
@@ -1308,6 +1379,7 @@ abstract class _HttpPsyberApiBase implements PsyberApiClient {
     Map<String, dynamic>? body,
     Duration timeout = const Duration(seconds: 10),
   }) async {
+    final sw = Stopwatch()..start();
     final client = _clientFactory();
     client.connectionTimeout = timeout;
     try {
@@ -1327,13 +1399,42 @@ abstract class _HttpPsyberApiBase implements PsyberApiClient {
       if (res.statusCode < 200 || res.statusCode >= 300) {
         final err = map['error'];
         final errMap = err is Map<String, dynamic> ? err : const <String, dynamic>{};
+        final code = errMap['code'] as String? ?? 'HTTP_${res.statusCode}';
+        _recordHttpEvent(
+          method: method,
+          uri: uri,
+          statusCode: res.statusCode,
+          durationMs: sw.elapsedMilliseconds,
+          event: 'http.error',
+          code: code,
+        );
         throw ApiException(
           statusCode: res.statusCode,
-          code: errMap['code'] as String? ?? 'HTTP_${res.statusCode}',
+          code: code,
           message: errMap['message'] as String? ?? '请求失败（HTTP ${res.statusCode}）',
         );
       }
       return map;
+    } on TimeoutException {
+      _recordHttpEvent(
+        method: method,
+        uri: uri,
+        durationMs: sw.elapsedMilliseconds,
+        event: 'http.timeout',
+        code: 'TIMEOUT',
+      );
+      rethrow;
+    } on ApiException {
+      rethrow;
+    } catch (err) {
+      _recordHttpEvent(
+        method: method,
+        uri: uri,
+        durationMs: sw.elapsedMilliseconds,
+        event: 'http.network_error',
+        code: err.runtimeType.toString(),
+      );
+      rethrow;
     } finally {
       client.close(force: true);
     }
@@ -1343,12 +1444,13 @@ abstract class _HttpPsyberApiBase implements PsyberApiClient {
 class HttpPsyberApiClient extends _HttpPsyberApiBase
     with
         _HttpSettingsApiMixin,
+        _HttpDiagnosticsApiMixin,
         _HttpChatApiMixin,
         _HttpCinemaApiMixin,
         _HttpMusicApiMixin,
         _HttpHubApiMixin,
         _HttpSpaceApiMixin {
-  HttpPsyberApiClient({super.clientFactory});
+  HttpPsyberApiClient({super.clientFactory, super.diagnosticsBuffer});
 
   static String normalizeBaseUrl(String raw) {
     final trimmed = raw.trim();
